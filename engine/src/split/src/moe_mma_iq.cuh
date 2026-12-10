@@ -1,5 +1,4 @@
-// The prompt path's weight tiles (moe_mma.cuh) for the 4-bit codebook and i-quant routed experts of the IQ3_S set: Q4_0 (what the Q2_0
-// experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS and IQ2_S. Each value is ggml's own dequantization
+// The prompt path's weight tiles (moe_mma.cuh) for Q2_0, Q4_0 and i-quant routed experts. Each value is the format's dequantization
 // (ggml-cuda/dequantize.cuh dequantize_*: the f32 product d * scale * grid * sign) rounded once to f16, so the f16 operands are the ones
 // llama.cpp's cuBLAS path would have made. A thread takes one 32-value sub-block of a row per k-step (MM_TPR = 2 of them side by side
 // in the step's 64 columns) like the Q5_1 and Q8_0 tiles; the 256-value types find theirs at (k0 % 256) / 32 + u in the block.
@@ -23,6 +22,37 @@ __device__ __forceinline__ void mq_zero32(__half* dst) {
     for (int i = 0; i < 32; ++i) z[i] = 0.f;
     mq_put32(dst, z);
 }
+
+template <> struct MmTile<T_Q2_0> {
+    static_assert(MM_KC == QK2_0);
+    uint32_t codes[2];
+    float d;
+    bool item, live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        item = u * 32 < kc;
+        live = item && row0 + r < nrows;
+        if (live) {
+            const auto& b = reinterpret_cast<const block_q2_0*>(we + (size_t) (row0 + r) * row_a)[k0 / QK2_0];
+            d = __half2float(b.d);
+            codes[0] = get_int_b2(b.qs, 2 * u);
+            codes[1] = get_int_b2(b.qs, 2 * u + 1);
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        __half* dst = sw + (threadIdx.x / MM_TPR) * MM_LD + (threadIdx.x % MM_TPR) * 32;
+        if (!live) {
+            mq_zero32(dst);
+            return;
+        }
+        float f[32];
+#pragma unroll
+        for (int i = 0; i < 32; ++i)
+            f[i] = d * (int((codes[i / 16] >> (2 * (i % 16))) & 3u) - 1);
+        mq_put32(dst, f);
+    }
+};
 
 // Q4_0 (value (nibble - 8) * d) and IQ4_NL (kvalues_iq4nl[nibble] * d): 18 bytes, low nibbles are values 0..15, high 16..31
 template <bool NL>
@@ -188,6 +218,38 @@ template <> struct MmTile<T_IQ3_XXS> {
         mq_put32(sw + r * MM_LD + u * 32, f);
     }
 };
+
+template <bool XS>
+struct MmTileIq2 {
+    Iq2Sub<XS> b;
+    bool item, live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        item = u * 32 < kc;
+        live = item && row0 + r < nrows;
+        if (live) b.load(we + (size_t) (row0 + r) * row_a, k0 / QK_K, (k0 % QK_K) / 32 + u);
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        __half* dst = sw + (threadIdx.x / MM_TPR) * MM_LD + (threadIdx.x % MM_TPR) * 32;
+        if (!live) {
+            mq_zero32(dst);
+            return;
+        }
+        float f[32];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            unsigned signs;
+            const uint64_t grid = b.grid(i, signs);
+            const float d = b.d * (b.scale(i / 2) * 0.125f);
+            mq_signed4(f + 8 * i, (uint32_t) grid, d, signs, 0);
+            mq_signed4(f + 8 * i + 4, (uint32_t) (grid >> 32), d, signs, 4);
+        }
+        mq_put32(dst, f);
+    }
+};
+template <> struct MmTile<T_IQ2_XXS> : MmTileIq2<false> {};
+template <> struct MmTile<T_IQ2_XS> : MmTileIq2<true> {};
 
 // IQ2_S: 82 bytes = d, qs[32] (grid index low bytes, 4 per sub-block), signs[32] (4 per sub-block), qh[8], scales[8]; 10-bit grid index of 8 values
 template <> struct MmTile<T_IQ2_S> {

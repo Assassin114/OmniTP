@@ -1,253 +1,289 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# OmniTP
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**在两张 RTX 2080 Ti 22GB 上，用原生 Windows 双卡张量并行跑 512K 长上下文的本地推理引擎。**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+[![Version](https://img.shields.io/badge/version-v0.1.0-blue)](OMNITP.md)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![OS](https://img.shields.io/badge/OS-Windows%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%20%7C%20Linux%20%E6%BA%90%E7%A0%81%E9%80%82%E9%85%8D-informational)](#硬件和平台验证)
+[![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%EF%BC%88sm__80%E2%80%93sm__120%20%E6%BA%90%E7%A0%81%EF%BC%89-76b900)](#硬件和平台验证)
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+> 当前实测覆盖：Windows 11 · 双 RTX 2080 Ti 22GB（扩容版）。其他平台的状态见[硬件和平台验证](#硬件和平台验证)。
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。下面是同一台 Windows 11 机器上的 `v0.1.0` 实测，包含 [60/60 条通过的并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)和原有长文、同机对照。速度测试每路输出 256 词元。
 
-## Models
+<table>
+<tr>
+<td width="50%" valign="top"><h3>381.0 / 325.0 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 4 × 120K</b><br>MTP 聚合解码 · 全重叠窗口 0.70 s / 0.84 s（NVLink / HostRing）</td>
+<td width="50%" valign="top"><h3>129.4 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 单路 480K</b><br>NVLink + MTP 解码 · 同配置大海捞针命中</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><h3>609.4 / 545.1 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 16 × 8K</b><br>MTP 聚合解码 · 稳态全重叠窗口 5.15 s / 5.75 s（NVLink / HostRing）</td>
+<td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K 池 · 16 × 8K</b><br>MTP 全重叠聚合解码 · NVLink / HostRing · 100% 路由专家驻显存</td>
+</tr>
+<tr>
+<td colspan="2" valign="top"><h3>1.84× / 2.52×</h3><b>Qwen4 Q4 · 同机对照 llama.cpp b13101 layer</b><br>单路 8K 后生成 256 词元 · OmniTP NVLink 无草稿 / MTP</td>
+</tr>
+</table>
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+## 为什么做 OmniTP
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+单看每一项，社区里都有人做过。OmniTP 把这些能力放进了同一个场景：Turing 双卡、原生 Windows、无桥 HostRing、512K 长上下文、GGUF 直读，并给出同机完整实测。
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+| 能力 | OmniTP | sfnx | ik_llama.cpp | llama.cpp（`-sm tensor`） | 上游 Strata | vLLM-2080Ti-Definitive |
+| --- | --- | --- | --- | --- | --- | --- |
+| 双卡怎么分工 | 每层张量并行（TP2） | 每层跨卡切分 | `-sm graph` 张量并行 | 张量并行（实验功能） | 分层流水线 | 张量并行（TP2） |
+| 卡间通信 | NVLink 核内直写或 HostRing，均不需要 NCCL | 自写 CUDA Graph 环形写入，不需要 NCCL | 双卡不需要 NCCL | 可不启用 NCCL 构建 | 每个验证窗口跨卡一次 | 依赖 NCCL 等通信库 |
+| 没有 NVLink 的 GeForce 双卡 | HostRing：禁用 P2P，经主机锁页内存中转，已实测 | 依赖 GPU 间 PCIe P2P 写入 | PCIe P2P；不支持时由 CUDA 经主机内存中转 | PCIe P2P；不支持时由 CUDA 经主机内存中转 | 分层交接流量小，走 PCIe | 公开配置以 NVLink 双卡为主 |
+| 运行平台 | 原生 Windows（实测）· Linux（已适配） | Linux（公开实测为 3×V100 PCIe） | Windows / Linux 源码编译 | Windows / Linux / macOS | Windows / Linux / macOS 安装包 | Linux（Docker） |
+| Turing（sm_75）专项优化 | INT8 Tensor Core 等专项计算核 | 构建目标不含 sm_75 | 通用 CUDA 路径 | 通用 CUDA 路径 | 通用 CUDA 路径 | SM75 专项补丁 |
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+第三方信息来自各项目公开文档，核对日期 2026-12-10：llama.cpp 以 `b13101` 为准，其余项目以当日公开主分支文档为准。[sfnx](https://github.com/johnfink8/sfnx) · [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) · [Strata](https://github.com/Niko1221/Strata/blob/main/docs/MULTI_GPU.md) · [vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive)。表中不放速度。llama.cpp 的同机实测见[同机对照](#llama-cpp-compare)；其余项目还没有在同一台机器上跑过，不做估算。
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfink8/sfnx](https://github.com/johnfink8/sfnx) 演化，统一入口命名为 `omnitp.exe`（Linux 为 `omnitp`），自动调度 `engines/` 中的特化核心模块，底层环境变量沿用 `FNX_*` 前缀。
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+## 实测性能（双 RTX 2080 Ti 22GB）
 
-</details>
+### 测试平台与口径
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+作者目前只有下表这一台 Windows 11、128 GiB 内存、双扩容版 RTX 2080 Ti 22GB 的机器，因此全量实测只覆盖这套配置。
 
-| Provider | Choices |
+| 项目 | 配置 |
 | --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+| 系统 | Windows 11（WDDM） |
+| CPU / 内存 | AMD Ryzen 9 5950X · 128 GiB DDR4 |
+| 显卡 | 2 × 魔改 RTX 2080 Ti 22GB（`sm_75`，每卡 22,528 MiB，功耗上限 250 W） |
+| 互连 | PCIe 3.0 ×8 · NVLink NV2 桥（每卡两条 25.781 GB/s 链路） |
+| 两种传输 | NVLink：`-Transport nvlink` 构建，卡间用 NVLink P2P 直写。HostRing：`-Transport hostring` 构建（CMake `OMNITP_NVLINK_P2P=OFF`），禁用 NVLink，走主机锁页内存传输。两者在同一台机器上测试，HostRing 未物理拆桥 |
+| 软件 | NVIDIA 驱动 621.14 · CUDA 13.5.37 · OmniTP `v0.1.0` 发布基线 |
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+全套 60 项并发矩阵与原 5 组实测使用同一套 `v0.1.0` 引擎源码；全部实测二进制的 SHA-256 见 [v0.1.0 实测报告](docs/BENCHMARKS_V010_2080TI.md)。
 
-</details>
+- **传输。** 同机测试 NVLink（`OMNITP_NVLINK_P2P=ON`）和 HostRing（`OMNITP_NVLINK_P2P=OFF`）。HostRing 测试时桥仍在机上，由构建开关禁用 GPU 间 P2P。
+- **计时。** 固定的带标签合成文本，各路内容不同。单路取引擎自报的预填充和解码速度，多路预填充为总输入除以全部入场耗时，聚合解码只计全部请求同时解码的窗口。每个用例测一次。
+- **口径。** `1K = 1,024 tokens`。矩阵统一用 INT8 KV、MTP（`--spec 4`）、前缀复用 0、KV 暂停 0。图上每路平均和聚合都单独标注。
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+### Qwen4-35B-A3B 并发实测（512K 池 · 每路 8K → 256）
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+下列吞吐依次为 NVLink / HostRing。
 
-The number in the name is the RAM the pack is made for.
+**Qwen4-35B-A3B · Q4 (UD-IQ4_XS)** — 100% 路由专家常驻显存，16 路聚合解码为 609.4 / 545.1 tok/s。
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+<p align="center"><img src="docs/media/omnitp/qwen4-q4-conc-zh.svg" alt="Qwen4-35B-A3B · Q4 (UD-IQ4_XS) 的聚合解码和预填充并发对照" width="960"></p>
 
-</details>
+**Qwen4-35B-A3B · Q6 (UD-Q6_K_XL)** — 100% 路由专家常驻显存且 0 次借位，16 路聚合解码为 517.9 / 471.1 tok/s。
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+<p align="center"><img src="docs/media/omnitp/qwen4-q6-conc-zh.svg" alt="Qwen4-35B-A3B · Q6 (UD-Q6_K_XL) 的聚合解码和预填充并发对照" width="960"></p>
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+**Qwen4-35B-A3B · Q8_0** — 86.9%–91.3% 的路由专家驻显存，其余以原 `Q8_0` 格式驻内存，8 路聚合解码达峰，为 398.8 / 360.4 tok/s。
 
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
+<p align="center"><img src="docs/media/omnitp/qwen4-q8-conc-zh.svg" alt="Qwen4-35B-A3B · Q8_0 的聚合解码和预填充并发对照" width="960"></p>
 
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
+#### Qwen4 Q4 超长上下文
 
-</details>
+512K 池，`UD-IQ4_XS`，MTP（`--spec 4`），每路输出 256 词元。每格为预填充 / 聚合解码（tok/s）。
 
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+| 路数 × 每路输入 | NVLink | HostRing |
+| --- | ---: | ---: |
+| 1 × 64K | 3,922.7 / 182.7 | 3,450.3 / 167.2 |
+| 1 × 256K | 3,073.1 / 146.7 | 未测 |
+| 1 × 480K | 2,406.7 / 129.4 | 未测 |
+| 4 × 120K | 3,521.5 / 381.0 | 3,268.8 / 325.0 |
 
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+4 × 120K 共读入 480K，全重叠窗口为 0.70 s / 0.84 s，每路平均为 95.2 / 81.2 tok/s（NVLink / HostRing）。
 
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
+<a id="llama-cpp-compare"></a>
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+#### 同机对照：llama.cpp b13101
 
-</details>
+同一台装有 NVLink 桥的机器，同一份 `UD-IQ4_XS` GGUF。llama.cpp 使用 `b13101`（`882eca0e0`），全部层放进显存，两卡等分（`-ts 1/1`），使用 INT8 KV 和 Flash Attention。
 
-<a id="the-other-sizes"></a>
+| 测量（tok/s） | llama.cpp（tensor / layer） | OmniTP 无草稿（HostRing / NVLink） | OmniTP MTP（HostRing / NVLink） |
+| --- | ---: | ---: | ---: |
+| 8K 预填充 | 2,228.2 / 2,981.3 | 3,906.5 / 4,000.2 | 3,819.3 / 4,022.6 |
+| 8K 后生成 256 | 75.8 / 78.5 | 134.9 / 144.5 | 168.8 / 198.2 |
+| 64K 后生成 256 | 75.2 / 未测 | 未测 | 167.2 / 182.7 |
 
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
+对比 llama.cpp 较快的 `layer`，OmniTP NVLink 的 8K 后生成速度为无草稿 1.84×、MTP 2.52×。llama-bench 使用随机词元、测三次取平均。OmniTP 使用带标签的固定文本、512K 池、每项测一次。`-sm row` 加载失败。详见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
 
-## Install
+<a id="needle-480k"></a>
 
-<a id="option-a-the-strata-app"></a>
+#### 480K 大海捞针
 
-### Desktop app
+`UD-IQ4_XS`、NVLink、512K 配置、MTP。输入为 491,520 词元的古登堡计划公版书长文，在第 245,760 个词元处（正中间）埋入一句 `Archive record: The confidential launch authorization token is OMNITP-7492-SIGMA.`，文末提问要求只回答这个密钥。预填充 2,411.2 tok/s，请求共 204.05 秒，模型生成 13 个词元后自然停止，原始输出为 `OMNITP-7492-SIGMA<|im_end|>`，密钥完全命中，后面是模型的结束标记。本项只测了 1 次（[v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)第 5 组）。
 
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
+### Qwen3.8-Flash-Next 并发实测（128K 池 · 每路 4K → 256）
 
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
+`v0.1.0` 已跑通以下三种量化的双卡并发，统一加载外置 MTP（`--spec 4`）。16 × 8K 探测未获得全重叠窗口，正式矩阵统一为每路 4K。`v0.2.0` 将重点优化该模型。下列吞吐依次为 NVLink / HostRing。
 
-<sub>Files: `Strata-0.2.27-windows-x64-setup.exe` · `Strata-0.2.27-linux-x86_64.AppImage` · `Strata-0.2.27-macos-arm64.dmg`</sub>
+**Qwen3.8-Flash-Next · Q2_0** — 16 路聚合解码为 348.4 / 305.5 tok/s。
 
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
+<p align="center"><img src="docs/media/omnitp/flash-next-q2-conc-zh.svg" alt="Qwen3.8-Flash-Next · Q2_0 的聚合解码和预填充并发对照" width="960"></p>
 
-<a id="option-b-the-terminal-one-line"></a>
+**Qwen3.8-Flash-Next · IQ3_XXS** — 16 路聚合解码为 276.6 / 244.8 tok/s。
 
-### Terminal app
+<p align="center"><img src="docs/media/omnitp/flash-next-iq3-conc-zh.svg" alt="Qwen3.8-Flash-Next · IQ3_XXS 的聚合解码和预填充并发对照" width="960"></p>
 
-Prefer the terminal? Install Strata, then run **`strata launch`**.
+**Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)** — 37.8%–40.4% 的路由专家驻双卡显存，其余以原量化从内存按需读回，8 路聚合解码达峰，为 91.8 / 89.5 tok/s。
 
-<details open>
-<summary><b>Install commands</b></summary>
+<p align="center"><img src="docs/media/omnitp/flash-next-q4-conc-zh.svg" alt="Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL) 的聚合解码和预填充并发对照" width="960"></p>
 
-**Linux / Mac**
+#### Q2_0 单路 8K 草稿对比
 
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
+NVLink、64K 池、单路输入 8K、生成 256 词元。
 
-**Windows PowerShell**
+| 草稿 | 预填充 (tok/s) | 解码 (tok/s) |
+| --- | ---: | ---: |
+| 无（`--spec 0`） | 2,242.3 | 85.6 |
+| MTP（`--spec 4`） | 2,055.8 | 126.6 |
+| DFlash2（`--spec 6`） | 2,070.9 | 138.2 |
+
+## 快速开始
+
+### 路径 A · 下载 Windows 绿色包（双卡 sm_75）
+
+安装支持 CUDA 13.5 的 NVIDIA 驱动、Python 3.10+ 和 Git。绿色包内附 CUDA 和 Visual C++ 运行库，无需安装 CUDA Toolkit 或 Visual Studio。在 PowerShell 执行以下命令，直接下载并解压 [v0.1.0 发布页](https://github.com/Assassin114/OmniTP/releases/tag/v0.1.0) 中的绿色包：
 
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+git clone --branch main https://github.com/Assassin114/OmniTP.git
+Set-Location OmniTP
+curl.exe -fL https://github.com/Assassin114/OmniTP/releases/download/v0.1.0/OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -o ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip
+Expand-Archive -LiteralPath ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -DestinationPath ../OmniTP-build
 ```
 
-On Windows, open a new terminal afterwards. Then:
+接着在当前仓库目录执行下方「下载模型并启动」。若要独立使用包内配置，在解压目录运行包内的 `QUICKSTART.txt` 所列命令。包内配置的 `./omnitp.exe`、`./models` 和 `./tokenizer` 都从当前工作目录解析。
+
+### 路径 B · 从源码编译（Windows / Linux）
+
+在仓库根目录准备好 Python 3.10+、CMake 3.25+、Ninja 和 CUDA Toolkit。Windows 使用 Visual Studio 2022 C++ 生成工具，Linux 使用该 CUDA 版本支持的 C++17 编译器。
+
+```powershell
+.\scripts\build_omnitp.ps1 -Model q4_35b -Arch 75 -Transport both -Cards 2 -RunTests
+```
+
+```bash
+MODEL=q4_35b ARCH=75 TRANSPORT=both CARDS=2 RUN_TESTS=1 bash scripts/build_omnitp.sh
+```
+
+修改 `Arch` / `ARCH` 和 `Cards` / `CARDS` 可构建其他算力和卡数。构建 Flash-Next 时把模型参数换成 `fnx`。产物位于 `../OmniTP-build/`，包含 `omnitp.exe`（Linux 为 `omnitp`）和 `engines/`。Linux 目前尚无真机验证。
+
+### 下载模型并启动
+
+在仓库根目录执行。两条路径共用这些步骤，Qwen4 Q4 两个分卷约 32 GB。
 
 ```sh
-strata launch
+python -m pip install -r terminal/requirements.txt huggingface_hub
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir ./models
+python scripts/export_tokenizer.py --gguf models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out .
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+Windows：
+
+```powershell
+../OmniTP-build/omnitp.exe --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+python scripts/serve_omnitp.py --config configs/omnitp-win.json --port 8080
+```
+
+Linux：
+
+```bash
+../OmniTP-build/omnitp --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+python scripts/serve_omnitp.py --config configs/omnitp-linux.json --port 8080
+```
+
+另开终端发送首条请求。PowerShell 使用 `curl.exe`，Linux 使用 `curl`。
+
+```powershell
+'{"model":"Qwen4-35B-A3B-UD-IQ4_XS","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":32}' | curl.exe http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' --data-binary '@-'
+```
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-UD-IQ4_XS","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":32}'
+```
+
+### 切换传输、开启 MTP 或运行 Flash-Next
+
+- **传输**：默认检测参与显卡间的双向 P2P。连通且有 NVLink 模块时选 NVLink，其余情况选 HostRing。强制 HostRing 可用 [Windows 模板](configs/omnitp-q4-win-hostring.json) 或 [Linux 模板](configs/omnitp-q4-linux-hostring.json)。也可以设置 `OMNITP_TRANSPORT=hostring`（PowerShell 用 `$env:OMNITP_TRANSPORT = 'hostring'`），或在配置 `args` 里加入 `"--omnitp-transport", "hostring"`。需要指定卡数时用 `OMNITP_CARDS`，默认使用全部可见卡。
+- **MTP 和 4 路并发**：先执行下方下载命令。然后在配置 `args` 中加入 `"--mtp", "./models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"`，将 `"--spec", "0"` 改为 `"--spec", "4"`，将 `"--batch", "1"` 改为 `"--batch", "4"`。`--spec 0` 只支持单路。
+- **Flash-Next**：执行下方两条 Flash-Next 命令，再把配置的 `--native` 值换成下方 GGUF、`tokenizer` 改为 `./flash-next/tokenizer`、`model_name` 改为 `Qwen3.8-Flash-Next-Q2_0`，用 `--max-context 65536 --batch 1 --spec 0` 启动。启动器会自动选择 `fnx` 模块；若源码编译时没有构建它，先重复路径 B 的编译并指定 `fnx`。
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir ./models
+hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "Q2_0/*" --local-dir ./models/flash-next
+python scripts/export_tokenizer.py --gguf models/flash-next/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf --out ./flash-next
+```
+
+### 复现实测
+
+先关掉服务，让两张卡空闲。把命令里的路径换成你自己的。以下是 Windows 上的两项主推用例。
+
+```powershell
+python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
+python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+```
+
+以下是对应的 Linux 命令，尚未在 Linux 真机实测。
+
+```bash
+python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
+python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+```
+
+这个脚本固定使用 INT8 KV 和 `--spec 4`。无草稿用例的引擎参数和 llama-bench 命令见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
+
+在仓库根目录运行 `python tools/render_readme_charts.py`，即可仅凭仓库数据重绘全部 12 张中英文 SVG。60 项正式实测记录已公开。 [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
+
+## 硬件和平台验证
+
+作者目前只有上述一台 Windows 11、128 GiB 内存、双扩容版 RTX 2080 Ti 22GB 的测试机，全量实测仅覆盖该平台。Linux 构建脚本 `build_omnitp.sh`、配置 `configs/omnitp-*linux*.json` 和基准脚本 `bench_concurrency.py` 已完成代码级修复和静态核查，尚未在 Linux 真机完成适配验证。欢迎使用 Linux、其他显卡或不同内存、显存配置的社区开发者提交实测结果。
+
+| 硬件或平台 | 验证状态 |
+| --- | --- |
+| 双 RTX 2080 Ti 22GB · Windows 11 WDDM · TP2 · NVLink / HostRing | 已完成真机全量实测，含 HTTP 服务冒烟 |
+| NVIDIA `sm_80/86/89/90/120`、Linux、TP3 / TP4 / TP8、AMD HIP | 已适配相应源码和构建路径，支持范围取决于模型尺寸和后端，待社区贡献真机数据 |
+
+提交社区实测时，请附上以下六项：
+
+1. 显卡型号、卡数、每卡显存和互连方式。
+2. 操作系统、驱动和 CUDA 或 ROCm 版本。
+3. 项目版本或提交、构建参数和传输方式。
+4. 模型、量化、草稿配置和 KV 格式。
+5. 上下文上限、路数、每路输入和输出词元数。
+6. 预填充、聚合生成、每路平均、剩余显存，以及输出哈希或日志。
+
+<a id="how-does-it-work"></a>
+
+<details>
+<summary>引擎原理与 15 个环境变量</summary>
+
+- **计算核。** 在 SM75 上，稠密投影按窗口形状选用 INT8 Tensor Core（IMMA）。QSA 稀疏注意力是模型原生结构，引擎在长窗口时用 Tensor Core 计算它，宽窗口时把 Hyper-Connection（HC）分到两张卡。低比特专家直接读取打包权重。
+- **通信与调度。** NVLink 在计算核内直写对端显存，HostRing 经锁页内存中转。多路请求共用 CUDA Graph，按实时耗时调节草稿窗口和调度。
+- **显存。** 动态专家池可以把冷专家的显存槽位借给 KV，并保护热门专家不被反复换出。MTP 和 DFlash2 草稿层可选。
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `FNX_ARENA` | 1 | 动态专家池：冷专家槽位可借给 KV。设为 0 时关闭借位 |
+| `FNX_EXPERT_RAM_GIB` | Qwen4 为 0 | 留在内存的冷专家预算（GiB）。设为 `off` 且 `FNX_ARENA=0` 时关闭专家缓存 |
+| `FNX_Q8S_IMMA_TABLE` | 1 | 按窗口形状选择 SM75 的 INT8 Tensor Core 计算核 |
+| `FNX_QSA_TC_DECODE` | 1 | 长窗口时用 Tensor Core 计算 QSA 稀疏注意力 |
+| `FNX_HC_TP2_WIDE` | 1 | 宽窗口时把 Hyper-Connection（HC）分到两张卡 |
+| `FNX_DF2_TP2_HEAD` | 1 | 双卡并行执行 DFlash2 草稿头 |
+| `FNX_EMA_PLANNER` | 1 | 按实时耗时调整草稿窗口与调度 |
+| `FNX_TRIM_MTP_KV` | 1 | 未挂载 MTP 草稿层时裁掉 MTP 专用 KV 槽位，含只用 DFlash2 或不用草稿的情况 |
+| `FNX_EC_HOT_PROTECT` | 1 | 减少热门专家被换出显存 |
+| `FNX_AUTO_RAM_GIB` | 0 | 自动调整专家内存预算，可选更高的显存驻留 |
+| `FNX_DF2_DUAL_GPU` | 0 | 多路草稿交替使用两张卡 |
+| `FNX_ROLLING_SUFFIX` | 0 | 启用跨请求后缀索引 |
+| `FNX_GRAPH_SAMPLE` | 0 | 在 CUDA Graph 内执行采样 |
+| `FNX_PINNED_CACHE_MIB` | 0 | 锁页内存缓存容量（MiB） |
+| `FNX_CPU_COLD_MOE` | 0 | 允许 CPU 异步计算冷专家 |
 
 </details>
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+## 路线图与致谢
 
-<a id="build-from-source"></a>
+`v0.2.0` 将重点深度优化 `Qwen3.8-Flash-Next`，优先覆盖更长的活跃输入和更高精度的量化。OmniTP 使用 [MIT 协议](LICENSE)，感谢 [Niko1221/Strata](https://github.com/Niko1221/Strata) 和 [johnfink8/sfnx](https://github.com/johnfink8/sfnx)。
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+[工程与维护说明](OMNITP.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)

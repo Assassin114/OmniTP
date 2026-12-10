@@ -12,22 +12,28 @@ namespace {
 // the jobs; with an ExpertCache (ec.n_slots) its first warp then plans the layer's slots (cache_plan).
 constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR;   // two warps per logit row
 
-// one warp: the layer's jobs whose experts are in a slot keep it (ref 2: not to be taken); each other one takes the
-// slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0), its old
-// expert pointing back at RAM. The hand goes round the pool's slots past its lent ones. list: how many took a slot,
-// then their ids
-__device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list) {
+// One warp pins this layer's hits before assigning its misses. CLOCK skips pinned and lent slots,
+// ages the slots it passes, and takes the first with zero heat. The legacy mode uses refs 0/1/2.
+// A miss enters at heat one; repeated hits can retain up to three passes of protection.
+template <bool Stats = false>
+__device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list,
+                           unsigned long long* stats = nullptr) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
-        if (lane == 0) list[0] = 0;
+        if (lane == 0) {
+            list[0] = 0;
+            if constexpr (Stats) atomicAdd(&stats[0], (unsigned long long) nj);
+        }
         return;
     }
     const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent;
     for (int j = lane; j < nj; j += 32)
-        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
+        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0)
+            ec.ref[s] = cache_pin(ec.ref[s], ec.hot_protect);
     __syncwarp();
     int hand = ec.hand[p] - s0, k = 0;   // within the slots not lent
+    unsigned evictions = 0;
     if (hand < 0 || hand >= n) hand = 0;
     // the misses found 32 jobs at a time (a load each, side by side), then taken in job order
     for (int j0 = 0; j0 < nj; j0 += 32) {
@@ -41,19 +47,22 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 const unsigned char r = ec.ref[idx];
                 const unsigned free = __ballot_sync(0xffffffffu, r == 0);
                 const int f = free ? __ffs(free) - 1 : 32;
-                if (lane < f && r == 1) ec.ref[idx] = 0;
+                const unsigned char aged = cache_age(r, ec.hot_protect);
+                if (lane < f && aged != r) ec.ref[idx] = aged;
+                __syncwarp();
                 if (free) victim = s0 + (hand + f) % n;
                 hand = (hand + (free ? f + 1 : 32)) % n;
             }
             if (lane == 0) {
                 if (const int o = ec.owner[victim]; o >= 0) {
+                    if constexpr (Stats) ++evictions;
                     ec.slot_of[o] = -1;
                     ec.ep_gu[o] = ec.host_gu[o];
                     ec.ep_dn[o] = ec.host_dn[o];
                 }
                 ec.owner[victim] = g;
                 ec.slot_of[g] = victim;
-                ec.ref[victim] = 2;
+                ec.ref[victim] = cache_pin(0, ec.hot_protect);
                 char* at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
                 ec.ep_gu[g] = at;
                 ec.ep_dn[g] = at + ec.dn_off[p];
@@ -63,10 +72,19 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             __syncwarp();
         }
     }
-    for (int j = lane; j < nj; j += 32) ec.ref[ec.slot_of[base + jobs[j].w]] = 1;
+    for (int j = lane; j < nj; j += 32) {
+        unsigned char& r = ec.ref[ec.slot_of[base + jobs[j].w]];
+        r = cache_unpin(r, ec.hot_protect);
+    }
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
         list[0] = k;
+        if constexpr (Stats) {
+            atomicAdd(&stats[0], (unsigned long long) nj);
+            atomicAdd(&stats[1], (unsigned long long) k);
+            atomicAdd(&stats[2], (unsigned long long) evictions);
+            atomicAdd(&stats[3], (unsigned long long) k * ec.slot_bytes[p]);
+        }
     }
 }
 
@@ -80,7 +98,25 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
     if ((int) blockIdx.x >= nrr) {
-        shexp_up_block<T>(su, blockIdx.x - nrr);
+        const int bx = blockIdx.x - nrr;
+        constexpr int TT = 3;
+        if constexpr (T <= TT) {
+            shexp_up_block<T>(su, bx);
+        } else {
+            // Limit the number of live activation values while retaining the column reduction of each token.
+            ShexpUp tile = su;
+#pragma unroll 1
+            for (int t = 0; t + TT <= T; t += TT) {
+                shexp_up_block<TT>(tile, bx);
+                tile.y += (size_t) TT * (su.cols / 32);
+                if (tile.tq) {
+                    tile.tq += (size_t) TT * su.cols;
+                    tile.td += (size_t) TT * (su.cols / 32);
+                }
+                tile.w.out[0] += (size_t) TT * su.w.stride[0];
+            }
+            if constexpr (T % TT != 0) shexp_up_block<T % TT>(tile, bx);
+        }
         return;
     }
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp / RR_WPR, half = warp % RR_WPR;
@@ -88,29 +124,23 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     __shared__ float rsum[T][RR_THREADS / 32];
     if (row < L) {
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
-        float4 wv[NC];
+        float sums[T] = {};
+        // Share each weight vector across the tokens. Keep only one column step's weights
+        // live at a time, and accumulate each token's dot product in the original order.
+#pragma unroll 1
+        for (int i = 0; i < NC; ++i) {
+            const float4 w = __ldg(w4 + i * 32 + lane);
+            const float4* x4 = reinterpret_cast<const float4*>(x) + (half * NC + i) * 32 + lane;
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
-        // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
-        // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
-#pragma unroll
-        for (int t = 0; t < T; t += 2) {
-            const bool two = t + 1 < T;
-            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
-            const float4* y4 = two ? x4 + N / 4 : x4;
-            float a = 0.f, c = 0.f;
-#pragma unroll
-            for (int i = 0; i < NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
-                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
-                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+            for (int t = 0; t < T; ++t) {
+                const float4 b = x4[(size_t) t * (N / 4)];
+                sums[t] += w.x * b.x + w.y * b.y + w.z * b.z + w.w * b.w;
             }
-            a = wsum(a);
-            c = wsum(c);
-            if (lane == 0) {
-                rsum[t][warp] = a;
-                if (two) rsum[t + 1][warp] = c;
-            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float sum = wsum(sums[t]);
+            if (lane == 0) rsum[t][warp] = sum;
         }
     }
     __syncthreads();
@@ -201,45 +231,14 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     if (warp == 0) cache_plan(gu, nj, layer, ec, list);
 }
 
-// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
-template <GgmlType type, int G, int TT>
-__device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
-                                         int y_stride, float* tmp) {
-    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
-    constexpr int per_block = qi / vdr;
-    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
-    constexpr int bpi = G / per_block;
-    const int gl = threadIdx.x % G, bpr = ncols / qk;
-    if (live)
-#pragma unroll 8
-        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
-            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
-#pragma unroll
-            for (int j = 0; j < TT; ++j)
-                if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
-        }
-}
-
-// TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
-template <int G, int TT = MAXT>
-__device__ __forceinline__ void job_store(const float* tmp, int n, bool live, int row, const int* outs, float* out, int out_stride) {
-    const int gl = threadIdx.x % G;
-#pragma unroll
-    for (int j = 0; j < TT; ++j) {
-        if (j >= n) break;
-        float v = tmp[j];
-#pragma unroll
-        for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (live && gl == 0) out[(size_t) outs[j] * out_stride + row] = v;
-    }
-}
-
 // one thread's dot of U columns of a weight row (its unit `u`) with one q8_1 activation row
 template <GgmlType type, int U>
 __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q8_1* y) {
     constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
     float s = 0.f;
-    if constexpr (U % qk == 0) {
+    if constexpr (type == T_Q2_0 && U == 32) {
+        return vdot<type>(wrow, y + (u / 2) * 2, u / 2, (u % 2) * VDR_Q2_0);
+    } else if constexpr (U % qk == 0) {
 #pragma unroll
         for (int b = 0; b < U / qk; ++b) {
             const int kbx = u * (U / qk) + b;
@@ -253,6 +252,9 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
 }
 
 #include "moe_w.cuh"
+#if !FNX_HIP && FNX_KPART == 2
+#include "moe_k_dot.cuh"
+#endif
 
 // gate|up: rows [0, 2 * ffs) of each job [0, *njobs)
 template <GgmlType TA, int G, int TT>
@@ -266,9 +268,14 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
     const int row = blockIdx.x * (MMVQ_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    if constexpr (native_low_quant<TA>) {
+        native_job_rows<TA, G, TT>(wr, live, row, w.ncols, jb.n, y, jb.y, w.ncols / 32, jb.out, out, w.nrows);
+    } else {
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    }
 }
 
 // down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
@@ -293,6 +300,76 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
     h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
+
+#if !FNX_HIP && FNX_KPART == 2
+template <GgmlType TA, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_fast(MoeW w, const Job* jobs, const int* njobs,
+                                                              const float* gu, float* out) {
+    if (blockIdx.y >= *njobs) return;
+    const Job& job = jobs[blockIdx.y];
+    extern __shared__ __align__(4) unsigned char storage[];
+    auto* hq = reinterpret_cast<block_q8_1*>(storage);
+    const int nb = w.ncols / 32;
+    if constexpr (PRE) {
+        for (int i = threadIdx.x; i < job.n * nb * 9; i += DN_THREADS) {
+            const int h = i / 9;
+            reinterpret_cast<int*>(hq)[i] = reinterpret_cast<const int*>(&g_moe_hq[job.y[h/nb]][h%nb])[i%9];
+        }
+    } else {
+        const int lane = threadIdx.x % 32;
+        const float* g = gu + (size_t)job.y[0] * 2 * w.ncols;
+        for (int b = threadIdx.x / 32; b < nb; b += DN_THREADS / 32) {
+            const float x = silu_(g[b*32 + lane]) * g[w.ncols + b*32 + lane];
+            const float amax = wmax(fabsf(x)), sum = wsum(x), d = amax / 127.f;
+            hq[b].qs[lane] = amax == 0.f ? 0 : (int8_t) roundf(x / d);
+            if (!lane) hq[b].ds = make_half2(__float2half(d), __float2half(sum));
+        }
+    }
+    __syncthreads();
+    constexpr int G = 16;
+    const int row = blockIdx.x * (DN_THREADS/G) + threadIdx.x/G, u = threadIdx.x % G;
+    const bool live = row < w.nrows && u < nb;
+    float scale;
+    int words[8];
+    if (live) {
+        const char* wr = moe_expert(w, job.w) + (size_t)row * w.row_a;
+        if constexpr (TA == T_Q2_0) {
+            const block_q8_1* sub = hq;
+            int unused0, unused1;
+            moe_k_group<TA>(wr, u/2, u%2, sub, words, scale, unused0, unused1);
+        } else {
+            using Block = std::conditional_t<TA == T_Q4_0, block_q4_0, block_iq4_nl>;
+            const auto& w4 = reinterpret_cast<const Block*>(wr)[u];
+            scale = __half2float(w4.d);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned packed = get_int_b2(w4.qs, i);
+                if constexpr (TA == T_Q4_0) {
+                    words[i] = packed & 0x0f0f0f0f;
+                    words[4+i] = (packed >> 4) & 0x0f0f0f0f;
+                } else {
+                    const int2 v = get_int_from_table_16(packed, kvalues_iq4nl);
+                    words[i] = v.x;
+                    words[4+i] = v.y;
+                }
+            }
+        }
+    }
+#pragma unroll 1
+    for (int j = 0; j < (PRE ? job.n : 1); ++j) {
+        float v = 0.f;
+        if (live) {
+            const block_q8_1& a = hq[j*nb + u];
+            int dot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dot = qd_dp4a(words[i], get_int_b4(a.qs, i), dot);
+            if constexpr (TA == T_Q4_0) v = scale * (dot * __low2float(a.ds) - 8.f * __high2float(a.ds));
+            else v = (scale * __low2float(a.ds)) * dot;
+        }
+        moe_k_store<G>(v, row < w.nrows, row, job.out[j], out, w.nrows);
+    }
+}
+#endif
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
 // extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
@@ -345,7 +422,10 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
 }
 
 template <GgmlType type> constexpr int per_block_of() { return qtraits<type>::qi / vdr_of<type>(); }
-template <GgmlType type> constexpr bool unit_ok(int U) { return U % qtraits<type>::qk == 0; }
+template <GgmlType type> constexpr bool down_shape_ok(int cols) {
+    return cols > 0 && cols % qtraits<type>::qk == 0 && cols % DN_U == 0 && cols / DN_U <= DN_MAXB &&
+           (type == T_Q2_0 || DN_U % qtraits<type>::qk == 0);
+}
 
 // lanes per row: enough to keep every block of a row busy (as mmvq picks them)
 template <GgmlType TA> int moe_g(int ncols) {
@@ -367,12 +447,17 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu_big(MoeW w, const BigJo
     const int row = blockIdx.x * (MMVQ_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
+    if constexpr (native_low_quant<TA>) {
+        const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+        native_job_rows<TA, G, 4>(wr, live, row, w.ncols, jb.n, y, jb.y, w.ncols / 32, jb.out, out, w.nrows);
+    } else {
 #pragma unroll 1
-    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
-        const int nb = min(MAXT, jb.n - b0);
-        float tmp[MAXT] = {};
-        job_rows<TA, G, MAXT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
-        job_store<G>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
+        for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
+            const int nb = min(MAXT, jb.n - b0);
+            float tmp[MAXT] = {};
+            job_rows<TA, G, MAXT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
+            job_store<G>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
+        }
     }
 }
 
@@ -422,7 +507,7 @@ template <GgmlType TA>
 void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, float* out,
                     cudaStream_t s) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+        if (!down_shape_ok<TA>(w.ncols))
             throw std::runtime_error("moe_down: shape or type does not fit the units");
         const int rpb = DN_THREADS / (w.ncols / DN_U);
         k_moe_down_big<TA><<<dim3((w.nrows + rpb - 1) / rpb, njobs_cap), DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
@@ -435,6 +520,7 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
         k_moe_gu_big<TA, g><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, (const block_q8_1*) in, out);                 \
         return;                                                                                                          \
     }
+    if constexpr (TA == T_Q2_0) { if (G == 2) FNX_MB(2) }
     if constexpr (per_block_of<TA>() <= 4) { if (G == 4) FNX_MB(4) }
     if constexpr (per_block_of<TA>() <= 8) { if (G == 8) FNX_MB(8) }
     if constexpr (per_block_of<TA>() <= 16) { if (G == 16) FNX_MB(16) }
@@ -445,24 +531,36 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 // the gate|up kernel for a window of T rows (a job holds at most T)
 template <GgmlType TA, int G>
 void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out) {
-    switch (T) {
-        case 1: k_moe_gu<TA, G, 1><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 2: k_moe_gu<TA, G, 2><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 3: k_moe_gu<TA, G, 3><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 4: k_moe_gu<TA, G, 4><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 5: k_moe_gu<TA, G, 5><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 6: k_moe_gu<TA, G, 6><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 7: k_moe_gu<TA, G, 7><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 8: k_moe_gu<TA, G, 8><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 9: k_moe_gu<TA, G, 9><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 10: k_moe_gu<TA, G, 10><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 11: k_moe_gu<TA, G, 11><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 12: k_moe_gu<TA, G, 12><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 13: k_moe_gu<TA, G, 13><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 14: k_moe_gu<TA, G, 14><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 15: k_moe_gu<TA, G, 15><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 16: k_moe_gu<TA, G, 16><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        default: throw std::runtime_error("moe gate|up: T out of range");
+    if constexpr (native_low_quant<TA>) {
+        switch (T) {
+            case 1: k_moe_gu<TA, G, 1><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); return;
+            case 2: k_moe_gu<TA, G, 2><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); return;
+            case 3: k_moe_gu<TA, G, 3><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); return;
+            default:
+                if (T < 1 || T > MAXT) throw std::runtime_error("moe gate|up: T out of range");
+                k_moe_gu<TA, G, 4><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out);
+                return;
+        }
+    } else {
+        switch (T) {
+            case 1: k_moe_gu<TA, G, 1><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 2: k_moe_gu<TA, G, 2><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 3: k_moe_gu<TA, G, 3><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 4: k_moe_gu<TA, G, 4><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 5: k_moe_gu<TA, G, 5><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 6: k_moe_gu<TA, G, 6><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 7: k_moe_gu<TA, G, 7><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 8: k_moe_gu<TA, G, 8><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 9: k_moe_gu<TA, G, 9><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 10: k_moe_gu<TA, G, 10><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 11: k_moe_gu<TA, G, 11><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 12: k_moe_gu<TA, G, 12><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 13: k_moe_gu<TA, G, 13><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 14: k_moe_gu<TA, G, 14><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 15: k_moe_gu<TA, G, 15><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            case 16: k_moe_gu<TA, G, 16><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+            default: throw std::runtime_error("moe gate|up: T out of range");
+        }
     }
 }
 
@@ -470,12 +568,14 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
 // expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so every row sums its terms in the same order and the answers are the same bits
 template <GgmlType TA, int G, int TT>
 __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
-    if ((int) blockIdx.y < sd_rows) {
-        shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
+                                                           const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows, int T) {
+    const int tiles = native_low_quant<TA> ? (T + TT - 1) / TT : 1;
+    const int ji = (int) blockIdx.y - sd_rows * tiles;
+    if (ji < 0) {
+        if constexpr (native_low_quant<TA>) shexp_down_tile<TT>(sd, blockIdx.y, sd_rows, T);
+        else shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
         return;
     }
-    const int ji = blockIdx.y - sd_rows;
     if (ji >= *njobs) return;
     __shared__ Job jb;
     if (threadIdx.x == 0) jb = jobs[ji];
@@ -483,9 +583,14 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
     const int row = blockIdx.x * (Q8S_THREADS / G) + threadIdx.x / G;
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
-    float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+    if constexpr (native_low_quant<TA>) {
+        native_job_rows<TA, G, TT>(wr, live, row, w.ncols, jb.n, y, jb.y, w.ncols / 32, jb.out, out, w.nrows);
+    } else {
+        float tmp[TT] = {};
+        job_rows<TA, G, TT>(wr, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+        job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
+    }
 }
 
 template <GgmlType TA>
@@ -494,11 +599,22 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
     const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-    switch (T) {
-        FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
-        FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
-        default: throw std::runtime_error("moe gate|up (shared expert): T out of range");
+#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows, t); break;
+    if constexpr (native_low_quant<TA>) {
+        switch (T) {
+            FNX_GS(1) FNX_GS(2) FNX_GS(3)
+            default: {
+                if (T < 1 || T > MAXT) throw std::runtime_error("moe gate|up (shared expert): T out of range");
+                const dim3 tiled(gx, njobs_max + sd_rows * ((T + 3) / 4));
+                k_moe_gu_sd<TA, 32, 4><<<tiled, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows, T);
+            }
+        }
+    } else {
+        switch (T) {
+            FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
+            FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
+            default: throw std::runtime_error("moe gate|up (shared expert): T out of range");
+        }
     }
 #undef FNX_GS
 }
@@ -507,9 +623,26 @@ template <GgmlType TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
                 cudaStream_t s, int T) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+        if (!down_shape_ok<TA>(w.ncols))
             throw std::runtime_error("moe_down: shape or type does not fit the units");
         const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
+#if !FNX_HIP && FNX_KPART == 2
+        if constexpr (TA == T_Q2_0 || TA == T_Q4_0 || TA == T_IQ4_NL) {
+            // The Flash-Next 320-column measurements favor the legacy path at T=1.
+            if (w.ncols / DN_U <= 16 && fast_moe_lowq_enabled(w.ncols == 320 && T >= 4)) {
+                if (T < 1 || T > MAXT || njobs_max != T * TOPK) throw std::runtime_error("moe_down: invalid window");
+                const dim3 grid((w.nrows + 15) / 16, njobs_max);
+                const size_t shared = T * (w.ncols / DN_U) * sizeof(block_q8_1);
+                if (T >= 2) {
+                    k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+                    k_moe_down_fast<TA, true><<<grid, DN_THREADS, shared, s>>>(w, jobs, njobs, (const float*)in, out);
+                } else {
+                    k_moe_down_fast<TA, false><<<grid, DN_THREADS, shared, s>>>(w, jobs, njobs, (const float*)in, out);
+                }
+                return;
+            }
+        }
+#endif
         const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
         const size_t smem = sizeof(float) * T * DN_THREADS;
         if (T > 8) {

@@ -127,3 +127,9 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# OmniTP local build/result/bundle outputs
+OmniTP-build*/
+OmniTP-results*/
+/results/
+*.bundle

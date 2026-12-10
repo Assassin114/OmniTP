@@ -1,3 +1,4 @@
+#include <type_traits>
 // fnx kernels. Quantized dot products are ggml's (vecdotq.cuh) arithmetic in qdot.cuh, the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
@@ -123,6 +124,9 @@ template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, co
     else if constexpr (type == T_Q6_K) return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
     else if constexpr (type == T_IQ4_NL) return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs);
     else if constexpr (type == T_IQ4_XS) return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_Q2_0) return vec_dot_q2_0_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ2_XXS) return vec_dot_iq2_q8_1<false>(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ2_XS) return vec_dot_iq2_q8_1<true>(v, y, kbx, iqs);
 #if FNX_HIP
     else if constexpr (type == T_IQ3_S) return fnx_vec_dot_iq3_s_q8_1(v, y, kbx, iqs);
 #else
@@ -151,7 +155,61 @@ template <GgmlType type> constexpr int vdr_of() {
     else if constexpr (type == T_IQ4_XS) return VDR_IQ4_XS;
     else if constexpr (type == T_IQ3_S) return VDR_IQ3_S;
     else if constexpr (type == T_IQ3_XXS) return VDR_IQ3_XXS;
+    else if constexpr (type == T_Q2_0) return VDR_Q2_0;
+    else if constexpr (type == T_IQ2_XXS) return VDR_IQ2_XXS;
+    else if constexpr (type == T_IQ2_XS) return VDR_IQ2_XS;
     else return VDR_IQ2_S;
+}
+
+template <GgmlType type>
+constexpr bool native_low_quant = type == T_Q2_0 || type == T_IQ2_XXS || type == T_IQ2_XS;
+
+// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
+template <GgmlType type, int G, int TT>
+__device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
+                                         int y_stride, float* tmp) {
+    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
+    constexpr int per_block = qi / vdr;
+    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
+    constexpr int bpi = G / per_block;
+    const int gl = threadIdx.x % G, bpr = ncols / qk;
+    if (live)
+#pragma unroll (native_low_quant<type> ? 1 : 8)
+        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+#pragma unroll
+            for (int j = 0; j < TT; ++j)
+                if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+        }
+}
+
+// TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
+template <int G, int TT = MAXT>
+__device__ __forceinline__ void job_store(const float* tmp, int n, bool live, int row, const int* outs, float* out, int out_stride) {
+    const int gl = threadIdx.x % G;
+#pragma unroll
+    for (int j = 0; j < TT; ++j) {
+        if (j >= n) break;
+        float v = tmp[j];
+#pragma unroll
+        for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (live && gl == 0) out[(size_t) outs[j] * out_stride + row] = v;
+    }
+}
+
+// Bound the live accumulators for the low-bit dots. Each token keeps the
+// same block and lane reduction order when a job spans multiple chunks.
+template <GgmlType type, int G, int TT>
+__device__ __forceinline__ void native_job_rows(const char* wr, bool live, int row, int ncols, int n,
+                                               const block_q8_1* y, const int* ys, int y_stride,
+                                               const int* outs, float* out, int out_stride) {
+#pragma unroll 1
+    for (int start = 0; start < n; start += TT) {
+        const int count = min(TT, n - start);
+        float tmp[TT] = {};
+        job_rows<type, G, TT>(wr, live, ncols, count, y, ys + start, y_stride, tmp);
+        job_store<G, TT>(tmp, count, live, row, outs + start, out, out_stride);
+    }
 }
 
 constexpr int MMVQ_THREADS = 128;
@@ -176,29 +234,36 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
     const int bpr = ncols / qk, n = jb.n;
     const bool live = row < nrows;
     const char* wr = wbase + (size_t) jb.w * w_stride + (size_t) (live ? row : 0) * row_bytes;
-    float tmp[MAXT] = {};
-    if (live)
-        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
-            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+    if constexpr (native_low_quant<type>) {
+        native_job_rows<type, G, 4>(wr, live, row, ncols, n, y, jb.y, y_stride, jb.out, out, out_stride);
+    } else {
+        float tmp[MAXT] = {};
+        if (live)
+            for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+                const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
 #pragma unroll
-            for (int j = 0; j < MAXT; ++j) {
-                if (j >= n) break;
-                tmp[j] += vdot<type>(wr, y + (size_t) jb.y[j] * y_stride + kby, kbx, kqs);
+                for (int j = 0; j < MAXT; ++j) {
+                    if (j >= n) break;
+                    tmp[j] += vdot<type>(wr, y + (size_t) jb.y[j] * y_stride + kby, kbx, kqs);
+                }
             }
+#pragma unroll
+        for (int j = 0; j < MAXT; ++j) {
+            if (j >= n) break;
+            float v = tmp[j];
+#pragma unroll
+            for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (live && gl == 0) out[(size_t) jb.out[j] * out_stride + row] = v;
         }
-#pragma unroll
-    for (int j = 0; j < MAXT; ++j) {
-        if (j >= n) break;
-        float v = tmp[j];
-#pragma unroll
-        for (int o = G / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (live && gl == 0) out[(size_t) jb.out[j] * out_stride + row] = v;
     }
 }
 
 #include "dense.cuh"
 #include "moe.cuh"
 #include "moe_q4k.cuh"
+#if !FNX_HIP && FNX_KPART == 2
+#include "moe_k_fast.cuh"
+#endif
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -248,9 +313,9 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
 }
 
 // k_gemv_f32<T, 4>'s block for `row`, in a block of Q8S_THREADS (warps past the four take no columns), the same sums
-template <int T>
+template <int T, bool RUNTIME_T = false>
 __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
-                                            int row) {
+                                            int row, int active = T) {
     constexpr int WPR = 4, NC = N / 4 / (32 * WPR);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     __shared__ float red[T][WPR];
@@ -261,6 +326,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
         for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if constexpr (RUNTIME_T) if (t >= active) break;
             const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + warp * NC * 32;
             float a = 0.f;
 #pragma unroll
@@ -273,13 +339,17 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
         }
     }
     __syncthreads();
-    if (threadIdx.x < T) {
+    if (threadIdx.x < (RUNTIME_T ? active : T)) {
         float v = 0.f;
 #pragma unroll
         for (int k = 0; k < WPR; ++k) v += red[threadIdx.x][k];
         y[(size_t) threadIdx.x * rows + row] = v;
     }
 }
+
+#if FNX_KPART == 6 || FNX_KPART == 7
+#include "dense_imma.cuh"
+#endif
 
 // a Q8_0 matrix (q8s) and a small f32 one (gemv_f32's block-per-row case) in one launch instead of two streams: the
 // f32 rows' blocks first (short; they start at once), then the q8s blocks
@@ -293,6 +363,9 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
 
 // ---------------------------------------------------------------- hyper-connection read
 #include "hc.cuh"
+#if FNX_KPART == 3 && FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_27B && !FNX_HIP
+#include "hc_tp2.cuh"
+#endif
 
 // ---------------------------------------------------------------- MoE routing, swiglu, combine
 __global__ void k_topk(const float* logits, int* topi, float* topw) {
@@ -706,6 +779,7 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
     auto put = [&](unsigned long long* p, float v) {
+        // As in the sum ring, an aligned 64-bit store publishes the tag with its payload.
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
     auto take = [&](const unsigned long long* p) {
@@ -715,6 +789,10 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
             w = *(const volatile unsigned long long*) p;
             if ((unsigned) (w >> 32) == tag) break;
             if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+#if !FNX_HIP && FNX_ARCH >= 70
+            // Only a one-hop device mailbox leaves next_in null.
+            if (FNX_ARCH != 75 || r.next_in != nullptr) __nanosleep(64);
+#endif
         }
         return __uint_as_float((unsigned) w);
     };
@@ -769,8 +847,10 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
 
 // ---------------------------------------------------------------- PLE block
 // part 1 per (row, stream): grouped norms of key and hidden, the gate, the gated value and its grouped norm
-__global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* key, const float* value, const float* nk,
-                                                   const float* nq, const float* nc, float* gated, float* normd, float eps) {
+template <bool LANES = false>
+__global__ void __launch_bounds__(1024) k_ple_gate(float* R, const float* key, const float* value, const float* nk,
+                                                   const float* nq, const float* nc, float* gated, float* normd, float eps,
+                                                   const float* conv = nullptr, float* const* histories = nullptr) {
     const int t = blockIdx.y, c = blockIdx.x;
     __shared__ float sh[32];
     float kk[3], qq[3], vv[3];
@@ -801,8 +881,23 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
     for (int r = 0; r < 3; ++r) {
         const int i = threadIdx.x + r * 1024;
         if (i < N) {
-            gated[(size_t) t * D + c * N + i] = vv[r];
-            normd[(size_t) t * D + c * N + i] = vv[r] * rg * nc[c * N + i];
+            const int ch = c * N + i;
+            const float normalized = vv[r] * rg * nc[ch];
+            if constexpr (LANES) {
+                // This block owns all history channels it needs. A one-row segment has no snapshots.
+                float* hist = histories[t];
+                float sum = 0.f;
+#pragma unroll
+                for (int k = 0; k < 3; ++k) sum += conv[ch * 4 + k] * hist[k * 3 * D + ch];
+                sum += conv[ch * 4 + 3] * normalized;
+                R[(size_t) t * D + ch] += vv[r] + silu_(sum);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) hist[h * D + ch] = hist[(h + 1) * D + ch];
+                hist[8 * D + ch] = normalized;
+            } else {
+                gated[(size_t) t * D + ch] = vv[r];
+                normd[(size_t) t * D + ch] = normalized;
+            }
         }
     }
 }
@@ -852,13 +947,21 @@ __device__ __forceinline__ void rput(unsigned long long* p, float2 v, unsigned t
     const __half2 h = __floats2half2_rn(v.x, v.y);
     *(volatile unsigned long long*) p = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);
 }
+template<int Spin = -1>
 __device__ __forceinline__ float2 rtake(const unsigned long long* p, unsigned tag, unsigned* err) {
     const long long t0 = clock64();
     unsigned long long w;
+    [[maybe_unused]] unsigned polls = 0;
     for (;;) {
         w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) break;
         if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+#if !FNX_HIP && FNX_ARCH >= 70
+        if constexpr (Spin < 0) __nanosleep(64);
+        if constexpr (Spin > 0) {
+            if (++polls % Spin == 0) __nanosleep(32);
+        }
+#endif
     }
     const unsigned lo = (unsigned) w;
     return __half22float2(*reinterpret_cast<const __half2*>(&lo));
@@ -974,7 +1077,7 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
 // slot [source = this card] of every other card's mailbox (a posted remote store, 27 GB/s, no cache to go stale), then reads its own mailbox (local memory) for the
 // others' words and adds all NCARD values in card order. A flag round trip over peer memory is 2.1-2.3 us against 13-20 us for stream flags; reads FROM a peer are
 // slow across the two pairs of this box, which is why nothing here reads remote memory.
-__global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+__global__ void k_ring_a2a_push_tagged_multi(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t slot = (size_t) MAXT * NP, set_sz = (size_t) NCARD * slot;
@@ -1000,6 +1103,68 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
         x[2 * e + 1] = sum.y;
     }
 }
+
+#if !FNX_HIP && !FNX_HOSTRING
+#ifndef FNX_RING_SPIN
+#define FNX_RING_SPIN 0
+#endif
+
+constexpr int PUSH_THREADS = 256;
+// Cap at one block per SM on the 2080 Ti unless the model's row width
+// needs more blocks to stay within two pairs per thread.
+constexpr int PUSH_GRID = std::max(68, (MAXT * NP + 2 * PUSH_THREADS - 1) / (2 * PUSH_THREADS));
+static_assert(NP % PUSH_THREADS == 0);
+
+// Consecutive sums in a window alternate call parity. Between windows (or
+// draft executions) both streams finish before the mailbox can be reused.
+template<int Passes, bool Moe>
+__global__ void k_ring_a2a_push_tagged(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    const unsigned seq = *tagp;
+    const unsigned tag = seq * 256u + (unsigned) call + 1u;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+    if (*(volatile const unsigned*) r.err & 1u) return;
+
+    constexpr size_t slot = (size_t) MAXT * NP;
+    const size_t off = (size_t) ((seq + call) & 1u) * 2 * slot;
+    // Use fixed parameter offsets so NVCC keeps Ring in parameter memory.
+    auto* peer = static_cast<unsigned long long*>(r.card == 0 ? r.peer_pk[1] : r.peer_pk[0]) + off + (size_t) r.card * slot;
+    const auto* mine = static_cast<const unsigned long long*>(r.pk) + off + (size_t) (1 - r.card) * slot;
+
+    // Post all owned pairs before waiting for any peer data. A tagged 64-bit
+    // store publishes both FP16 values together with their validity tag.
+    __half2 own[Passes];
+#pragma unroll
+    for (int i = 0; i < Passes; ++i) {
+        const int e = tid + i * stride;
+        if (i == 0 || e < T * NP) {
+            const float2 v = Moe ? ring_x2(x, m, T, e / NP, e % NP) : reinterpret_cast<const float2*>(x)[e];
+            if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);
+            own[i] = __floats2half2_rn(v.x, v.y);
+            const unsigned bits = *reinterpret_cast<const unsigned*>(&own[i]);
+            *(volatile unsigned long long*) (peer + e) = ((unsigned long long) tag << 32) | bits;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Passes; ++i) {
+        const int e = tid + i * stride;
+        if (i == 0 || e < T * NP) {
+            const float2 other = rtake<FNX_RING_SPIN>(mine + e, tag, r.err);
+            const float2 local = __half22float2(own[i]);
+            const float2 sum = r.card == 0 ? add2(local, other) : add2(other, local);
+            reinterpret_cast<float2*>(x)[e] = sum;
+        }
+    }
+}
+
+template<int Passes>
+void ring_push_tp2(const Ring& r, float* x, int T, const unsigned* tag, int call, cudaStream_t stream,
+                   const RingMoe& m, int blocks) {
+    if (m.part)
+        k_ring_a2a_push_tagged<Passes, true><<<blocks, PUSH_THREADS, 0, stream>>>(r, x, T, tag, call, m);
+    else
+        k_ring_a2a_push_tagged<Passes, false><<<blocks, PUSH_THREADS, 0, stream>>>(r, x, T, tag, call, m);
+}
+#endif
 
 // ---------------------------------------------------------------- argmax
 // a float's bits made monotone as unsigned (larger float, larger key)
@@ -1091,6 +1256,9 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           int out_stride, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     switch (W.type) {
+        case T_Q2_0: mmvq_t<T_Q2_0>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
+        case T_IQ2_XXS: mmvq_t<T_IQ2_XXS>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
+        case T_IQ2_XS: mmvq_t<T_IQ2_XS>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q8_0: mmvq_t<T_Q8_0>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q4_K: mmvq_t<T_Q4_K>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q5_K: mmvq_t<T_Q5_K>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
@@ -1141,9 +1309,18 @@ size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
 // 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
+bool hc_tight_spin() {
+#if FNX_HIP
+    return false;
+#else
+    static const bool tight = FNX_ARCH == 75 && env_int("FNX_HC_TIGHT", 1) != 0;
+    return tight;
+#endif
+}
+
 int hc1_rows() {
     static const int rows = [] {
-        const long long r = env_int("FNX_HC1", 3);
+        const long long r = env_int("FNX_HC1", hc_tight_spin() && !FNX_Q4_35B ? 2 : 3);
         if (r < 0 || r > 8) throw std::runtime_error("FNX_HC1: 0 (off) .. 8 rows, got " + std::to_string(r));
         return (int) r;
     }();
@@ -1154,7 +1331,29 @@ int hc_blocks() { return H_BLOCKS; }
 
 // the read's grid on each card (0: hc_prepare not run there)
 constexpr int HC_MAXDEV = 64;
-int hc_grid_[HC_MAXDEV] = {};
+struct HcGrid {
+    int blocks = 0;
+    int split_rows = -1;  // legacy when negative
+};
+HcGrid hc_grid_[HC_MAXDEV];
+
+int hc_split_rows() {
+#if !FNX_HIP && FNX_ARCH == 75
+    static const int rows = [] {
+        // The split read wins narrowly at one Flash-Next row, while legacy wins
+        // the wider Flash-Next cases and every measured Qwen4 width.
+        const auto mode = env_int("FNX_HC_SPLIT", 0);
+        if (mode < 0 || mode > 1) throw std::runtime_error("FNX_HC_SPLIT expects 0 or 1");
+        if (!mode) return -1;
+        const auto cutoff = env_int("FNX_HC_SPLIT_ONE", 4);
+        if (cutoff < 0 || cutoff > MAXT) throw std::runtime_error("FNX_HC_SPLIT_ONE expects 0..16");
+        return (int) cutoff;
+    }();
+    return rows;
+#else
+    return -1;
+#endif
+}
 
 int hc_dev() {
     int dev = -1;
@@ -1164,11 +1363,13 @@ int hc_dev() {
     return dev;
 }
 
-int hc_grid() {
+const HcGrid& hc_config() {
     const int dev = hc_dev();
-    if (!hc_grid_[dev]) throw std::runtime_error("hc_read: hc_prepare was not run on card " + std::to_string(dev));
+    if (!hc_grid_[dev].blocks) throw std::runtime_error("hc_read: hc_prepare was not run on card " + std::to_string(dev));
     return hc_grid_[dev];
 }
+
+int hc_grid() { return hc_config().blocks; }
 
 int hc_prepare(float* scratch, int cap) {
     const int dev = hc_dev();
@@ -1177,17 +1378,20 @@ int hc_prepare(float* scratch, int cap) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("hc_prepare: SM count: ") + cudaGetErrorString(e));
     if (sms <= 0) throw std::runtime_error("hc_prepare: card " + std::to_string(dev) + " reports " + std::to_string(sms) + " SMs");
     if (cap < 0 || cap > H_BLOCKS) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(H_BLOCKS) + " (0: none), got " + std::to_string(cap));
-    hc_grid_[dev] = std::min(sms, cap ? cap : H_BLOCKS);
+    // An explicit short-grid cap exercises the legacy walk in kbench.
+    const int split_rows = cap && cap < H_BLOCKS ? -1 : hc_split_rows();
+    int blocks = split_rows >= 0 ? H_BLOCKS : std::min(sms, cap ? cap : H_BLOCKS);
 #if FNX_HIP
     // FNX_HC_GRID=n (screen): n blocks of the read resident at once instead of one per multiprocessor. An R9700 reports 32 (one per WGP of two CUs), so the 80 blocks of work
     // ran in 2-3 turns each; several blocks fit one WGP, and a barrier that waits too long sets err bit 4 rather than hang
-    if (const long long g = env_int("FNX_HC_GRID", 0); g > 0) hc_grid_[dev] = (int) std::min<long long>(g, cap ? cap : H_BLOCKS);
+    if (const long long g = env_int("FNX_HC_GRID", 0); g > 0) blocks = (int) std::min<long long>(g, cap ? cap : H_BLOCKS);
 #endif
     // a counter left by another grid sits mid-generation for this one: its next barrier would let blocks through early
     const unsigned zero = 0;
     const cudaError_t z = cudaMemcpy(scratch + hc_scratch_floats(MAXT) - 1, &zero, sizeof zero, cudaMemcpyHostToDevice);
     if (z != cudaSuccess) throw std::runtime_error(std::string("hc_prepare: the barrier counter: ") + cudaGetErrorString(z));
-    return hc_grid_[dev];
+    hc_grid_[dev] = {blocks, split_rows};
+    return blocks;
 }
 
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
@@ -1195,6 +1399,7 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
              void* q8) {
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
+    a.tight = hc_tight_spin();
     a.part = scratch;
     a.ssp = a.part + (size_t) H_NS * T * H_ROWS;
     a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
@@ -1203,28 +1408,75 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
     if (q8) twin_of(q8, N, a.tq, a.td);
     cudaStream_t s = (cudaStream_t) st;
-    const bool one = T <= hc1_rows();
-    const int grid = hc_grid();
+    const auto config = hc_config();
+    const bool split = config.split_rows >= 0;
+    const bool one = T <= (split ? config.split_rows : hc1_rows());
+    const int grid = config.blocks;
     switch (T) {
-        case 1: hc_launch<1>(a, s, one, grid); break;
-        case 2: hc_launch<2>(a, s, one, grid); break;
-        case 3: hc_launch<3>(a, s, one, grid); break;
-        case 4: hc_launch<4>(a, s, one, grid); break;
-        case 5: hc_launch<5>(a, s, one, grid); break;
-        case 6: hc_launch<6>(a, s, one, grid); break;
-        case 7: hc_launch<7>(a, s, one, grid); break;
-        case 8: hc_launch<8>(a, s, one, grid); break;
-        case 9: hc_launch<9>(a, s, one, grid); break;
-        case 10: hc_launch<10>(a, s, one, grid); break;
-        case 11: hc_launch<11>(a, s, one, grid); break;
-        case 12: hc_launch<12>(a, s, one, grid); break;
-        case 13: hc_launch<13>(a, s, one, grid); break;
-        case 14: hc_launch<14>(a, s, one, grid); break;
-        case 15: hc_launch<15>(a, s, one, grid); break;
-        case 16: hc_launch<16>(a, s, one, grid); break;
+        case 1: hc_launch<1>(a, s, one, grid, split); break;
+        case 2: hc_launch<2>(a, s, one, grid, split); break;
+        case 3: hc_launch<3>(a, s, one, grid, split); break;
+        case 4: hc_launch<4>(a, s, one, grid, split); break;
+        case 5: hc_launch<5>(a, s, one, grid, split); break;
+        case 6: hc_launch<6>(a, s, one, grid, split); break;
+        case 7: hc_launch<7>(a, s, one, grid, split); break;
+        case 8: hc_launch<8>(a, s, one, grid, split); break;
+        case 9: hc_launch<9>(a, s, one, grid, split); break;
+        case 10: hc_launch<10>(a, s, one, grid, split); break;
+        case 11: hc_launch<11>(a, s, one, grid, split); break;
+        case 12: hc_launch<12>(a, s, one, grid, split); break;
+        case 13: hc_launch<13>(a, s, one, grid, split); break;
+        case 14: hc_launch<14>(a, s, one, grid, split); break;
+        case 15: hc_launch<15>(a, s, one, grid, split); break;
+        case 16: hc_launch<16>(a, s, one, grid, split); break;
         default: throw std::runtime_error("hc_read: T out of range");
     }
     ck_launch("hc_read");
+}
+
+size_t hc_tp2_scratch_floats(int T) { return hc_scratch_floats(T); }
+size_t hc_tp2_mailbox_bytes(int T) { return (size_t)T * (LR/2 + sizeof(float)*(LR/64 + HC)); }
+void hc_peer_twin(HcPeer& peer) { twin_of(peer.peer_q8, N, peer.peer_tq, peer.peer_td); }
+void hc_read_tp2(const HcPeer& peer, int call, float* R, const float* bo, const float* inj_prev,
+                 const float* w_norm, const Q8S& w_down, const Q8S& w_up, const uint16_t* w_inj,
+                 float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st, void* q8) {
+#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_27B && !FNX_HIP
+    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, scratch};
+    if (peer.wide_min_t) {
+        const size_t down = (size_t)peer.card * (LR/2) * D;
+        const size_t up = (size_t)peer.card * (N/2) * LR;
+        a.w_down = {w_down.q + down, w_down.d + down/32};
+        a.w_up = {w_up.q + up, w_up.d + up/32};
+    }
+    a.ssp = scratch + (size_t)H_NS*T*H_ROWS;
+    a.loq = reinterpret_cast<int8_t*>(a.ssp + T*H_NS);
+    a.lod = reinterpret_cast<float*>(a.loq + T*(LR/2));
+    a.err = err;
+    a.q8 = static_cast<block_q8_1*>(q8);
+    if (q8) twin_of(q8, N, a.tq, a.td);
+    switch (T) {
+        case 1: k_hc_tp2<1><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 2: k_hc_tp2<2><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 3: k_hc_tp2<3><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 4: k_hc_tp2<4><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 5: k_hc_tp2<5><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 6: k_hc_tp2<6><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 7: k_hc_tp2<7><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 8: k_hc_tp2<8><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 9: k_hc_tp2<9><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 10: k_hc_tp2<10><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 11: k_hc_tp2<11><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 12: k_hc_tp2<12><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 13: k_hc_tp2<13><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 14: k_hc_tp2<14><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 15: k_hc_tp2<15><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        case 16: k_hc_tp2<16><<<H_TP2_BLOCKS, H_DT, 0, (cudaStream_t)st>>>(a, peer, call); break;
+        default: throw std::runtime_error("hc_read_tp2: invalid row count");
+    }
+    ck_launch("hc_read_tp2");
+#else
+    throw std::runtime_error("hc_read_tp2: unsupported build");
+#endif
 }
 
 void hc_preset_barrier(float* scratch, unsigned barriers_left) {
@@ -1292,15 +1544,60 @@ int qsa_ring_rows() { return qsa_ring; }
 void set_prompt_rows(int rows) { qsa_ring = std::max(2048, 2 * rows); }
 
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, void* st) {
+               float eps, Rope base, void* st, int ring_rows) {
     cudaStream_t s = (cudaStream_t) st;
-    if (T + QSA_POOL - 1 > qsa_ring) throw std::runtime_error("qsa_index: more rows than the raw-key ring holds");
+    if (T + QSA_POOL - 1 > ring_rows) throw std::runtime_error("qsa_index: more rows than the raw-key ring holds");
     __half* r = reinterpret_cast<__half*>(ring);
     __half* pl = reinterpret_cast<__half*>(pooled);
-    k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, qsa_ring, q, pos0, eps, base);
-    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, pos0, eps, base);
+    k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, ring_rows, q, pos0, eps, base);
+    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, ring_rows, kn, pl, g, pos0, eps, base);
     ck_launch("qsa_index");
 }
+
+void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t* const* rings, uint16_t* pooled,
+                     const KvPages& g, float* q, LaneRows lr, int T, float eps, Rope base, const int* const* mropes, void* st) {
+    cudaStream_t stream = (cudaStream_t) st;
+    k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, stream>>>(
+        y, qn, nullptr, QSA_DECODE_ROWS, q, nullptr, eps, base, lr, rings, mropes);
+    k_idx_pool<<<T, QSA_DIM, 0, stream>>>(
+        nullptr, QSA_DECODE_ROWS, kn, reinterpret_cast<__half*>(pooled), g, nullptr, eps, base, lr, rings, mropes);
+    ck_launch("qsa_index_lanes");
+}
+
+namespace {
+void idx_select(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, LaneRows lr, unsigned* workspace, cudaStream_t s) {
+#if !FNX_HIP
+    if (workspace) {
+        idx_select_split(scores, cells, n_cells, max_pools, pos0, T, card, lr, workspace, s);
+        return;
+    }
+#endif
+    static const bool warp_scan = FNX_ARCH == 75 && env_int("FNX_QSA_WARP_SCAN", 1) != 0;
+    if (warp_scan) k_idx_select<true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, lr);
+    else k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, lr);
+}
+
+void idx_score(const float* q, const __half* pooled, KvPages g, float* scores, int max_pools,
+               const int* pos0, LaneRows lr, int T, bool grouped, cudaStream_t s) {
+#if !FNX_HIP && FNX_ARCH >= 70
+    static const bool tc_decode = env_int("FNX_QSA_TC_DECODE", 1) != 0;
+    if (T >= 12 && tc_decode) {
+        k_idx_score_decode<<<(max_pools + QSC_KEYS - 1) / QSC_KEYS, 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+        return;
+    }
+    if (!tc_decode) {
+        k_idx_score_shared<<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+        return;
+    }
+#endif
+    static const bool shared = FNX_ARCH == 75 && env_int("FNX_QSA_SHARED", 1) != 0;
+    if (shared && grouped && T > 1)
+        k_idx_score_shared<<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+    else
+        k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr);
+}
+}  // namespace
 
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st) {
@@ -1308,12 +1605,12 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
 
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st) {
+                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
     static const bool dense_only = env_flag("FNX_QSA_DENSE");
@@ -1323,11 +1620,19 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
         return;
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+    idx_score(q, pl, g, scores, max_pools, nullptr, lr, T, grouped, s);
+    idx_select(scores, cells, n_cells, max_pools, nullptr, T, card, lr, workspace, s);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
+
+size_t qsa_workspace_words(int max_pools) {
+#if !FNX_HIP
+    static const bool enabled = FNX_ARCH == 75 && env_flag("FNX_QSA_SPLIT_HIST");
+    if (enabled && max_pools >= 65536) return idx_workspace_words();
+#endif
+    return 0;
+}
 
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
@@ -1358,13 +1663,13 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st) {
+         Rope base, int card, void* st, unsigned* workspace) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
     __half* r = reinterpret_cast<__half*>(ring);
     __half* pl = reinterpret_cast<__half*>(pooled);
-    if (T + QSA_POOL > qsa_ring) throw std::runtime_error("qsa: the ring is shorter than a window and a block");
-    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base);
+    if (T + QSA_POOL > QSA_DECODE_ROWS) throw std::runtime_error("qsa: the ring is shorter than a window and a block");
+    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, QSA_DECODE_ROWS, q, pl, g, pos0, eps, base);
     // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position
     static const bool dense_only = env_flag("FNX_QSA_DENSE");
     if (dense_only) {
@@ -1372,8 +1677,8 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         ck_launch("qsa");
         return;
     }
-    k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    idx_score(q, pl, g, scores, max_pools, pos0, LaneRows{}, T, true, s);
+    idx_select(scores, cells, n_cells, max_pools, pos0, T, card, LaneRows{}, workspace, s);
     ck_launch("qsa");
 }
 
@@ -1462,9 +1767,15 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
               float* hist, float* hsnap, int T, float eps, void* st, float* scratch) {
     float* gated = scratch;   // gated, then normalized rows
     float* normd = scratch + (size_t) T * D;
-    k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
+    k_ple_gate<><<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
     k_ple_conv<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, T);
     ck_launch("ple_post");
+}
+
+void ple_post_lanes(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                    const float* conv, float* const* histories, int T, float eps, void* st) {
+    k_ple_gate<true><<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, nullptr, nullptr, eps, conv, histories);
+    ck_launch("ple_post_lanes");
 }
 
 // flags: [2 sets][kind: the reduce steps' (in), then the finished chunks' (ag)][block]; on n cards kinds 0..n-2 are in
@@ -1591,7 +1902,7 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         return;
     }
     int grid = std::max(4, std::min(T > MAXT ? 240 : 40, (T * NP / NCARD + 255) / 256));
-#if FNX_HIP
+#if FNX_HIP || !FNX_HOSTRING
     // FNX_RING_GRID=n (screen): the one-hop window sum on n blocks of 256 threads instead of at most 40; at 16 rows the 17 blocks left each thread 3-4 elements to push and then wait for
     // one after the other, a remote round trip each
     if (T <= MAXT) {
@@ -1600,7 +1911,16 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     }
 #endif
     if (r.peer && T <= MAXT) {
-        k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+#if !FNX_HIP && !FNX_HOSTRING
+        if constexpr (NCARD == 2) {
+            const int blocks = (T * NP + PUSH_THREADS - 1) / PUSH_THREADS;
+            if (blocks <= PUSH_GRID)
+                ring_push_tp2<1>(r, x, T, tag, call, (cudaStream_t) st, m, blocks);
+            else
+                ring_push_tp2<2>(r, x, T, tag, call, (cudaStream_t) st, m, PUSH_GRID);
+        } else
+#endif
+            k_ring_a2a_push_tagged_multi<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop, peer push)");
         return;
     }
@@ -1614,11 +1934,21 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     ck_launch("ring_sum");
 }
 
+#if !FNX_HIP
+void topk_exchange(bool publish, int T, float* v, int* i, unsigned* err, float* pv, int* pi, unsigned* pe,
+                   unsigned* flag, const int* ctl, float* ov, int* oi, unsigned* oe, void* st) {
+    if (publish)
+        k_topk_publish<<<1, 128, 0, (cudaStream_t) st>>>(T * TOPK_N, v, i, err, pv, pi, pe, flag, ctl);
+    else
+        k_topk_merge_nvlink<<<T, 1, 0, (cudaStream_t) st>>>(v, i, err, pv, pi, pe, flag, ctl, ov, oi, oe);
+    ck_launch("topk exchange");
+}
+#endif
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
-                const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st) {
+                const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st, const unsigned* forward_err) {
     if (n < TOPK_N) throw std::runtime_error("top_tokens: a vocabulary slice smaller than the candidates");
     k_topk_rows<<<T, TOPK_THREADS, 0, (cudaStream_t) st>>>(logits, n, v0, pen_tok, pen_cnt, pen_n, pen_stride, pen_par,
-                                                         out_v, out_i, err);
+                                                         out_v, out_i, err, forward_err);
     ck_launch("top_tokens");
 }
 
@@ -1650,6 +1980,16 @@ void penalize_row(float* row, int n, const int* pen, const float* par, void* st)
 namespace {
 __global__ void k_copy_many(const CopyJob* jobs) {
     const CopyJob j = jobs[blockIdx.y];
+    if (!j.bytes) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            auto* live = static_cast<float**>(j.dst);
+            auto* saved = static_cast<float**>(const_cast<void*>(j.src));
+            float* old = *live;
+            *live = *saved;
+            *saved = old;
+        }
+        return;
+    }
     float4* d = reinterpret_cast<float4*>(j.dst);
     const float4* s = reinterpret_cast<const float4*>(j.src);
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < j.bytes / 16; i += (size_t) gridDim.x * blockDim.x) d[i] = s[i];
@@ -1663,6 +2003,29 @@ void copy_many(const CopyJob* jobs, int n, void* st) {
 }
 #endif
 
+#if FNX_KPART == 0
+#include "dense_quant.cuh"
+
+void dense_quant_gemv(const DW& w, const void* y, float* out, int stride, int T, void* st) {
+    dispatch_dense(w.type,[&](auto format) {
+        constexpr auto Q = decltype(format)::value;
+        dim3 grid((w.n_out+3)/4,(T+3)/4);
+        auto input = static_cast<const block_q8_1*>(y);
+        auto weight = static_cast<const uint8_t*>(w.p);
+        if (T == 1) k_dense_quant<Q,1><<<grid,128,0,(cudaStream_t)st>>>(weight,w.n_out,w.n_in,input,out,stride,T);
+        else k_dense_quant<Q,4><<<grid,128,0,(cudaStream_t)st>>>(weight,w.n_out,w.n_in,input,out,stride,T);
+    });
+}
+
+void dense_quant_f16(const DW& w, int first, int rows, void* dst, void* st) {
+    size_t n = size_t(rows)*w.n_in;
+    dispatch_dense(w.type,[&](auto format) {
+        constexpr auto Q = decltype(format)::value;
+        k_dw_f16<Q><<<(n+255)/256,256,0,(cudaStream_t)st>>>(
+            static_cast<const uint8_t*>(w.p)+size_t(first)*w.row_bytes,n,static_cast<__half*>(dst));
+    });
+}
+#endif
 }  // namespace fnx
 
 #if FNX_KPART == 0
@@ -1715,8 +2078,11 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
 // the NKVH k heads, normed, rotated and appended; then the NKVH v heads, appended (a row whose position is another
 // card's appends nothing). The same values as the two kernels
 __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, const float* v, const float* qn, const float* kn, __half* kc,
-                                                         __half* vc, KvPages g, int card, const int* pos0p, float eps, Rope base) {
-    const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t, j = p / 4;
+                                                         __half* vc, KvPages g, int card, const int* pos0p, float eps, Rope base,
+                                                         LaneRows lr = {}, const int* const* mropes = nullptr) {
+    const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = row_pos(lr, pos0p, t), j = p / 4;
+    if (mropes) base.tab = mropes[t];
+    g = row_pages(g, lr, t);
     __shared__ float sh[32];
     if (h < NQH) {
         norm_rope(qg + ((size_t) t * NQH + h) * 2 * HD, qn, p, eps, base, sh);
@@ -1815,18 +2181,31 @@ namespace {
 __global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list) {
     cache_plan(jobs, njobs[0], layer, ec, list);
 }
+__global__ void __launch_bounds__(32) k_cache_plan_stats(const Job* jobs, const int* njobs, int layer, ExpertCache ec,
+                                                        int* list, unsigned long long* stats) {
+    if (list) cache_plan<true>(jobs, njobs[0], layer, ec, list, stats);
+    else if (threadIdx.x == 0) atomicAdd(&stats[0], (unsigned long long) njobs[0]);
+}
 // the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
 // their slots in pool p
 __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
     const int n = list[0];
-    const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
-        const int k = (int) (i / per);
-        const size_t o = i % per;
+    if (n <= 0) return;
+    const size_t first = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t ug = gu_bytes / sizeof(uint4), ud = dn_bytes / sizeof(uint4);
+    const size_t slot_bytes = ec.slot_bytes[p], dn_off = ec.dn_off[p];
+    const int s0 = ec.s0[p];
+    char* const pool = ec.pool[p];
+    for (int k = 0; k < n; ++k) {
         const int g = list[1 + k];
-        char* at = ec.pool[p] + (size_t) (ec.slot_of[g] - ec.s0[p]) * ec.slot_bytes[p];
-        if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
-        else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
+        char* at = pool + (size_t) (ec.slot_of[g] - s0) * slot_bytes;
+        auto* gu = reinterpret_cast<uint4*>(at);
+        auto* dn = reinterpret_cast<uint4*>(at + dn_off);
+        const auto* src_gu = reinterpret_cast<const uint4*>(ec.host_gu[g]);
+        const auto* src_dn = reinterpret_cast<const uint4*>(ec.host_dn[g]);
+        for (size_t i = first; i < ug; i += stride) gu[i] = src_gu[i];
+        for (size_t i = first; i < ud; i += stride) dn[i] = src_dn[i];
     }
 }
 }  // namespace
@@ -1839,8 +2218,18 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
     if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);
-    k_cache_copy<<<160, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
+    static const int copy_blocks = [] {
+        const auto n = env_int("FNX_EC_COPY_BLOCKS", 160);
+        if (n < 1 || n > 2147483647) throw std::runtime_error("FNX_EC_COPY_BLOCKS: expected a positive grid size");
+        return (int) n;
+    }();
+    k_cache_copy<<<copy_blocks, 256, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
     ck_launch("moe_cache");
+}
+void moe_cache_count(int layer, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs,
+                     unsigned long long* stats) {
+    k_cache_plan_stats<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list, stats);
+    ck_launch("moe_cache_count");
 }
 namespace {
 // the arena pool's slots [from, to) lent (their experts to RAM, the slots empty and ref 3), or [to, from) given back
@@ -1907,6 +2296,13 @@ void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, 
                                                                           reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
     ck_launch("attn_prep_append");
 }
+void attn_prep_append_lanes(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm,
+                            uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, LaneRows lr,
+                            float eps, Rope base, const int* const* mropes, void* st) {
+    k_attn_prep_append<<<dim3(NQH + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(
+        qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card, nullptr, eps, base, lr, mropes);
+    ck_launch("attn_prep_append_lanes");
+}
 }  // namespace fnx
 #endif
 
@@ -1922,13 +2318,13 @@ size_t gdn_scratch_floats(int nv) { return (size_t) MAXT * nv * HS + (size_t) nv
 
 void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
               float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv, const int* vmap, int T,
-              float eps, void* st, float* y32) {
+              float eps, void* st, float* y32, GdnStateRows state) {
     cudaStream_t s = (cudaStream_t) st;
     block_q8_1* y = (block_q8_1*) yq;
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
-#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
+#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, state})
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -1968,7 +2364,7 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st) {
     if (nseg < 1 || T < 1 || nseg * T > MAXT) throw std::runtime_error("gdn_core_segs: segments out of range");
-    if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
+    if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || (!gl.snap && !gl.state.snapshots) || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
     cudaStream_t s = (cudaStream_t) st;
     int8_t* tq;
     float* td;
@@ -2018,7 +2414,9 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     static const bool chunked = [] {
         const char* e = std::getenv("FNX_PF_GDN_CHUNK");
         if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
-        return !e || !std::strcmp(e, "1");
+        // The CUDA 32-column scan needs more shared memory than a Turing block.
+        if (!e) return FNX_ARCH >= 80;
+        return !std::strcmp(e, "1");
     }();
     if (chunked) {
         static thread_local bool smem_set[16] = {};
@@ -2157,24 +2555,69 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 #endif
 #if FNX_KPART == 2
 namespace {
+#if !FNX_HIP
+bool try_lowq_gate(int T, const DW& A, const MoeW& w, const Job* jobs, const int* njobs, int cap,
+                   const block_q8_1* y, float* out, cudaStream_t stream, const ShexpDown& sd = {}) {
+    if (w.ncols != N || !fast_moe_lowq_enabled(A.type != T_IQ3_XXS || T >= 4)) return false;
+    switch (A.type) {
+        case T_Q2_0: gu_k_launch<T_Q2_0>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
+        case T_IQ2_XXS: gu_k_launch<T_IQ2_XXS>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
+        case T_IQ2_XS: gu_k_launch<T_IQ2_XS>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
+        case T_IQ2_S: gu_k_launch<T_IQ2_S>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
+        case T_IQ3_XXS: gu_k_launch<T_IQ3_XXS>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
+        default: return false;
+    }
+    return true;
+}
+#endif
+
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
-            void* st, int tt = 0) {
+            void* st, int tt = 0, [[maybe_unused]] bool wide_iq4 = false) {
     const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     cudaStream_t s = (cudaStream_t) st;
+#if !FNX_HIP
+    if (!down && try_lowq_gate(T, A, w, jobs, njobs, njobs_max, (const block_q8_1*)in, (float*)out, s)) {
+        ck_launch("moe_gate_up");
+        return;
+    }
+#endif
     switch (A.type) {
         case T_Q4_K:
             if (down) moe_launch<T_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q6_K:
+#if !FNX_HIP
+            if (!down && w.ncols == N) gu_k_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            else
+#endif
+                moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ4_NL: moe_launch<T_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ4_XS: moe_launch<T_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ3_S: moe_launch<T_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_IQ4_XS:
+#if !FNX_HIP
+            if (!down && w.ncols == N)
+                gu_k_launch<T_IQ4_XS>(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s, {}, wide_iq4);
+            else
+#endif
+                moe_launch<T_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
+        case T_IQ3_S:
+#if !FNX_HIP
+            if (!down && w.ncols == N) gu_k_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            else
+#endif
+                moe_launch<T_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
         case T_IQ3_XXS: moe_launch<T_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q2_0: moe_launch<T_Q2_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_IQ2_XXS: moe_launch<T_IQ2_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_IQ2_XS: moe_launch<T_IQ2_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ2_S: moe_launch<T_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
@@ -2200,9 +2643,9 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
 }  // namespace
 
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                 const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out) {
+                 const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool wide_iq4) {
     if (!sh_down) {
-        moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st);
+        moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st, 0, wide_iq4);
         return;
     }
     if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
@@ -2213,16 +2656,44 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     const int T = njobs_max / TOPK;
     cudaStream_t s = (cudaStream_t) st;
     const block_q8_1* y = (const block_q8_1*) xq;
+#if !FNX_HIP
+    if (try_lowq_gate(T, A, w, jobs, njobs, njobs_max, y, gu, s, sd)) {
+        ck_launch("moe_gate_up (with the shared expert)");
+        return;
+    }
+#endif
     switch (A.type) {
         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_Q6_K:
+#if !FNX_HIP
+            if (w.ncols == N) gu_k_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            else
+#endif
+                gu_sd_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            break;
         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ4_NL: gu_sd_launch<T_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
-        case T_IQ4_XS: gu_sd_launch<T_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
-        case T_IQ3_S: gu_sd_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_IQ4_XS:
+#if !FNX_HIP
+            if (w.ncols == N) gu_k_launch<T_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, wide_iq4);
+            else
+#endif
+                gu_sd_launch<T_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            break;
+        case T_IQ3_S:
+#if !FNX_HIP
+            if (w.ncols == N) gu_k_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            else
+#endif
+                gu_sd_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            break;
         case T_IQ3_XXS: gu_sd_launch<T_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_Q2_0: gu_sd_launch<T_Q2_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_IQ2_XXS: gu_sd_launch<T_IQ2_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_IQ2_XS: gu_sd_launch<T_IQ2_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ2_S: gu_sd_launch<T_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
     }
@@ -2243,6 +2714,7 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
             }
             break;
         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q6_K: moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
@@ -2250,6 +2722,9 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_IQ4_XS: moe_launch_big<T_IQ4_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ3_S: moe_launch_big<T_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ3_XXS: moe_launch_big<T_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q2_0: moe_launch_big<T_Q2_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_IQ2_XXS: moe_launch_big<T_IQ2_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_IQ2_XS: moe_launch_big<T_IQ2_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ2_S: moe_launch_big<T_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
@@ -2321,20 +2796,32 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     if (cols % 16) throw std::runtime_error("q8s_gemv: columns must be a multiple of 16");
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
+#if !FNX_HIP && FNX_ARCH >= 75
+    if (q8s_use_imma(rows, cols, T)) {
+        q8s_imma_run<SEG>(g, rows, cols, yq, T, s);
+        return;
+    }
+#endif
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented q/k/v uses two rows per warp on the smaller TP slices
+    static const bool large_r2 = FNX_ARCH == 75 && env_int("FNX_Q8S_LARGE_R2", 0) != 0;
+    const auto launch_large = [&] {
+        if (large_r2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+    };
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
-        q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows >= 8192) launch_large();
+        else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else throw std::runtime_error("q8s_gemv_segs: requires 4096 rows or more");
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
         // 24.5 -> 22.3), past that by the matrix (5 to 16 rows: choosing by the window was no faster)
         if (T <= 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else if (T <= 4) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
-        else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= 8192) launch_large();
 #else
-        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows >= 8192) launch_large();
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
@@ -2410,16 +2897,30 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = rows;
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
-    // compiled for its one use, qkvz, as q8s_gemv alone would run them: 4096 to 8191 rows two a warp; the 27B's 8192
-    // and more (on two cards) four
-#if FNX_27B
-    if (rows < 4096) throw std::runtime_error("q8s_gemv_f32: compiled for 4096 rows or more (qkvz)");
-    if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
-    else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
-#else
-    if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
-    q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+    if (rows < 4096 || (!FNX_27B && rows > 8192))
+        throw std::runtime_error("q8s_gemv_f32: expected qkvz with at least 4096 rows (up to 8192 on non-27B builds)");
+#if !FNX_HIP && FNX_ARCH == 75
+    if (rows != 8192 && env_int("FNX_Q8S_IMMA_TABLE", 1) && q8s_use_imma(rows, cols, T)) {
+        q8s_imma_run<false, true>(g, rows, cols, yq, T, s, Q8ImmaF32{W, x, yf, rf});
+        return;
+    }
 #endif
+    int R = rows > 8192 ? 4 : 2;
+    if (rows == 8192) {
+        const auto pick = env_int("FNX_GDN_FUSE_R", 0);
+        if (pick != 0 && pick != 2 && pick != 4) throw std::runtime_error("FNX_GDN_FUSE_R: expected 0, 2 or 4");
+#if !FNX_HIP && FNX_ARCH >= 75
+        // Match the standalone projection's accumulation path when it uses IMMA.
+        if (q8s_use_imma(rows, cols, T)) {
+            q8s_imma_run<false, true>(g, rows, cols, yq, T, s, Q8ImmaF32{W, x, yf, rf});
+            return;
+        }
+#endif
+        const int default_r = FNX_ARCH == 75 || T <= 4 ? 2 : 4;
+        R = pick == 0 ? default_r : (int) pick;
+    }
+    if (R == 4) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
+    else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
     ck_launch("q8s_gemv_f32");
 }
 #endif
@@ -2479,5 +2980,10 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);
     ck_launch("add_streams");
 }
+
 }  // namespace fnx
+#endif
+
+#if FNX_KPART == 0 && FNX_CPU_COLD_BUILD
+#include "cpu_cold_moe.cuh"
 #endif

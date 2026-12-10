@@ -21,15 +21,16 @@ template <typename F> __device__ __forceinline__ F q8s_pick(int s, F a, F b, F c
 // SEG: the rows' segments looked up (q8s_gemv_segs); else one matrix, g's first segment, its row pointers made in the
 // loops as before (held per row in registers they cost the 16-row path ~30-80%)
 // block bx of the launch (a kernel of its own, or part of a launch shared with other work: k_q8s_ab)
-template <int T, int Q8S_R, bool SPLIT, bool SEG>
+template <int T, int Q8S_R, bool SPLIT, bool SEG, bool TIERED = false>
 __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
-                                          const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
+                                          const int8_t* __restrict__ tq, const float* __restrict__ td, int bx, int active = T) {
+    static_assert(!TIERED || Q8S_R == 1);
     constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
     // each of the warp's rows: its segment's weights at the row's place in it
-    const int8_t* qr[Q8S_R];
-    const uint16_t* dr[Q8S_R];
+    const int8_t* qr[Q8S_R] = {};
+    const uint16_t* dr[Q8S_R] = {};
     if constexpr (SEG) {
 #pragma unroll
         for (int r = 0; r < Q8S_R; ++r) {
@@ -53,7 +54,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         constexpr int TC = 4;
 #pragma unroll 1
         for (int c = lane * 16; c < cols; c += 512) {
-            const int b = c >> 5, half = (c >> 4) & 1;
+            const int b = c >> 5;
             int4 w[Q8S_R];
             float dw[Q8S_R];
 #pragma unroll
@@ -77,7 +78,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                         da[tt] = td[(size_t) t * nb + b];
                     } else {
                         const block_q8_1* yb = y + (size_t) t * nb + b;
-                        const int* qs = reinterpret_cast<const int*>(yb->qs) + half * 4;
+                        const int* qs = reinterpret_cast<const int*>(yb->qs) + ((c >> 4) & 1) * 4;
 #pragma unroll
                         for (int k = 0; k < 4; ++k) a[tt][k] = qs[k];
                         da[tt] = __low2float(yb->ds);
@@ -101,11 +102,12 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
     } else {
 #pragma unroll 2
     for (int c = lane * 16; c < cols; c += 512) {
-        const int b = c >> 5, half = (c >> 4) & 1;
+        const int b = c >> 5;
         int a[T][4];
         float da[T];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if constexpr (TIERED) if (t >= active) break;
             if constexpr (SPLIT) {
                 // the twin: 16 values in one load, the block's scale as a float
                 const int4 v = *reinterpret_cast<const int4*>(tq + (size_t) t * cols + c);
@@ -116,7 +118,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                 da[t] = td[(size_t) t * nb + b];
             } else {
                 const block_q8_1* yb = y + (size_t) t * nb + b;
-                const int* qs = reinterpret_cast<const int*>(yb->qs) + half * 4;
+                const int* qs = reinterpret_cast<const int*>(yb->qs) + ((c >> 4) & 1) * 4;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) a[t][k] = qs[k];
                 da[t] = __low2float(yb->ds);
@@ -129,6 +131,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
             for (int t = 0; t < T; ++t) {
+                if constexpr (TIERED) if (t >= active) break;
                 int s = __dp4a(w.x, a[t][0], 0);
                 s = __dp4a(w.y, a[t][1], s);
                 s = __dp4a(w.z, a[t][2], s);
@@ -142,6 +145,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
     for (int r = 0; r < Q8S_R; ++r)
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if constexpr (TIERED) if (t >= active) break;
             float v = acc[r][t];
 #pragma unroll
             for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -180,11 +184,12 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
 }
 // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
 // k_swiglu_stacked makes its split twin
-template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
+template <int T, bool TIERED = false>
+__device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx, int active = T) {
     __shared__ __align__(16) int8_t tq[T * SH_MAXF];
     __shared__ float td[T * (SH_MAXF / 32)];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
-    for (int it = warp; it < T * nb; it += blockDim.x / 32) {
+    for (int it = warp; it < active * nb; it += blockDim.x / 32) {
         const int t = it / nb, b = it % nb;
         const float* g = s.gu + (size_t) t * 2 * s.ffs;
         const float xi = silu_(g[b * 32 + lane]) * g[s.ffs + b * 32 + lane];
@@ -194,7 +199,18 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, 
     }
     __syncthreads();
     const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
+    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false, TIERED>(s.w, s.rows, s.ffs, nullptr, tq, td, bx, active);
+}
+
+// Extra block rows project each tile of shared-expert activations independently.
+template <int TT>
+__device__ __forceinline__ void shexp_down_tile(ShexpDown sd, int ji, int sd_grid_rows, int T) {
+    const int first = (ji / sd_grid_rows) * TT;
+    sd.gu += (size_t) first * 2 * sd.ffs;
+#pragma unroll
+    for (int k = 0; k < Q8S_SEGS; ++k) sd.w.out[k] += (size_t) first * sd.w.stride[k];
+    shexp_down_blocks<TT, true>(sd, (ji % sd_grid_rows) * gridDim.x + blockIdx.x,
+                                sd_grid_rows * gridDim.x, min(T - first, TT));
 }
 
 }  // namespace

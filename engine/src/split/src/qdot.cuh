@@ -92,7 +92,30 @@ static __device__ __forceinline__ int qd_vsubss4(const int a, const int b) {
 #endif
 
 // ---------------------------------------------------------------- the formats' block constants (ggml common.cuh ggml_cuda_type_traits)
+constexpr int VDR_Q2_0 = 2;
+constexpr int VDR_IQ2_XXS = 2, VDR_IQ2_XS = 2;
+static_assert(sizeof(block_q2_0) == 18 && alignof(block_q2_0) == 2);
 template <GgmlType T> struct qtraits;
+template <> struct qtraits<T_Q2_0>    { static constexpr int qk = QK2_0; static constexpr int qi = 4; };
+template <> struct qtraits<T_IQ2_XXS> { static constexpr int qk = QK_K;  static constexpr int qi = 16; };
+template <> struct qtraits<T_IQ2_XS>  { static constexpr int qk = QK_K;  static constexpr int qi = 16; };
+// Q3_K has sixteen signed subscales, each covering sixteen adjacent coefficients.
+static __device__ __forceinline__ float q3_k_scale(const uint8_t* p, int i) {
+    const int g = i / 16;
+    const int lo = (p[96 + g % 8] >> (4 * (g / 8))) & 15;
+    const int hi = (p[104 + g % 4] >> (2 * (g / 4))) & 3;
+    return __half2float(*reinterpret_cast<const __half*>(p + 108)) * ((lo + 16 * hi) - 32);
+}
+
+static __device__ __forceinline__ int q3_k_code(const uint8_t* p, int i) {
+    int q = (p[32 + (i / 128) * 32 + i % 32] >> (2 * ((i / 32) % 4))) & 3;
+    return q - ((p[i % 32] & (1 << (i / 32))) ? 0 : 4);
+}
+
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1(int codes, float scale, const block_q8_1& a, int offset) {
+    int activation = *reinterpret_cast<const int*>(a.qs + offset);
+    return (scale * __low2float(a.ds)) * qd_dp4a(codes, activation, 0);
+}
 template <> struct qtraits<T_Q4_0>    { static constexpr int qk = QK4_0;  static constexpr int qi = QI4_0; };
 template <> struct qtraits<T_Q5_1>    { static constexpr int qk = QK5_1;  static constexpr int qi = QI5_1; };
 template <> struct qtraits<T_Q8_0>    { static constexpr int qk = QK8_0;  static constexpr int qi = QI8_0; };
@@ -121,6 +144,89 @@ static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32
 
 static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
+}
+
+static __device__ __forceinline__ int q2_0_codes(unsigned packed) {
+    const unsigned pairs = (packed | (packed << 12)) & 0x000F000Fu;
+    const unsigned bytes = (pairs | (pairs << 6)) & 0x03030303u;
+    return qd_vsubss4(bytes, 0x01010101);
+}
+
+static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
+    const void* vbq, const block_q8_1* y, int kbx, int iqs) {
+    const auto& b = static_cast<const block_q2_0*>(vbq)[kbx];
+    const auto& a = y[iqs / VDR_Q2_0];
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const unsigned packed = get_int_b2(b.qs, iqs + i);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum = qd_dp4a(q2_0_codes((packed >> (8 * j)) & 255u), get_int_b4(a.qs, 4 * i + j), sum);
+    }
+    return (__half2float(b.d) * __low2float(a.ds)) * sum;
+}
+
+// A lane owns one 32-value sub-block, consisting of four 8-value grids.
+// XXS packs four grid indices followed by the sign indices and scale.
+// XS packs the grid and sign index together, with two separate scale nibbles.
+template <bool XS>
+struct Iq2Sub {
+    unsigned lo, hi, scales;
+    float d;
+
+    __device__ __forceinline__ void load(const void* row, int block, int sub) {
+        if constexpr (XS) {
+            const auto& b = static_cast<const block_iq2_xs*>(row)[block];
+            lo = get_int_b2(b.qs, 2 * sub);
+            hi = get_int_b2(b.qs, 2 * sub + 1);
+            scales = b.scales[sub];
+            d = __half2float(b.d);
+        } else {
+            const auto& b = static_cast<const block_iq2_xxs*>(row)[block];
+            lo = get_int_b2(b.qs, 2 * sub);
+            hi = get_int_b2(b.qs, 2 * sub + 1);
+            scales = hi >> 28;
+            d = __half2float(b.d);
+        }
+    }
+    __device__ __forceinline__ uint64_t grid(int i, unsigned& signs) const {
+        if constexpr (XS) {
+            const unsigned bits = ((i < 2 ? lo : hi) >> (16 * (i % 2))) & 0xFFFFu;
+            signs = ksigns_iq2xs[bits >> 9];
+            return iq2xs_grid[bits & 511u];
+        } else {
+            signs = ksigns_iq2xs[(hi >> (7 * i)) & 127u];
+            return iq2xxs_grid[(lo >> (8 * i)) & 255u];
+        }
+    }
+    __device__ __forceinline__ int scale(int half) const {
+        return 1 + 2 * ((scales >> (XS ? 4 * half : 0)) & 15u);
+    }
+};
+
+static __device__ __forceinline__ int iq2_signed_grid(unsigned grid, unsigned signs) {
+    const unsigned ones = (signs * 0x00204081u) & 0x01010101u;
+    // Grid bytes are positive and nonzero, so negation cannot carry across bytes.
+    return (grid ^ (ones * 255u)) + ones;
+}
+
+template <bool XS>
+static __device__ __forceinline__ float vec_dot_iq2_q8_1(
+    const void* vbq, const block_q8_1* y, int kbx, int iqs) {
+    const int sub = iqs / 2;
+    const auto& a = y[sub];
+    Iq2Sub<XS> b;
+    b.load(vbq, kbx, sub);
+    int dot[2] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned signs;
+        const uint64_t grid = b.grid(i, signs);
+        int sum = qd_dp4a(iq2_signed_grid((unsigned) grid, signs & 15u), get_int_b4(a.qs, 2 * i), dot[i / 2]);
+        dot[i / 2] = qd_dp4a(iq2_signed_grid((unsigned) (grid >> 32), signs >> 4), get_int_b4(a.qs, 2 * i + 1), sum);
+    }
+    return (b.d * __low2float(a.ds) * 0.125f) * (dot[0] * b.scale(0) + dot[1] * b.scale(1));
 }
 
 // q4 contains 8 indices with 4 bit each; returns the table bytes at the even indices (x) and the odd ones (y)

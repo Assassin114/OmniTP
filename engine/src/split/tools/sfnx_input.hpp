@@ -14,7 +14,11 @@
 
 namespace sfnx {
 
-constexpr int MAX_SLOTS = 8;
+constexpr int MAX_SLOTS = 16;
+
+constexpr bool use_batch_drafts(int rows, int cutoff, int max_rows, bool mtp_synced) {
+    return rows > 0 && rows <= cutoff && rows < max_rows && mtp_synced;
+}
 
 // stdin: STOP, BSTOP <slot> and BYIELD <slot> act the moment they arrive; every other line is queued with its number
 // (request lines are counted in arrival order). A flag holds the number of the latest request it is for, so nothing ever
@@ -70,12 +74,17 @@ struct Input {
             }
             const std::string cmd = line.substr(0, line.find(' '));
             const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
+            const bool has_slot = request && cmd[0] == 'B' && std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1;
+            if (has_slot && (slot < 0 || slot >= MAX_SLOTS)) {
+                std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d)\n", cmd.c_str(), slot, MAX_SLOTS - 1);
+                continue;
+            }
             std::lock_guard<std::mutex> lk(mu);
             long n = 0;
             if (request) {
                 n = ++seq;
                 if (cmd == "GEN" || cmd == "GENI") solo_seq = n;
-                else if (std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1 && slot >= 0 && slot < MAX_SLOTS)
+                else if (has_slot)
                     slot_seq[slot] = n;
             }
             lines.emplace_back(line, n);

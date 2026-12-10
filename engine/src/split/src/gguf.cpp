@@ -26,9 +26,21 @@
 #include <regex>
 #include <stdexcept>
 
+#include "model.hpp"
+#include "env.hpp"
 #include "tensor_convert.hpp"
 
 namespace fnx {
+static bool mul_overflow(uint64_t a, uint64_t b, uint64_t* out) {
+    if (b && a > UINT64_MAX / b) return true;
+    *out = a * b;
+    return false;
+}
+static bool add_overflow(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a > UINT64_MAX - b) return true;
+    *out = a + b;
+    return false;
+}
 
 TypeInfo type_info(uint32_t t) {
     switch (t) {
@@ -49,7 +61,10 @@ TypeInfo type_info(uint32_t t) {
         case T_IQ4_NL: return {32, 18};
         case T_IQ3_XXS: return {256, 98};
         case T_IQ3_S: return {256, 110};
+        case T_IQ2_XXS: return {256, 66};
+        case T_IQ2_XS: return {256, 74};
         case T_IQ2_S: return {256, 82};
+        case T_IQ1_M: return {256, 56};
         case T_IQ4_XS: return {256, 136};
         case T_Q2_0: return {64, 18};
     }
@@ -116,7 +131,9 @@ static int convert_threads(int jobs) {
     return std::max(1, std::min(n, jobs));
 }
 
-Gguf::Gguf(const std::string& first) {
+Gguf::Gguf(const std::string& first) : Gguf(first, true) {}
+
+Gguf::Gguf(const std::string& first, bool native_q2_down) {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -129,37 +146,128 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
-    convert_small_tensors();
+    split_merged_tensors();
+    convert_small_tensors(native_q2_down);
+}
+
+// Qwen4-35B-A3B GGUFs fuse output-adjacent projections (llama.cpp's create_merged): attn_qkv_gate -> attn_qkv | attn_gate,
+// ssm_beta_alpha -> ssm_beta | ssm_alpha, hc_*_down_inject -> hc_*_down | hc_*_inject. Each quantized row is self-contained
+// along ne[0], so slicing along ne[1] creates byte-exact zero-copy views into the same mmap and file offsets for Stager.
+void Gguf::split_merged_tensors() {
+    const std::string p = "qwen4exp.";
+    if (!has(p + "block_count") || !has(p + "ssm.state_size") || !has(p + "ssm.group_count") ||
+        !has(p + "ssm.inner_size") || !has(p + "hyper_connection.count") || !has(p + "hyper_connection.low_rank"))
+        return;
+    const int64_t n_blocks = i(p + "block_count");
+    const int64_t state = i(p + "ssm.state_size");
+    const int64_t group = i(p + "ssm.group_count");
+    const int64_t inner = i(p + "ssm.inner_size");
+    const int64_t hc = i(p + "hyper_connection.count");
+    const int64_t lr = i(p + "hyper_connection.low_rank");
+    if (state <= 0 || group <= 0 || inner <= 0 || hc <= 0 || lr <= 0 || inner % state != 0) return;
+    const int64_t qkv_w = 2 * state * group + inner;
+    const int64_t gate_w = inner;
+    const int64_t beta_w = inner / state;
+    auto slice_pair = [&](const std::string& src, const std::string& dst0, int64_t r0, const std::string& dst1, int64_t r1) {
+        const auto it = tensors_.find(src);
+        if (it == tensors_.end()) return;
+        const Tensor orig = it->second;
+        if (orig.n_dims != 2 || orig.ne[1] != r0 + r1)
+            throw std::runtime_error("gguf: merged tensor " + src + " has " + std::to_string(orig.ne[1]) +
+                                     " rows, expected " + std::to_string(r0 + r1));
+        const size_t rb = orig.row_bytes();
+        Tensor t0 = orig;
+        t0.name = dst0;
+        t0.ne[1] = r0;
+        t0.nbytes = (size_t) r0 * rb;
+        Tensor t1 = orig;
+        t1.name = dst1;
+        t1.ne[1] = r1;
+        t1.nbytes = (size_t) r1 * rb;
+        t1.data = orig.data + (size_t) r0 * rb;
+        t1.offset = orig.offset + (uint64_t) r0 * rb;
+        tensors_.erase(it);
+        if (!tensors_.count(dst0)) tensors_[dst0] = t0;
+        if (!tensors_.count(dst1)) tensors_[dst1] = t1;
+    };
+    for (int64_t l = 0; l < n_blocks; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        slice_pair(b + "attn_qkv_gate.weight", b + "attn_qkv.weight", qkv_w, b + "attn_gate.weight", gate_w);
+        slice_pair(b + "ssm_beta_alpha.weight", b + "ssm_beta.weight", beta_w, b + "ssm_alpha.weight", beta_w);
+        slice_pair(b + "hc_attn_down_inject.weight", b + "hc_attn_down.weight", lr, b + "hc_attn_inject.weight", hc);
+        slice_pair(b + "hc_ffn_down_inject.weight", b + "hc_ffn_down.weight", lr, b + "hc_ffn_inject.weight", hc);
+    }
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
 // embeddings and projections in K-quants, IQ4_XS and BF16, which the engine does not read. Those are dequantized and written
-// again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
-// (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
-void Gguf::convert_small_tensors() {
+// again as Q8_0 (F32 for the small ones), once, here. Routed experts keep their native blocks when the kernels and card slices
+// support them. Files such as Unsloth's
+// UD-IQ4_XS / UD-IQ4_NL may also store dense layers or embeddings in K-quants while leaving iq_experts_ false for GDN tensor cores.
+static bool native_dense_enabled() {
+    return env_int("FNX_NATIVE_DENSE", 0) != 0;
+}
+
+static uint32_t wanted_type(const Tensor& t) {
+    const auto legacy = conv::wanted_type(t.name);
+    if (legacy != T_Q8_0 || !native_dense_enabled() || !native_dense_type(t.type)) return legacy;
+    const int block = type_info(t.type).block;
+    if (t.ne[0] % block) return legacy;
+    auto ends = [&](const char* suffix) {
+        size_t n = std::strlen(suffix);
+        return t.name.size() >= n && t.name.compare(t.name.size()-n, n, suffix) == 0;
+    };
+    if (ends(".ssm_out.weight")) {
+        if (t.ne[0] != NVH * HS) return legacy;
+        for (int h = 1; h < NVH; ++h)
+            if (vhead_card(NCARD,h) != vhead_card(NCARD,h-1) && h*HS % block) return legacy;
+        return UINT32_MAX;
+    }
+    if (ends(".attn_output.weight"))
+        return t.ne[0] == NQH*HD && (NQH/NCARD*HD) % block == 0 ? UINT32_MAX : legacy;
+    for (auto suffix : {".attn_qkv.weight", ".attn_gate.weight", ".attn_q.weight", ".attn_k.weight",
+                        ".attn_v.weight", ".ple_key.weight", ".ple_value.weight"})
+        if (ends(suffix)) return UINT32_MAX;
+    return t.name == "output.weight" ? UINT32_MAX : legacy;
+}
+
+std::vector<uint8_t> draft_head_rows(const Tensor& t, const std::vector<int>& rows) {
+    return conv::draft_head_rows(t, rows);
+}
+
+void Gguf::convert_small_tensors(bool native_q2_down) {
+    auto repack_routed = [native_q2_down](const Tensor& t, uint32_t want) {
+        return want == UINT32_MAX && (t.type == T_IQ1_M ||
+               (!native_q2_down && t.type == T_Q2_0 && t.name.find("ffn_down_exps.weight") != std::string::npos));
+    };
     bool mixed = false;
-    for (const auto& kv : tensors_)
-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+    bool need_work = false;
+    for (const auto& kv : tensors_) {
+        const uint32_t tp = kv.second.type;
+        mixed |= tp == T_IQ2_XXS || tp == T_IQ2_XS || tp == T_IQ2_S || tp == T_IQ3_XXS || tp == T_IQ3_S || tp == T_Q2_0 || tp == T_IQ1_M;
+        const uint32_t want = wanted_type(kv.second);
+        if (repack_routed(kv.second, want) || (want != UINT32_MAX && want != tp)) need_work = true;
+    }
     iq_experts_ = mixed;
-    if (!mixed) return;
+    if (!need_work) return;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
     // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
     struct Job {
         Tensor* t;
         uint32_t want;   // the type to convert to
-        bool repack;     // the routed Q2_0 -> Q4_0 repack instead (F32 is type 0: it cannot mark it)
+        bool repack;     // use Q4_0 for IQ1_M and down slices that cut a Q2_0 block
         std::vector<uint8_t>* out;
     };
     std::vector<Job> jobs;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        const uint32_t want = wanted_type(t);
+        if (repack_routed(t, want)) {
             owned_.emplace_back();
             jobs.push_back({&t, 0, true, &owned_.back()});
             continue;
         }
-        const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
         jobs.push_back({&t, want, false, &owned_.back()});
@@ -174,8 +282,9 @@ void Gguf::convert_small_tensors() {
             if (i >= jobs.size()) return;
             try {
                 const Job& j = jobs[i];
-                if (j.repack) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
-                else conv::convert(*j.t, j.want, *j.out);
+                if (!j.repack) conv::convert(*j.t, j.want, *j.out);
+                else if (j.t->type == T_Q2_0) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
+                else conv::repack_small_iq_to_q4_0(*j.t, T_IQ1_M, *j.out);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(failed_mu);
                 if (!failed) failed = std::current_exception();
@@ -193,7 +302,7 @@ void Gguf::convert_small_tensors() {
     }
     if (failed) std::rethrow_exception(failed);
     converted_ = (int) jobs.size();
-    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    std::fprintf(stderr, "gguf: %d tensors converted at load (dense Q8_0/F32 and routed Q4_0 repacks)\n", converted_);
 }
 
 Gguf::~Gguf() {
@@ -323,10 +432,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
         uint64_t n_el = 1, nbytes = 0, end = 0;
         for (int d = 0; d < 4; ++d)
-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+            if (mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
-            __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
+        if (mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+            add_overflow(data0, offs[i], &end) || add_overflow(end, nbytes, &end) ||
             end > mp.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
         t.nbytes = (size_t) nbytes;

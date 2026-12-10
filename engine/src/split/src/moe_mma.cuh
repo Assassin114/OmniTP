@@ -134,6 +134,69 @@ template <> struct MmTile<T_Q5_K> {
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
 };
+template <> struct MmTile<T_Q6_K> {
+    uint16_t ql0[8], ql1[8], qh[8], dh;
+    int8_t sc0, sc1;
+    bool live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
+        const int half = (k0 % 256) >> 7;
+        const int hi64 = (k0 >> 6) & 1;
+        live = row < nrows;
+        if (live) {
+            // block_q6_K is 210 bytes (2-byte aligned, not 4/16-byte aligned)
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
+            const uint16_t* p_ql0 = reinterpret_cast<const uint16_t*>(b + half * 64 + 16 * i);
+            const uint16_t* p_ql1 = reinterpret_cast<const uint16_t*>(b + half * 64 + 32 + 16 * i);
+            const uint16_t* p_qh  = reinterpret_cast<const uint16_t*>(b + 128 + half * 32 + 16 * i);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                ql0[w] = p_ql0[w];
+                ql1[w] = p_ql1[w];
+                qh[w]  = p_qh[w];
+            }
+            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + half * 8 + hi64 * 4 + i;
+            sc0 = sc[0];
+            sc1 = sc[2];
+            dh = *reinterpret_cast<const uint16_t*>(b + 208);
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
+        const int r = mm_kq_row(), i = mm_kq_part();
+        const int hi64 = (k0 >> 6) & 1;
+        __half2 lo[8], hi[8];
+        if (live) {
+            const float d = __half2float(__ushort_as_half(dh));
+            const __half2 d1 = __float2half2_rn(d * (float) sc0);
+            const __half2 d2 = __float2half2_rn(d * (float) sc1);
+            const __half2 bias = __half2half2(__ushort_as_half(0x6420));   // 1024 + 32 = 1056
+            const int ql_s = hi64 ? 4 : 0;
+            const int qh_s0 = hi64 ? 4 : 0;
+            const int qh_s1 = hi64 ? 6 : 2;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t l0w = (uint32_t) ql0[2 * w] | ((uint32_t) ql0[2 * w + 1] << 16);
+                const uint32_t l1w = (uint32_t) ql1[2 * w] | ((uint32_t) ql1[2 * w + 1] << 16);
+                const uint32_t hw  = (uint32_t) qh[2 * w]  | ((uint32_t) qh[2 * w + 1]  << 16);
+                const uint32_t a = ((l0w >> ql_s) & 0x0F0F0F0Fu) | (((hw >> qh_s0) & 0x03030303u) << 4);
+                const uint32_t b = ((l1w >> ql_s) & 0x0F0F0F0Fu) | (((hw >> qh_s1) & 0x03030303u) << 4);
+                __half2 x0, x1;
+                mm_bytes_h2(a, bias, x0, x1);
+                lo[2 * w]     = __hmul2(x0, d1);
+                lo[2 * w + 1] = __hmul2(x1, d1);
+                mm_bytes_h2(b, bias, x0, x1);
+                hi[2 * w]     = __hmul2(x0, d2);
+                hi[2 * w + 1] = __hmul2(x1, d2);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        __half* dst = sw + r * MM_LD + 16 * i;
+        mm_store8(dst, lo);
+        mm_store8(dst + 32, hi);
+    }
+};
 template <> struct MmTile<T_Q5_1> {
     uint2 v[3];
     bool live, item;

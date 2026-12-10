@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "batch_plan.hpp"
 #include "env.hpp"
 
 #include <algorithm>
@@ -113,6 +114,7 @@ bool penalizes(const Sampling& s) {
 void check_sampling(const Sampling& s) {
     auto bad = [](const std::string& what) { throw std::runtime_error("sampling: " + what); };
     if (!std::isfinite(s.temperature) || s.temperature < 0.f) bad("temperature must be a finite number >= 0");
+    if (!(s.spec_min_p >= 0.f && s.spec_min_p <= 1.f)) bad("spec_min_p must be in [0, 1]");
     if (s.temperature == 0.f) return;   // greedy: the other values are not used
     if (!(s.top_p > 0.f && s.top_p <= 1.f)) bad("top_p must be in (0, 1]");
     if (!(s.min_p >= 0.f && s.min_p <= 1.f)) bad("min_p must be in [0, 1]");
@@ -140,9 +142,11 @@ const char* finish_name(Finish f) {
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
     speculate = env_int("FNX_SPECULATE", 1) != 0;   // 0: one row a window, no drafts (the reference a speculative run must equal; tests)
-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
+    if (K_ < 0 || K_ >= MAXT) throw std::runtime_error("session: K must be 0.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+    static_assert(RollingSuffix::image_token == Engine::IMAGE_TOK, "suffix image boundary");
     if (!cache_) throw std::runtime_error("session: no cache");
+    if (RollingSuffix::enabled(LK_) && !cache_->suffix) cache_->suffix = std::make_shared<RollingSuffix>();
 }
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, size_t cache_bytes, int lane)
@@ -162,14 +166,14 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const bool caching = cache_->budget > 0 && hints.cache;
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int valid, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
         ck = -1;
-        if (c == toks.size()) return c;
+        if (c == toks.size() && (int) c <= valid) return c;
         size_t best = 0;
         for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
+            if (ckpts[i]->tokens.size() <= c && (int) ckpts[i]->tokens.size() <= valid && ckpts[i]->tokens.size() >= best) {
                 best = ckpts[i]->tokens.size();
                 ck = (int) i;
             }
@@ -177,12 +181,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     };
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
+    const size_t from_live = usable(hist, live_.ckpts, e_.mtp_valid_prefix(lane_), ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].kv->mtp_valid_prefix, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
@@ -288,6 +292,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.len = body;
     evict(0);
     prompt_ = prompt;
+    if (LK_ && cache_->suffix) cache_->suffix->record(lane_, prompt, at, prompt.data() + at, n - at, true);
     st.prompt_ms = ms_since(t0);
 }
 
@@ -372,7 +377,10 @@ CacheStats Session::cache_stats() const {
 }
 
 // lookup_drafts with this session's LK, after the draft layer's d1
-std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1) const { return lookup_drafts(ctx, LK_, d1); }
+void Session::lookup(const std::vector<int>& ctx, int d1, std::vector<int>& drafts) const {
+    if (cache_->suffix) cache_->suffix->query(ctx, LK_, d1, drafts);
+    else drafts = lookup_drafts(ctx, LK_, d1);
+}
 
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
@@ -415,13 +423,24 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
     constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
+    RowCost cost;
+    cost.round_ms = ROUND_MS;
+    cost.row_lo = cost.row_hi = DRAFT_ROW_MS;
+    cost.call_ms = cost.chain_ms = DRAFT_CALL_MS;
+    cost.online = speculate && adapt && K_ > 0 && env_int("FNX_EMA_PLANNER", 1);
+    // ROUND_MS already includes the first draft. Once online, learn that call separately.
+    if (cost.online) cost.round_ms -= e_.df2_on() ? cost.df2_ms : cost.call_ms;
+    std::array<bool, MAXT + 1> measured_width{};
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&](double call_ms) {
         int best = K_;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
         for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (ROUND_MS + k * DRAFT_ROW_MS + std::max(0, k - 1) * call_ms);
+            const double verify_and_first = cost.online
+                ? cost.round_ms + cost.rows_ms(k + 1) + (e_.df2_on() ? cost.df2_ms : cost.call_ms)
+                : ROUND_MS + k * DRAFT_ROW_MS;
+            const double rate = expect / (verify_and_first + std::max(0, k - 1) * call_ms);
             if (rate > best_rate) best_rate = rate, best = k;
         }
         return best;
@@ -442,6 +461,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         Engine::Penalties::Row pen;
         if (pen_drafts) pen = penalty_row(pen_seq, s);
         int d = e_.draft(T, from_main, src_row, toks, pos0, pen_drafts ? &pen : nullptr, samp_drafts);
+        cost.observe(from_main ? cost.call_ms : cost.chain_ms, e_.last_draft_ms, .01, 100.);
         st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
         q = Dist{};
         if (samp_drafts) {
@@ -468,9 +488,24 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
-        std::vector<int> o = e_.verify(rows);
+        static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
+        const bool graph_sample = sample && e_.graph_sample_on() && !(dump && produced == 0);
+        const int T = (int) rows.size();
+        Engine::Penalties pen;
+        if (sample && penalize) {
+            std::vector<int> seq(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+            for (int j = 0; j < T; ++j) {
+                if (j > 0) seq.push_back(rows[j]);
+                pen.rows.push_back(penalty_row(seq, s));
+            }
+        }
+        Engine::Candidates cand;
+        std::vector<int> o;
+        if (graph_sample) {
+            e_.verify_sample(rows, pen, cand);
+            o.resize(T);
+        } else o = e_.verify(rows);
         if (produced == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
-            static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
             static int dump_n = 0;
             if (dump) {
                 const std::vector<float> row = e_.last_logits(1);
@@ -480,7 +515,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (f) std::fclose(f);
             }
         }
-        st.verify_ms += ms_since(tv);
+        const double verify_ms = ms_since(tv);
+        if (measured_width[T]) cost.verify(T, verify_ms);
+        measured_width[T] = true;
+        st.verify_ms += verify_ms;
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
         int n = 1;
@@ -490,16 +528,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
             // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized, and the window
             // ends there. All standing: one more from the last row
-            const int T = (int) rows.size();
-            Engine::Penalties pen;
-            if (penalize) {
-                std::vector<int> seq(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
-                for (int j = 0; j < T; ++j) {
-                    if (j > 0) seq.push_back(rows[j]);
-                    pen.rows.push_back(penalty_row(seq, s));
-                }
-            }
-            const auto cand = e_.top_tokens(T, pen);
+            if (!graph_sample) cand = e_.top_tokens(T, pen);
             for (n = 0; n < T; ++n) {
                 Dist d = make_dist(cand[n], s);
                 if (n + 1 < T) {
@@ -551,13 +580,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
+        if (LK_ && cache_->suffix) cache_->suffix->record(lane_, ctx, ctx.size(), o.data(), used);
         st.commit_ms += ms_since(tc);
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
+        if (done || K_ == 0) e_.invalidate_mtp_from(lane_, p);
         if (done) break;
+        if (K_ == 0) continue;
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
@@ -570,9 +602,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             std::vector<Engine::Df2Req> rq(1);
             rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
             e_.df2_draft(rq);
+            cost.observe(cost.df2_ms, e_.last_df2_ms, .01, 100.);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
             const int d1 = rq[0].tokens[0];
-            drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
+            lookup(ctx, d1, drafts);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
                 qs.assign(drafts.size(), Dist{});
@@ -598,7 +631,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts.clear(), qs.clear();
             continue;
         }
-        drafts = lookup(ctx, d1);
+        lookup(ctx, d1, drafts);
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;
@@ -608,13 +641,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        const int k = !adapt ? K_ : std::min(K_, chain_len(cost.chain_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());
             Dist q;
-            drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+            const int d = draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q);
+            if (!keep_sampled_draft(samp_drafts, s.spec_min_p, q.prob(d))) break;
+            drafts.push_back(d);
             qs.push_back(std::move(q));
         }
     }

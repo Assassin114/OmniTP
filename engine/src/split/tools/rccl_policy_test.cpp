@@ -18,7 +18,9 @@ int main() {
     auto missing = [&](std::string& why) { ++calls; RcclApi api; return rccl_load(api, "", why); };
 
     // FNX_PF_RCCL=0 or unset with the default off: nothing, no open, no line
+    #ifndef _WIN32
     unsetenv("FNX_RCCL_LIB");
+    #endif
     RcclDecision d = rccl_decide("0", true, true, pass);
     CHECK(!d.use && d.line.empty() && calls == 0);
     d = rccl_decide(nullptr, true, false, pass);
@@ -40,6 +42,10 @@ int main() {
     CHECK(d.use && calls == 1);
 
     // the library is missing (FNX_RCCL_LIB points nowhere): the host exchange, one plain line naming the library and the loader's reason
+#ifdef _WIN32
+    d = rccl_decide("1", true, false, missing);
+    CHECK(!d.use && d.line.find("RCCL is not available on Windows") != std::string::npos);
+#else
     setenv("FNX_RCCL_LIB", "/nonexistent/librccl.so.1", 1);
     calls = 0;
     d = rccl_decide("1", true, false, missing);
@@ -59,6 +65,7 @@ int main() {
     d = rccl_decide("1", true, false, missing);
     CHECK(!d.use && d.line == "RCCL is not available here (libm.so.6 has no ncclCommInitAll): the prompt sums use the host exchange.");
     unsetenv("FNX_RCCL_LIB");
+#endif
     std::printf(bad ? "rccl_policy_test: %d FAILED\n" : "rccl_policy_test: ok\n", bad);
     return bad ? 1 : 0;
 }

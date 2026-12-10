@@ -3,9 +3,11 @@
 #include <cstdlib>
 #include "engine.hpp"
 #include "engine_parts.hpp"
+#include "moe_down_k.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "pf_pick.hpp"
+#include "arena_math.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -29,9 +31,34 @@
 #endif
 
 namespace fnx {
+namespace {
 
+constexpr bool fnx_sm75_tp2 = !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && NCARD == 2;
+
+int gdn_fuse_max_rows() {
+    static const int max_rows = env_int("FNX_GDN_FUSE_8K", fnx_sm75_tp2) != 0 ? 8192 : 8191;
+    return max_rows;
+}
+
+} // namespace
+
+static int lane_state_pages(const Model& model, int slots) {
+    const size_t ring_bytes = (size_t) QSA_DECODE_ROWS * QSA_KEY * sizeof(uint16_t);
+    int n = 0;   // the most any card needs (pages differ in size between cards)
+    for (int c = 0; c < NCARD; ++c) {
+        const CardW& w = model.cards[c];
+        size_t bytes = (size_t) 9 * D * 4 + (slots == KVP_SLOTS ? ring_bytes : 0) + 256 * 64;   // the PLE history, the draft layer's ring, alignment
+        for (int l = 0; l < NL; ++l)
+            bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
+        const size_t page = kvp_page(c, kv_q8(), slots) * sizeof(uint16_t);
+        n = std::max(n, (int) ((bytes + page - 1) / page));
+    }
+    return n;
+}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+    const int slots = kvp_slots(!m.mtp_layout_token.expired(), env_int("FNX_TRIM_MTP_KV", 1) != 0);
+    std::fprintf(stderr, "fnx: K/V page uses %d slots (%zu bytes on card 0)\n", slots, kvp_page(0, kv_q8(), slots) * sizeof(uint16_t));
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -65,28 +92,33 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     attn_i8_set_default(m_.g.iq_experts());   // the int8 prompt attention: on for the IQ3_S-type files, off for the others
     gdn_tc_set_default(!m_.g.iq_experts());   // the tensor-core GDN scan: off for the IQ3_S-type files (NVIDIA builds only compile it in)
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
-    const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
+    // A single sequence cannot address positions past max_ctx.
+    if (kv_q8() && lanes > 1) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
+        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_slot(cc, false) / kvp_slot(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
     }
-    int n_pages = ctx_pages + extra_pages;
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
     constexpr size_t PF_MARGIN_MIB = 2000;
+    const bool q4_auto_pick = FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && max_ctx <= 524288 &&
+                              !std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS");
+    const bool fnx_auto_pick = fnx_sm75_tp2 &&
+                               !std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS");
     // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
     // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
     {
         long long rows = 4096;
         pf_pass_pick_ = 0;
 #if !FNX_HIP
-        rows = 8192;
-        if (!std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS")) {
+        // Both sm75 tables stop at 4096 and pick after the decode allocations.
+        rows = q4_auto_pick || fnx_auto_pick ? 4096 : 8192;
+        if (!q4_auto_pick && !fnx_auto_pick && !std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS")) {
+            const int budget_pages = ctx_pages + (std::max(lanes, 1) - 1) * lane_state_pages(m, slots);
             size_t free_min = SIZE_MAX, kv_max = 0, arena_max = 0;
             for (int c = 0; c < NCARD; ++c) {
                 ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
@@ -96,7 +128,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 const size_t arena_c = pf_arena_unallocated(m.cards[c].ec, m.arena);
                 free_min = std::min(free_min, pf_free_after_arena(fr, arena_c));
                 arena_max = std::max(arena_max, arena_c);
-                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c) * sizeof(uint16_t));
+                kv_max = std::max(kv_max, (size_t) budget_pages * kvp_page(c, kv_q8(), slots) * sizeof(uint16_t));
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             const PfPick pick = pf_pick(free_min, margin);
@@ -117,6 +149,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
+    const int extra_pages = (std::max(lanes, 1) - 1) * lane_state_pages(m, slots);
+    int n_pages = ctx_pages + extra_pages;
     // FNX_PEER (AMD only; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
@@ -156,6 +190,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
+        b->pg.page = kvp_page(c, kv_q8(), slots);
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
@@ -172,6 +207,54 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaEventCreate(&b->ev1), "event");
         own_event(b->ev1);
         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
+#if FNX_CPU_COLD_BUILD
+        if (env_int("FNX_CPU_COLD_MOE",0) && w.ec.n_slots && !w.ec_host_gu.empty()) {
+            b->cold_max_t = std::clamp(int(env_int("FNX_CPU_COLD_MOE_MAX_T",8)),0,MAXT);
+            if(b->cold_max_t) {
+                ColdBuffers host{};
+                auto mapped = [&](auto*& cpu, auto*& gpu, size_t count) {
+                    ck(cudaHostAlloc(reinterpret_cast<void**>(&cpu),count*sizeof(*cpu),cudaHostAllocMapped),"cold mapped allocation");
+                    own_pinned(cpu);
+                    ck(cudaHostGetDevicePointer(reinterpret_cast<void**>(&gpu),cpu,0),"cold mapped pointer");
+                };
+                int cap=b->cold_max_t*TOPK;
+                mapped(host.mail,b->cold_device.mail,1);
+                *host.mail={};
+                mapped(host.pairs,b->cold_device.pairs,cap);
+                mapped(host.x,b->cold_device.x,b->cold_max_t*(N/32));
+                mapped(host.part,b->cold_device.part,size_t(b->cold_max_t)*N);
+                // Model::place records the GPU alias, which can differ from the CPU
+                // address on Windows. Each layer was allocated as contiguous experts.
+                auto host_table = [&](const std::vector<const char*>& mapped, bool gu) {
+                    std::vector<const char*> cpu(mapped.size());
+                    for(int l=0;l<NL;++l) {
+                        cudaPointerAttributes attr{};
+                        const size_t base=size_t(l)*NEXP;
+                        ck(cudaPointerGetAttributes(&attr,mapped[base]),"cold expert host alias");
+                        if(!attr.hostPointer) throw std::runtime_error("cold expert host alias is missing");
+                        const size_t stride=gu?w.L[l].gu_e_stride:w.L[l].down_e_stride;
+                        for(int e=0;e<NEXP;++e) {
+                            const size_t off=size_t(e)*stride;
+                            if(uintptr_t(mapped[base+e])!=uintptr_t(mapped[base])+off)
+                                throw std::runtime_error("cold expert table is not contiguous");
+                            cpu[base+e]=static_cast<const char*>(attr.hostPointer)+off;
+                        }
+                    }
+                    return cpu;
+                };
+                b->cold_gu=host_table(w.ec_host_gu,true);
+                b->cold_down=host_table(w.ec_host_dn,false);
+                std::vector<ColdLayer> layers;
+                for(int l=0;l<NL;++l) {
+                    auto& layer=w.L[l];
+                    layers.push_back({b->cold_gu.data()+l*NEXP,b->cold_down.data()+l*NEXP,
+                        int(layer.gu_e.type),int(layer.down_e.type),layer.gu_e.row_bytes,layer.down_e.row_bytes});
+                }
+                int workers=std::clamp(int(env_int("FNX_CPU_COLD_MOE_THREADS",8)),1,64);
+                b->cold=std::make_unique<CpuColdMoE>(host,std::move(layers),N,ffs,cap,workers);
+            }
+        }
+#endif
         b->R = dalloc<float>((size_t) MAXT * D);
         b->mixed = dalloc<float>((size_t) MAXT * N);
         b->bo_a = dalloc<float>((size_t) MAXT * N);
@@ -210,6 +293,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
         if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P);
+        if (env_flag("FNX_EC_STATS")) b->ec_stats = dalloc<unsigned long long>(4);
         b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
@@ -256,6 +340,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
         b->qsa_q = dalloc<float>((size_t) MAXT * 512);
         b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
+        if (const size_t words = qsa_workspace_words(max_ctx / 4)) b->qsa_hist = dalloc<unsigned>(words);
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
@@ -263,13 +348,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
         b->snap_block = dalloc<float>(snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
+        static const bool rotate = env_int("FNX_GDN_POINTER_ROLLBACK", FNX_ARCH == 75 ? 1 : 0) != 0;
+        if (rotate) {
+            b->state_layer_floats = (size_t) w.nv() * HS * HS;
+            const size_t row = b->state_layer_floats * n_rec;
+            b->state_base = dalloc<float>(row);
+            b->state_ref = dalloc<float*>(1);
+            ck(cudaMemcpy(b->state_ref, &b->state_base, sizeof(float*), cudaMemcpyHostToDevice), "GDN live pointer");
+            b->snap_refs = dalloc<float*>(MAXT - 1);
+            for (int i = 0; i < MAXT - 1; ++i) b->snap_bases[i] = b->snap_block + i * row;
+            ck(cudaMemcpy(b->snap_refs, b->snap_bases.data(), sizeof(b->snap_bases), cudaMemcpyHostToDevice), "GDN snapshot pointers");
+        }
         for (int l = 0, k = 0; l < NL; ++l) {
             if (is_attn(l)) {
-                b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
+                b->qsa_ring[l] = dalloc<uint16_t>((size_t) QSA_DECODE_ROWS * QSA_KEY);
             } else {
-                b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
+                if (!rotate) {
+                    b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
+                    b->snap[l] = b->snap_block + snap_floats * k++;
+                }
                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
-                b->snap[l] = b->snap_block + snap_floats * k++;
                 b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
             }
         }
@@ -287,7 +385,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
-#else
+#elif FNX_HOSTRING
         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
 #endif
         b->att_ring.err = b->ring.err;
@@ -295,8 +393,74 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+#if FNX_HOSTRING
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
+#else
+    std::vector<int> devices;
+    for (const auto* card : cb_) devices.push_back(card->dev);
+    enable_and_probe_peers(devices);
+#if !FNX_HIP
+    peer_on = true;
+    peer_parts=(int)env_int("FNX_NVLINK_PARTS",3);
+    if(peer_parts<0 || peer_parts>3)throw std::runtime_error("FNX_NVLINK_PARTS: want 0..3 (1 sums, 2 attention)");
+    // Allocate push mailboxes only after directed peer probes have succeeded.
+    const bool nvlink_push = env_int("FNX_NVLINK_PUSH", 1) != 0 && env_int("FNX_ONEHOP", 1) != 0 && (peer_parts & 1);
+    const bool nvlink_att = env_int("FNX_NVLINK_ATT", FNX_ARCH == 75 && NCARD == 2) != 0 && (peer_parts & 2);
+    for (auto* card : cb_) {
+        ck(cudaSetDevice(card->dev), "set for peer push mailboxes");
+        if (nvlink_push)
+            card->ring.pk=dalloc<unsigned long long>((size_t)2*NCARD*MAXT*(N/2));
+        card->att_ring.in = nvlink_att ? dalloc<unsigned long long>(att_ring_words())
+                                     : hxalloc<unsigned long long>(att_ring_words());
+    }
+#endif
+#endif
+    int wide_min_t = 0;
+#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_27B && !FNX_Q4_35B && !FNX_HIP
+    if (!m_.hc_tp2 && env_int("FNX_HC_TP2_WIDE", 1)) {
+        const auto threshold = env_int("FNX_HC_TP2_WIDE_MIN_T", 12);
+        if (threshold >= 1 && threshold <= MAXT) wide_min_t = (int)threshold;
+        for (const auto* b : cb_) {
+            int sms = 0;
+            ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, b->dev), "wide HC SM count");
+            if (sms < N/64) wide_min_t = 0;
+        }
+    }
+#endif
+    if (m_.hc_tp2 || wide_min_t) {
+        for (int c = 0; c < 2; ++c) {
+            auto& b = *cb_[c];
+            ck(cudaSetDevice(b.dev), "set for HC exchange");
+            int sms = 0;
+            ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, b.dev), "HC SM count");
+            if (sms < N/64) throw std::runtime_error("FNX_HC_TP2 needs at least N/64 SMs; use FNX_HC_TP2=0");
+            auto& h = b.hc_peer;
+            h.wide_min_t = wide_min_t;
+            h.card = c;
+            h.tag = reinterpret_cast<unsigned*>(b.ctl + 1);
+            h.bar = dalloc<unsigned>(1);
+            ck(cudaMemset(h.bar, 0, sizeof(unsigned)), "HC grid counter");
+            for (int slot = 0; slot < 2; ++slot) {
+                h.local_lo[slot] = dalloc<unsigned char>(hc_tp2_mailbox_bytes(MAXT));
+                h.local_flag_lo[slot] = dalloc<unsigned>(2);
+                h.local_flag_up[slot] = h.local_flag_lo[slot] + 1;
+                ck(cudaMemset(h.local_flag_lo[slot], 0, 2*sizeof(unsigned)), "HC exchange flags");
+            }
+        }
+        for (int c = 0; c < 2; ++c) {
+            auto& h = cb_[c]->hc_peer;
+            auto& dest = *cb_[1-c];
+            h.peer_mixed = dest.mixed;
+            h.peer_q8 = dest.xq;
+            hc_peer_twin(h);
+            for (int slot = 0; slot < 2; ++slot) {
+                h.peer_lo[slot] = dest.hc_peer.local_lo[slot];
+                h.peer_flag_lo[slot] = dest.hc_peer.local_flag_lo[slot];
+                h.peer_flag_up[slot] = dest.hc_peer.local_flag_up[slot];
+            }
+        }
+    }
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
@@ -305,16 +469,124 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->ring.peer_in[d] = cb_[d]->ring.in;
             cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
         }
-        // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
-        // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
-        const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+        // FNX_ONEHOP=0 keeps the rings for A/B. The one-hop sum carries fp16 only.
+        const bool onehop = NCARD >= 2 && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
+#if !FNX_HIP && !FNX_HOSTRING
+        cb_[c]->ring.onehop=onehop && (peer_parts&1);
+        cb_[c]->att_ring.onehop=onehop && (peer_parts&2);
+        // The one-hop peer push has no next hop. A null next_in selects tight device polling.
+        if (nvlink_att && cb_[c]->att_ring.onehop) cb_[c]->att_ring.next_in = nullptr;
+#endif
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
-        cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
+        cb_[c]->ring.peer = cb_[c]->ring.onehop && cb_[c]->ring.pk != nullptr;
     }
-    if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
+    if (NCARD >= 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
     // the prompt path's buffers now, so the arena below is sized from what is left after them
+#if !FNX_HIP
+    if (q4_auto_pick) {
+        // Decode state and P2P mailboxes already exist. Account for the still
+        // unallocated K/V pool, BOTH expert stages, and later graph workspaces.
+        size_t free_min=SIZE_MAX, kv_max=0, stages_max=0;
+        for (int c=0;c<NCARD;++c) {
+            ck(cudaSetDevice(cb_[c]->dev),"set for Qwen4 prompt budget");
+            size_t fr=0,total=0;ck(cudaMemGetInfo(&fr,&total),"Qwen4 prompt budget");
+            free_min=std::min(free_min,pf_free_after_arena(fr,pf_arena_unallocated(m.cards[c].ec,m.arena)));
+            // The arena grows K/V by lending resident expert slots. Requiring
+            // the entire context beside ALL slots would count that memory twice.
+            const int own_pages=m.arena ? (int)env_int("FNX_ARENA_BASE_PAGES",extra_pages+1) : n_pages;
+            kv_max=std::max(kv_max,(size_t)std::max(own_pages,extra_pages+1)*cb_[c]->pg.page*sizeof(uint16_t));
+            stages_max=std::max(stages_max,2*pf_stage_bytes(c));
+        }
+        const size_t ring_row=2*((NCARD-1)*(N/NCARD)+N)*sizeof(uint16_t);
+        const size_t att_row=2*(NCARD-1)*attn_prompt_block_floats(256)*sizeof(float)/256;
+        size_t saved=0;
+        if (FNX_HOSTRING) saved=ring_row+att_row+(size_t)(N+D)*sizeof(float);
+        if (env_int("FNX_PF_DMA",FNX_HOSTRING?1:0)==0) saved+=ring_row;
+        if (env_int("FNX_PFX_ATTN_DMA",FNX_HOSTRING?1:0)==0) saved+=att_row;
+        // The arena-sizing loop below retains its own 512 MiB reserve and
+        // can evict cold slots. Do not require that reserve beside ALL
+        // initial slots here as well; keep 128 MiB for transient buffers.
+        // The fully resident, one-lane 256K run measured at most 180 MiB
+        // of deferred graph/workspace allocations. Keep 64 MiB beside that;
+        // 256 MiB needlessly rejects the validated 512 x 2 by a few MiB.
+        const size_t reserve=(m.arena && max_ctx>262144 && lanes<=1 ? 128ull :
+            (stages_max ? 512ull :
+            (!m.arena && max_ctx<=262144 && lanes<=1 ? 244ull : 256ull)))<<20;
+        const PfPick pick=pf_pick_q4(free_min,kv_max+stages_max+reserve,saved);
+        pf_c_=pick.rows;pf_pass_pick_=pick.pass;pf_jobs_=pf_c_*TOPK/PF_JOB+NEXP;set_prompt_rows(pf_c_);
+        std::fprintf(stderr,"fnx: Qwen4 prompt budget: %d rows x %d, buffers <= %zu MiB; free %zu, KV %zu, stages %zu, reserve %zu MiB\n",
+                     pick.rows,pick.pass,pick.mib,free_min>>20,kv_max>>20,stages_max>>20,reserve>>20);
+    }
+    if (fnx_auto_pick) {
+        const int own_min = extra_pages + 1;
+        const int own_pages = m.arena ? (int) std::clamp(env_int("FNX_ARENA_BASE_PAGES", own_min),
+                                                        (long long) own_min, (long long) n_pages) : n_pages;
+        const long long reserve_mib = m.arena ? env_int("FNX_ARENA_RESERVE_MIB", 512) : 512;
+        if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0");
+        const size_t reserve = (size_t) reserve_mib << 20;
+        // Account for the raw-key ring separately from the measured prompt buffers.
+        const size_t ring_bytes = (size_t) 8192 * QSA_KEY * sizeof(uint16_t);
+        size_t budget = SIZE_MAX;
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set for Flash-Next prompt budget");
+            size_t free = 0, total = 0;
+            ck(cudaMemGetInfo(&free, &total), "Flash-Next prompt budget");
+            const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
+            const size_t margin = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes;
+            const size_t after_experts = pf_free_after_arena(free, pf_arena_unallocated(m.cards[c].ec, m.arena));
+            budget = std::min(budget, pf_free_after_arena(after_experts, margin));
+        }
+        const PfPick pick = pf_pick_fnx(budget, 0);
+        pf_c_ = pick.rows;
+        pf_pass_pick_ = pick.pass;
+        pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;
+        set_prompt_rows(pf_c_);
+        std::fprintf(stderr, "fnx: Flash-Next prompt budget: %d rows x %d, buffers <= %zu MiB; budget %zu MiB\n",
+                     pick.rows, pick.pass, pick.mib, budget >> 20);
+    }
+#endif
+    // With many formats the one deferred arena pool can be small. The
+    // already allocated pools can then crowd out the prompt buffers before
+    // the normal arena-sizing loop gets a chance to move cold experts.
+    if (!FNX_Q4_35B && m.arena && m.cards[0].ec.n_pools > 4) {
+        size_t prompt_mib = kPfPicks[0].mib;
+        const int pass = (int) env_int("FNX_PF_PASS", pf_pass_pick_ ? pf_pass_pick_ : 4);
+        if (fnx_sm75_tp2 && pf_c_ <= 4096 && pass <= 4) {
+            for (const PfPick& pick : kFnxPfPicks)
+                if (pick.rows >= pf_c_ && pick.pass >= pass) prompt_mib = std::min(prompt_mib, pick.mib);
+        } else {
+            for (const PfPick& pick : kPfPicks)
+                if (pick.rows >= pf_c_ && pick.pass >= pass) prompt_mib = std::min(prompt_mib, pick.mib);
+        }
+        const size_t need = (prompt_mib + 256) << 20;  // include the raw-key ring and transient buffers
+        for (int round = 0;; ++round) {
+            int more = 0;
+            for (int c = 0; c < NCARD; ++c) {
+                const ExpertCache& ec = m.cards[c].ec;
+                ck(cudaSetDevice(m.cards[c].dev), "set for prompt budget");
+                size_t fr = 0, total = 0;
+                ck(cudaMemGetInfo(&fr, &total), "prompt budget");
+                if (fr < need) {
+                    const size_t slot = ec.slot_bytes[ec.arena_pool];
+                    // Cold picks can come from the arena pool (not yet allocated)
+                    // or smaller pools. Leave room so retries do not chase the last MiB.
+                    more = std::max(more, (int) ((need - fr + (256u << 20) + slot - 1) / slot));
+                }
+            }
+            if (!more) break;
+            if (round == 8) throw std::runtime_error("FNX_ARENA: prompt buffers still short on VRAM after moving cold experts");
+            std::fprintf(stderr, "fnx: prompt budget: %d more of the coldest experts to RAM\n", more);
+            m.free_experts();
+            m.ram_extra += more;
+            m.place_experts();
+        }
+    }
+    for (CardBuf* b : cb_) {
+        ck(cudaSetDevice(b->dev), "set for prompt raw-key ring");
+        b->qsa_ring_scratch = dalloc<uint16_t>((size_t) qsa_ring_rows() * QSA_KEY);
+    }
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
     // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
@@ -340,7 +612,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * cb_[c]->pg.page * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -363,7 +635,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = cb_[c]->pg.page * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -383,7 +655,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = EXPERT_WINDOW_SLOTS;
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = cb_[c]->pg.page * sizeof(uint16_t);
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
@@ -409,11 +681,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
+            b->pool = dalloc<uint16_t>((size_t) b->n_pages * b->pg.page);
         }
         b->pt = dalloc<int>((size_t) b->n_pages);
         b->pg.pt = b->pt;
-        b->pg.page = kvp_page(c);
         b->pg.rows = kvp_rows(c);
         b->pg.q8 = kv_q8();
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
@@ -428,10 +699,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             LaneDev L;
             L.pt = b->pt;
             L.S = b->S;
+            L.state_base = b->state_base;
+            L.state_ref = b->state_ref;
             L.chist = b->chist;
             L.ple_hist = b->ple_hist;
             L.ring = b->qsa_ring;
-            L.ctl = dalloc<int>(2);
             b->lanes.push_back(L);
         }
     }
@@ -467,6 +739,11 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.ring.pk)
+            ck(cudaMemset(b.ring.pk, 0, (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long)), "peer ring clear");
+        if (b.hc_peer.tag)
+            for (auto* flags : b.hc_peer.local_flag_lo)
+                ck(cudaMemset(flags, 0, 2*sizeof(unsigned)), "HC tag reset");
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
@@ -482,7 +759,7 @@ void Engine::tags_room(unsigned n) {
 constexpr int ARENA_STEP = 64;
 
 size_t Engine::arena_slot_off(int c) const {
-    return ((size_t) arena_base_ * kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
+    return ((size_t) arena_base_ * cb_[c]->pg.page * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
@@ -536,10 +813,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const long need = (long) w * (long) (kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
-    if (need <= 0) return 0;
-    const long sb = (long) ec.slot_bytes[ec.arena_pool];
-    return (int) ((need + sb - 1) / sb);
+    return arena_slots_for_pages(w,cb_[c]->pg.page*sizeof(uint16_t),arena_slot_off(c),ec.slot_bytes[ec.arena_pool]);
 }
 
 std::vector<int> Engine::arena_lent() const {
@@ -612,7 +886,7 @@ void Engine::arena_set(int w) {
         // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = cb_[c]->pg.page * sizeof(uint16_t);
             ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
@@ -687,6 +961,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
         free_pages_.pop_back();
     }
     if (L.pages.size() == had) return;
+    invalidate_mtp_lane_graphs(lane);
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         ck(cudaMemcpy(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice),
@@ -736,23 +1011,12 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
 // a lane's states on each card, carved from a run of pool pages: recurrent states, conv histories (two halves), the
 // PLE history, the QSA raw-key rings (every attention layer's and the draft layer's)
 int Engine::lane_block_pages() const {
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    int n = 0;   // the most any card needs (pages differ in size between cards)
-    for (int c = 0; c < NCARD; ++c) {
-        const CardW& w = m_.cards[c];
-        size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
-        for (int l = 0; l < NL; ++l)
-            bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
-        const size_t page = kvp_page(c) * sizeof(uint16_t);
-        n = std::max(n, (int) ((bytes + page - 1) / page));
-    }
-    return n;
+    return lane_state_pages(m_, (int) (cb_[0]->pg.page / kvp_slot(0)));
 }
 
 int Engine::add_lane() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
+    const size_t ring_bytes = (size_t) QSA_DECODE_ROWS * QSA_KEY * sizeof(uint16_t);
     const int n = lane_block_pages();
     // a run of n free pages, highest first
     std::vector<int> fr(free_pages_);
@@ -781,8 +1045,8 @@ int Engine::add_lane() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        char* at = (char*) (b.pool + (size_t) start * kvp_page(c));
-        ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
+        char* at = (char*) (b.pool + (size_t) start * b.pg.page);
+        ck(cudaMemset(at, 0, (size_t) n * b.pg.page * sizeof(uint16_t)), "lane block");
         auto take = [&](size_t bytes) {
             char* p = at;
             at += (bytes + 255) & ~(size_t) 255;
@@ -793,17 +1057,22 @@ int Engine::add_lane() {
         L.S.assign(NL, nullptr);
         L.chist.assign(NL, nullptr);
         L.ring.assign(NL, nullptr);
+        if (b.snap_refs) {
+            const int recurrent = NL - NL / 4;
+            L.state_base = reinterpret_cast<float*>(take(recurrent * b.state_layer_floats * sizeof(float)));
+            L.state_ref = dalloc<float*>(1);
+            ck(cudaMemcpy(L.state_ref, &L.state_base, sizeof(float*), cudaMemcpyHostToDevice), "GDN live pointer");
+        }
         for (int l = 0; l < NL; ++l) {
             if (is_attn(l)) {
                 L.ring[l] = (uint16_t*) take(ring_bytes);
             } else {
-                L.S[l] = (float*) take((size_t) w.nv() * HS * HS * 4);
+                if (!L.state_ref) L.S[l] = (float*) take((size_t) w.nv() * HS * HS * 4);
                 L.chist[l] = (float*) take((size_t) 2 * 3 * w.conv_ch() * 4);
             }
         }
         L.ple_hist = (float*) take((size_t) 9 * D * 4);
-        L.mtp_ring = (uint16_t*) take(ring_bytes);
-        L.ctl = dalloc<int>(2);
+        L.mtp_ring = b.pg.page == KVP_SLOTS * kvp_slot(c) ? (uint16_t*) take(ring_bytes) : nullptr;
         b.lanes.push_back(L);
     }
     return (int) lanes_.size() - 1;
@@ -855,6 +1124,14 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                 const uint8_t* src = pt.data + r * prb;
                 for (int b = 0; b < PLE_DIM / 32; ++b) {
                     float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
+                    if (pt.type == T_BF16) {
+                        const uint16_t* bp = reinterpret_cast<const uint16_t*>(src) + b * 32;
+                        for (int j = 0; j < 32; ++j) {
+                            const uint32_t u = (uint32_t) bp[j] << 16;
+                            std::memcpy(&dst[j], &u, 4);
+                        }
+                        continue;
+                    }
                     uint16_t dh;
                     if (pt.type == T_Q8_0) {
                         std::memcpy(&dh, src + b * 34, 2);
@@ -879,12 +1156,12 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
 std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, bool mtp, int pos, bool kv, unsigned hist_half,
                                                    const std::vector<int>& pages) {
     std::vector<std::pair<char*, size_t>> v;
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
+    const size_t ring_bytes = (size_t) QSA_DECODE_ROWS * QSA_KEY * sizeof(uint16_t);
     for (int l = 0; l < NL; ++l) {
         if (is_attn(l)) {
             v.emplace_back((char*) b.qsa_ring[l], ring_bytes);
         } else {
-            v.emplace_back((char*) b.S[l], (size_t) w.nv() * HS * HS * sizeof(float));
+            v.emplace_back((char*) current_state(b, l), (size_t) w.nv() * HS * HS * sizeof(float));
             v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
         }
     }
@@ -900,19 +1177,13 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
+    else if (native_dense_type(W.type)) dense_quant_gemv(W, y, out, W.n_out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
-// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
-// attention, the output projection into b.bo_a
-void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
-    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
-    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+void Engine::project_qkv(const LayerW& L, CardBuf& b, int T) {
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 4096) {
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
         float* const outs[3] = {b.qg, b.k, b.v};
@@ -922,6 +1193,39 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+}
+
+static void project_gdn_weights(const LayerW& L, const void* y, float* out, int T, void* st) {
+    auto project = [&](const DW& w, float* dst, int stride) {
+        if (w.s.q) q8s_gemv(w.s,w.n_out,w.n_in,y,dst,stride,T,st);
+        else dense_quant_gemv(w,y,dst,stride,T,st);
+    };
+    if (L.qkvz.p || L.qkvz.s.q) project(L.qkvz,out,L.qkvz.n_out);
+    else {
+        int stride = L.qkv.n_out + L.z.n_out;
+        project(L.qkv,out,stride);
+        project(L.z,out+L.qkv.n_out,stride);
+    }
+}
+
+void Engine::project_batch_gdn(const LayerW& L, CardBuf& b, int nv, int T) {
+    if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out <= gdn_fuse_max_rows()) {
+        q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+    } else {
+        gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+        project_gdn_weights(L, b.xq, b.qkvz, T, b.st);
+    }
+}
+
+// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
+// attention, the output projection into b.bo_a
+void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
+    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, b.qsa_hist);
+    project_qkv(L, b, T);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -931,14 +1235,24 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
+namespace {
+void layer_hc(const HcPeer& peer, int call, float* R, const float* bo, const float* prev, const float* norm,
+              const Q8S& down, const Q8S& up, const uint16_t* wi, float eps, float* mixed, float* inj,
+              float* scratch, unsigned* err, int T, void* st, void* q8) {
+    if (hc_tp2_window(peer, call, T))
+        hc_read_tp2(peer, call, R, bo, prev, norm, down, up, wi, eps, mixed, inj, scratch, err, T, st, q8);
+    else
+        hc_read(R, bo, prev, norm, down, up, wi, eps, mixed, inj, scratch, err, T, st, q8);
+}
+}
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
-    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    layer_hc(b.hc_peer, R == b.R ? call : -1, R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q6_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_Q2_0 || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_IQ2_XS))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
@@ -951,7 +1265,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
-    const bool plan_in_router = live && !b.probe_cnt;
+    bool cold=false;
+#if FNX_CPU_COLD_BUILD
+    cold=live && b.cold && b.cold->active() && T<=b.cold_max_t && !b.ec_stats && !b.probe_cnt &&
+         cold_type_supported(L.gu_e.type) && cold_type_supported(L.down_e.type);
+#endif
+    const bool plan_in_router = !cold && live && !b.probe_cnt && !b.ec_stats;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
     if (const int l = lyr; l >= 0 && l < NL) {
@@ -967,12 +1286,27 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+        if (b.ec_stats)
+            moe_cache_count(l, w.ec, live ? b.cache_list : nullptr, b.st, b.jobs_gu, b.njobs, b.ec_stats);
+#if FNX_CPU_COLD_BUILD
+        if(cold) cold_moe_route(b.cold_device,b.jobs_gu,b.jobs_dn,b.njobs,w.ec.slot_of+l*NEXP,
+                                l,b.cache_list,b.xq,T,b.st);
+#endif
+        if (live && !cold) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st,
+                            plan_in_router || b.ec_stats ? nullptr : b.jobs_gu, b.njobs);
     }
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    // At 512K on sm75 TP2, the wider IQ4_XS reduction restores the
+    // draft's acceptance with the long prompt and saves a decode round.
+    const bool wide_iq4 = FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && b.ring.peer &&
+                         max_ctx_ >= 512 * 1024 && lanes_.size() == 1;
+    moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st,
+                sh_in ? &L.sh_down.s : nullptr, ffs, b.sh_gu, b.part + (size_t) P * N, wide_iq4);
+    if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+#if FNX_CPU_COLD_BUILD
+    if(cold) cold_moe_join(b.cold_device,b.part,P,b.st);
+#endif
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;
@@ -1008,23 +1342,24 @@ void Engine::enqueue(int T, bool dumps) {
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
-                // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
+                // ab beside qkvz in one launch, avoiding the auxiliary stream's fork and join.
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out <= gdn_fuse_max_rows()) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
                     ck(cudaEventRecord(b.join, b.st2), "join");
-                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                    project_gdn_weights(L, b.xq, b.qkvz, T, b.st);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
+                const GdnStateRows state{b.state_ref, b.snap_refs, state_offset(b, l)};
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, state);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
@@ -1045,7 +1380,7 @@ void Engine::enqueue(int T, bool dumps) {
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        layer_hc(b.hc_peer, 2*NL, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1068,6 +1403,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     for (int l = 0; l < NL; ++l) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
+            void* const* aux = b.lane_aux[(size_t) T];
             bool apply = l > 0;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
@@ -1075,42 +1411,32 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
-                for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
-                    ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
-                             w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
-                             b.ple_key + (size_t) MAXT * D);
+                ple_post_lanes(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                               reinterpret_cast<float* const*>(aux), T, eps, b.st);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                project_batch_gdn(L, b, nv, T);
                 float** rec = b.lane_gdn[(size_t) T];
-                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T],
+                                  nullptr, nullptr, nullptr, {nullptr, b.snap_refs, state_offset(b, l)}};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                project_qkv(L, b, T);
                 const int mp = max_ctx_ / 4;
-                for (int r = 0; r < T; ++r) {
-                    const LaneDev& LD = b.lanes[(size_t) lanes[r]];
-                    KvPages pg = b.pg;   // the card's page size and rows, the lane's table
-                    pg.pt = LD.pt;
-                    qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
-                              LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
-                    attn_prep(b.qg + (size_t) r * NQH * 2 * HD, b.k + (size_t) r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, 1, eps,
-                              rope_of(LD.mrope), b.st);
-                    kv_append(b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl,
-                              b.st);
-                }
-                // every row's selection and attention partials at once, each on its lane's position and pages
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                const auto* mropes = reinterpret_cast<const int* const*>(aux + MAXT);
+                const auto* rings = reinterpret_cast<uint16_t* const*>(aux + (2 + l) * MAXT);
+                qsa_index_lanes(b.qsa_y, L.idx_qn, L.idx_kn, rings, b.qsa_pooled[l], b.pg, b.qsa_q, lr, T, eps,
+                                rope_of(nullptr), mropes, b.st);
+                attn_prep_append_lanes(b.qg, b.k, b.v, L.q_norm, L.k_norm, b.kc[l], b.vc[l], b.pg,
+                                       b.att_ring.card, T, lr, eps, rope_of(nullptr), mropes, b.st);
+                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st, b.qsa_hist, false);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1123,7 +1449,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        layer_hc(b.hc_peer, 2*NL, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1161,16 +1487,15 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                              b.ple_key + (size_t) MAXT * D);
                 }
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+            layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                project_batch_gdn(L, b, nv, T);
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
-                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
+                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l], {nullptr, b.snap_refs, state_offset(b, l)}};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st);
                 }
@@ -1178,9 +1503,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                project_qkv(L, b, T);
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1188,14 +1511,18 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     pg.pt = LD.pt;
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     const int k = counts[(size_t) i];
-                    qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
+                    const int* ctl = b.batch_ctl + 2 * i;
+                    qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, ctl, k, eps,
                               rope_of(LD.mrope), b.st);
-                    attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, k, eps,
+                    attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, ctl, k, eps,
                               rope_of(LD.mrope), b.st);
-                    kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, b.st);
+                    kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, k, ctl, b.st);
                 }
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                bool grouped = true;
+                for (int i = 1; i < nl; ++i) grouped &= sg.r0[(size_t) i] % 4 == 0;
+                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T,
+                                 b.att_ring.card, b.st, b.qsa_hist, grouped);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1209,7 +1536,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        layer_hc(b.hc_peer, 2*NL, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1223,9 +1550,14 @@ namespace fnx {
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
 void Engine::df2_tap_window(int l, int T) {
     if (!df2_ || df2_slot_[(size_t) l] < 0) return;
-    CardBuf& b = *cb_[0];
-    ck(cudaSetDevice(b.dev), "set");
-    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    for (auto& card : cb_) {
+        CardBuf& b = *card;
+        if (!b.df2_window) continue;
+        ck(cudaSetDevice(b.dev), "set");
+        df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], b.df2_window,
+                         (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    }
+    if (cb_.size() > 1 && cb_[1]->df2_window) ck(cudaSetDevice(cb_[0]->dev), "df2 restore device");
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
@@ -1240,6 +1572,12 @@ void Engine::df2_attach(df2::Bridge& br) {
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    cb_[0]->df2_window = df2_tapw_;
+    if (br.lanes() > 1 && br.lane_card(1)) {
+        ck(cudaSetDevice(cb_[1]->dev), "df2 tap device");
+        cb_[1]->df2_window = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+        ck(cudaSetDevice(cb_[0]->dev), "df2 primary device");
+    }
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }
@@ -1250,6 +1588,8 @@ void Engine::df2_attach(df2::Bridge&) { throw std::runtime_error("this engine wa
 
 void Engine::mtp_attach(const Mtp& mtp) {
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
+    if (cb_[0]->pg.page != KVP_SLOTS * kvp_slot(0))
+        throw std::runtime_error("mtp_attach: construct the drafter before the engine or set FNX_TRIM_MTP_KV=0");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1265,7 +1605,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
-        b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
+        b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) QSA_DECODE_ROWS * QSA_KEY);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
         b.mtp_qsa_pooled = b.mtp_kc + 2 * kvp_rows_halves(c, kv_q8());
         b.mtp_logits = dalloc<float>((size_t) MAXT * std::max(1, mc.dv1 - mc.dv0));
@@ -1395,7 +1735,10 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, b.st);
         }
         const LaneRows lr{b.mtp_lane_rows, b.mtp_lane_rows + MAXT};
-        qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+        bool grouped = true;
+        for (int i = 1; i < nl; ++i) grouped &= off[(size_t) i] % 4 == 0;
+        qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st,
+                         b.qsa_hist, grouped);
         attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
         attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.mtp_ctl + 1), 128, T, b.att_part, b.st);
         quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);

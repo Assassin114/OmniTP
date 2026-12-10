@@ -85,6 +85,9 @@ template <typename T> T* halloc(size_t n) {
 // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
 // (the exchange buffers between the cards); released by ~Engine
 template <typename T> T* hxalloc(size_t n) {
+#if !FNX_HOSTRING
+    return dalloc<T>(n);
+#else
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) {
@@ -95,6 +98,7 @@ template <typename T> T* hxalloc(size_t n) {
     std::memset(p, 0, n * sizeof(T));
     own_pinned(p);
     return (T*) p;
+#endif
 }
 
 // a verify_rows() window's layout: each lane's first row, and its lanes as segments ordered by row count (stable), so

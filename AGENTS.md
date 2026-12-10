@@ -1,5 +1,24 @@
 # AGENTS.md
 
+## OmniTP 项目导航
+
+本仓库是 OmniTP，基于上游 [Niko1221/Strata](https://github.com/Niko1221/Strata) 演化，维护拆分引擎、构建入口、部署模板和实测数据。
+
+- 构建拆分引擎时，Windows 用 [scripts/build_omnitp.ps1](scripts/build_omnitp.ps1)，
+  Linux 用 [scripts/build_omnitp.sh](scripts/build_omnitp.sh)。
+- 构建在 `../OmniTP-build/` 生成统一入口 `omnitp.exe`（Linux 为 `omnitp`）和 `engines/` 模块目录。入口根据 GGUF 几何和显卡 P2P 自动选择模型和传输。
+- 部署服务时，从 [configs/](configs/) 选 `omnitp-win.json` 或 `omnitp-linux.json`，用 [scripts/export_tokenizer.py](scripts/export_tokenizer.py) 导出分词器，再运行 [scripts/serve_omnitp.py](scripts/serve_omnitp.py)。显式传输模板仍可用。
+- 用 [scripts/package_omnitp.ps1](scripts/package_omnitp.ps1) 生成 v0.1.0 Windows 绿色包。包内的 `runtime/` 由启动器加入引擎的运行路径。
+- 读 [README.md](README.md) 或 [README_EN.md](README_EN.md) 查看使用步骤与平台验证状态，
+  读 [OMNITP.md](OMNITP.md) 查看引擎设计与维护流程。
+- 引用 v0.1.0 实测时，核对 [实测报告](docs/BENCHMARKS_V010_2080TI.md)
+  与 [60 项并发实测 CSV](docs/benchmarks/v010-conc-matrix.csv)。首页图表用 `python tools/render_readme_charts.py` 重绘。
+- 同步 Strata 时，在单独分支运行 `git fetch upstream --no-tags`。自 `v0.1.0` 起的本仓标签专用于 OmniTP 发布。
+
+OmniTP 的构建和部署以本节及首页为准。下方保留上游 Strata 的工程说明供参考，`strata launch` 是上游产品的入口。
+
+## 上游 Strata 工程说明
+
 Version 0.2.27, engine 0.1.74. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.

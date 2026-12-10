@@ -41,6 +41,13 @@ public:
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
+    struct PeerHead {
+        virtual ~PeerHead() = default;
+        virtual void push(const void* activations, int rows, cudaStream_t stream) = 0;
+        virtual void merge(float* values, int32_t* tokens, int rows, cudaStream_t stream) = 0;
+        virtual bool launch(int rows, std::string& err) = 0;
+    };
+    void set_peer_head(PeerHead* peer) { peer_head_ = peer; }
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
@@ -284,6 +291,7 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    PeerHead* peer_head_ = nullptr;    ///< split-owned extension, installed before graph capture
 };
 
 }  // namespace strata::core

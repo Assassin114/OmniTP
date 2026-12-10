@@ -114,7 +114,7 @@ int main() {
         ts.push_back(q6k_matrix(p + "attn_k.weight", 256, 16));        // Q6_K -> Q8_0
         ts.push_back(bf16_matrix(p + "ffn_gate_inp.weight", 64, 8));   // BF16 -> F32
     }
-    ts.push_back(raw("blk.3.ffn_down_exps.weight", fnx::T_Q2_0, 64, 6, 64, 18));      // Q2_0 -> Q4_0 blocks
+    ts.push_back(raw("blk.3.ffn_down_exps.weight", fnx::T_Q2_0, 64, 6, 64, 18));      // native Q2_0 blocks
     ts.push_back(raw("blk.4.attn_v.weight", fnx::T_Q8_0, 32, 4, 32, 34));             // already Q8_0: not converted
     ts.push_back(bf16_matrix("token_embd.weight", 128, 400));                         // the big one: BF16 -> Q8_0
     check(write_gguf(path, ts), "the test file is written");
@@ -123,7 +123,7 @@ int main() {
     fnx::Gguf serial(path);
     setenv("STRATA_CONVERT_THREADS", "8", 1);
     fnx::Gguf parallel(path);
-    check(serial.converted() == 24 * 3 + 2 + 0 && serial.converted() > 0, "the single-threaded load converts 24 x 3 dense tensors, the Q2_0 one and the embedding table: " + std::to_string(serial.converted()));
+    check(serial.converted() == 24 * 3 + 1 && serial.converted() > 0, "the single-threaded load converts 24 x 3 dense tensors and the embedding table: " + std::to_string(serial.converted()));
     check(serial.converted() == parallel.converted(), "the same number of tensors converted");
     check(serial.tensors().size() == parallel.tensors().size(), "the same tensors");
     for (const auto& kv : serial.tensors()) {
@@ -145,7 +145,9 @@ int main() {
         std::memcpy(&got0, parallel.t("blk.0.ffn_gate_inp.weight").data, 4);
         check(src.name == "blk.0.ffn_gate_inp.weight" && want0 == got0, "the router's first value is the BF16 source's");
     }
-    check(parallel.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q4_0, "the routed Q2_0 tensor is Q4_0 blocks");
+    check(parallel.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q2_0, "the routed tensor keeps its native blocks");
+    fnx::Gguf unaligned(path, false);
+    check(unaligned.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q4_0, "a card split inside a Q2_0 block uses Q4_0 down weights");
     check(parallel.t("blk.4.attn_v.weight").shard == 0, "a tensor already in the wanted type stays in the file");
 
     // a tensor that cannot be converted ends the load with the error, on one thread and on eight

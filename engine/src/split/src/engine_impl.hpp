@@ -3,8 +3,10 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "kernels.hpp"
@@ -18,19 +20,82 @@ namespace fnx {
 struct LaneDev {
     int* pt = nullptr;
     std::vector<float*> S, chist;
+    float* state_base = nullptr;     // host mirror of the lane's visible state row
+    float** state_ref = nullptr;    // stable device address of that row's pointer
     float* ple_hist = nullptr;
     std::vector<uint16_t*> ring;      // per layer (attention layers only)
     uint16_t* mtp_ring = nullptr;
-    int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
     int* mrope_buf = nullptr;         // the lane's rotary table ([max_ctx][3]), made at its first image
     int* mrope = nullptr;             // mrope_buf while its sequence holds an image, else null (rotary position = cell)
 };
 
-struct CardBuf {
+struct BatchGraphBank {
+    struct GraphSlot {
+        cudaGraphExec_t exec = nullptr;
+        std::vector<int> key;   // the lane(s) it was captured for
+    };
+    std::vector<GraphSlot> batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // FNX_PRECAP: batched-window graphs that were not evicted by a window of another layout. batch_graphs[T] stays the graph the next
+    // window of T rows launches (and the tables enqueue_rows reads); a layout change puts the slot's graph and its tables here, and a
+    // window of a layout held here swaps it back. Entries are the same on every card (same index = same layout)
+    struct GraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        std::vector<int> key;
+        const int** lane_rows = nullptr;
+        float** lane_gdn = nullptr;
+        void** lane_aux = nullptr;
+        const int** seg_ctl = nullptr;
+        int* seg_row0 = nullptr;
+        unsigned long used = 0;   // the engine's tick of its last use
+    };
+    // FNX_CAPTURE_AFTER: the tables of a window run without a graph (verify_rows' eager windows); they stand in for the slot's while it runs
+    struct EagerTab {
+        const int** lane_rows = nullptr;
+        float** lane_gdn = nullptr;
+        const int** seg_ctl = nullptr;
+        int* seg_row0 = nullptr;
+    } eager_tab;
+    std::vector<std::vector<GraphEntry>> batch_cache = std::vector<std::vector<GraphEntry>>(MAXT + 1);
+    std::vector<unsigned long> batch_slot_used = std::vector<unsigned long>(MAXT + 1, 0);
+    // batch_graphs[T]'s lane rows (LaneRows): [MAXT] each row's lane's ctl, then [MAXT] its page table; written when
+    // the graph is captured, read by it
+    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
+    // and its rows' recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
+    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
+    // step() only: [MAXT] PLE history, [MAXT] rotary table, [NL][MAXT] QSA rings.
+    std::vector<void**> lane_aux = std::vector<void**>(MAXT + 1, nullptr);
+    // a verify_rows() graph's (in batch_graphs[T], its key telling it from step()'s): lane_rows' positions point into
+    // row_pos (each row's position, written every window), lane_gdn holds the lanes' (segments') pointers in segment
+    // order, seg_ctl each segment's lane ctl, seg_row0 its first window row
+    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+};
+
+struct CardBuf : BatchGraphBank {
+    float* df2_window = nullptr;
+#if FNX_CPU_COLD_BUILD
+    std::unique_ptr<CpuColdMoE> cold;
+    std::vector<const char*> cold_gu, cold_down;
+    ColdBuffers cold_device{};
+    int cold_max_t = 0;
+    struct ColdWindow {
+        const std::vector<CardBuf*>& cards;
+        explicit ColdWindow(const std::vector<CardBuf*>& cards, size_t t) : cards(cards) {
+            for(auto b:cards) if(b->cold && t && t<=size_t(b->cold_max_t)) b->cold->begin_window();
+        }
+        ~ColdWindow() {
+            for(auto b:cards) if(b->cold && b->cold->active()) {
+                if(std::uncaught_exceptions()) { cudaSetDevice(b->dev); cudaStreamSynchronize(b->st); }
+                b->cold->end_window();
+            }
+        }
+    };
+#endif
     int dev;
     cudaStream_t st;
     cudaStream_t st2;                 // the shared expert, beside the routed ones
     cudaEvent_t fork, join;
+    HcPeer hc_peer{};
     float *R, *mixed, *bo_a, *bo_f, *inj_a, *inj_f, *hcs;
     void* xq;   // q8_1 rows
     float *qkvz, *ab;
@@ -61,8 +126,10 @@ struct CardBuf {
     KvPages pg;
     // QSA per attention layer (and the draft layer's): the raw-key ring and the pooled keys (f16); shared scratch
     std::vector<uint16_t*> qsa_ring, qsa_pooled;
+    uint16_t* qsa_ring_scratch = nullptr;
     uint16_t *mtp_qsa_ring = nullptr, *mtp_qsa_pooled = nullptr;
     float *qsa_y, *qsa_q, *qsa_scores;
+    unsigned* qsa_hist = nullptr;
     int *qsa_cells, *qsa_ncells;
     float* ple_hist;
     // what commit() cuts a window back to: the state after each row, each kept count's histories
@@ -71,6 +138,11 @@ struct CardBuf {
     // path borrows it for scratch
     float* snap_block = nullptr;
     size_t snap_block_bytes = 0;
+    float* state_base = nullptr;      // the current lane's
+    float** state_ref = nullptr;
+    float** snap_refs = nullptr;
+    std::array<float*, MAXT - 1> snap_bases{};
+    size_t state_layer_floats = 0;
     float* ple_hsnap;
     Ring ring;
     AttRing att_ring;   // the attention partials' merge
@@ -82,44 +154,15 @@ struct CardBuf {
     std::vector<LaneDev> lanes;
     // window graphs, one per size, updated in place when a window of that size runs for other lanes (graph memory is
     // ~8-14 MB each a card: one per lane or per set of lanes does not fit beside 262k of K/V)
-    struct GraphSlot {
-        cudaGraphExec_t exec = nullptr;
-        std::vector<int> key;   // the lane(s) it was captured for
-    };
-    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
-                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
-    // FNX_PRECAP: batched-window graphs that were not evicted by a window of another layout. batch_graphs[T] stays the graph the next
-    // window of T rows launches (and the tables enqueue_rows reads); a layout change puts the slot's graph and its tables here, and a
-    // window of a layout held here swaps it back. Entries are the same on every card (same index = same layout)
-    struct GraphEntry {
-        cudaGraphExec_t exec = nullptr;
-        std::vector<int> key;
-        const int** lane_rows = nullptr;
-        float** lane_gdn = nullptr;
-        const int** seg_ctl = nullptr;
-        int* seg_row0 = nullptr;
-        unsigned long used = 0;   // the engine's tick of its last use
-    };
-    // FNX_CAPTURE_AFTER: the tables of a window run without a graph (verify_rows' eager windows); they stand in for the slot's while it runs
-    struct EagerTab {
-        const int** lane_rows = nullptr;
-        float** lane_gdn = nullptr;
-        const int** seg_ctl = nullptr;
-        int* seg_row0 = nullptr;
-    } eager_tab;
-    std::vector<std::vector<GraphEntry>> batch_cache = std::vector<std::vector<GraphEntry>>(MAXT + 1);
-    std::vector<unsigned long> batch_slot_used = std::vector<unsigned long>(MAXT + 1, 0);
-    // batch_graphs[T]'s lane rows (LaneRows): [MAXT] each row's lane's ctl, then [MAXT] its page table; written when
-    // the graph is captured, read by it
-    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
-    // and its rows' recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
-    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
-    // a verify_rows() graph's (in batch_graphs[T], its key telling it from step()'s): lane_rows' positions point into
-    // row_pos (each row's position, written every window), lane_gdn holds the lanes' (segments') pointers in segment
-    // order, seg_ctl each segment's lane ctl, seg_row0 its first window row
+    std::vector<GraphSlot> sample_graphs = std::vector<GraphSlot>(MAXT + 1);
+    float *tk_peer_v = nullptr;
+    unsigned* tk_packed = nullptr;
+    int *tk_peer_i = nullptr;
+    unsigned *tk_peer_err = nullptr, *tk_peer_flag = nullptr;
+    int* batch_ctl = nullptr;        // [MAXT][2]: the active lanes' position and tag
     int* row_pos = nullptr;
-    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1);
+    std::unique_ptr<BatchGraphBank> sample_batch;
     CopyJob* rows_commit_jobs = nullptr;   // commit_rows()'s copies
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16
@@ -128,6 +171,11 @@ struct CardBuf {
     // the batched draft layer (Engine::draft_lanes): per lane [pos0, tag], per row its cell, and the rows' pointer table (the main window's lane_rows, for the draft rows)
     int *mtp_lctl = nullptr, *mtp_row_pos = nullptr;
     const int** mtp_lane_rows = nullptr;
+    struct MtpLaneGraph : GraphSlot {
+        const int** rows = nullptr;
+        unsigned long used = 0;
+    };
+    std::vector<MtpLaneGraph> mtp_lane_graphs;
     // per lane of a batched draft window: the last row's penalties and (cands) its TOPK_N candidates
     int *mtp_pen_l = nullptr, *mtp_tk_i_l = nullptr;
     float *mtp_pen_par_l = nullptr, *mtp_tk_v_l = nullptr;
@@ -151,6 +199,7 @@ struct CardBuf {
     float* probe_logits = nullptr;
     int* probe_guess = nullptr;
     unsigned long long* probe_cnt = nullptr;
+    unsigned long long* ec_stats = nullptr;
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -161,12 +210,23 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
     b.pt = L.pt;
     b.pg.pt = L.pt;
     b.S = L.S;
+    b.state_base = L.state_base;
+    b.state_ref = L.state_ref;
     b.chist = L.chist;
     b.ple_hist = L.ple_hist;
     for (int l = 0; l < NL; ++l)
         if (is_attn(l)) b.qsa_ring[l] = L.ring[l];
     b.mtp_qsa_ring = L.mtp_ring;
     b.mrope = L.mrope;
+}
+inline size_t state_offset(const CardBuf& b, int l) {
+    return (size_t) (l - l / 4) * b.state_layer_floats;
+}
+inline float* current_state(const CardBuf& b, int l) {
+    return b.state_ref ? b.state_base + state_offset(b, l) : b.S[l];
+}
+inline float* graph_state(const LaneDev& lane, int l) {
+    return lane.state_ref ? reinterpret_cast<float*>(lane.state_ref) : lane.S[l];
 }
 inline cudaError_t reset_hists(CardBuf& b) { return cudaMemsetAsync(b.ple_hist, 0, (size_t) 9 * D * 4, b.st); }
 // the PLE history (lane L's, or the current lane's when L is null) from row `at`'s snapshot

@@ -1,11 +1,12 @@
 // The DFlash2 drafter for the all-cards split engine. strata::core::Dflash2Drafter (src/core/dflash2.cpp) is compiled in the strata world
 // (src/split/CMakeLists.txt, library strata_split_df2) and this header is all the fnx world sees of it: raw pointers, plain C++, no strata header.
 //
-// One drafter per lane, all on ONE card (the pack and the draft head live there once; a lane owns a K/V ring of about 100 MiB). The taps it
+// One drafter per lane. Each active card shares its pack and head among its lanes. The taps it
 // reads (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -20,6 +21,15 @@ constexpr int kTaps = 5;      // tapped layers
 constexpr int kNEmbd = 2560;
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 
+struct HeadSlice {
+    size_t first, count;
+    size_t offset(size_t row_bytes) const { return first * row_bytes; }
+};
+inline HeadSlice head_slice(size_t vocab, int card) {
+    const size_t half = vocab / 2;
+    return card ? HeadSlice{half, vocab-half} : HeadSlice{0,half};
+}
+
 class Bridge {
 public:
     Bridge();
@@ -31,11 +41,18 @@ public:
     // vocab: the draft vocabulary's token ids, head_rows: those tokens' rows of output.weight (Q8_0 blocks, vocab.size() * row_bytes, host);
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
-              int head_type, std::function<void(int, float*)> embed, std::string& err);
+              int head_type, std::function<void(int, float*)> embed, std::string& err, bool peer_pair =
+#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_HIP && !FNX_Q4_35B
+              true
+#else
+              false
+#endif
+              );
+    int lane_card(int lane) const;
     int device() const;
     int lanes() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
-    uint64_t vram_bytes() const;                  // everything it holds on its card
+    uint64_t vram_bytes(int device = -1) const;   // tracked allocations on this device, or the total
 
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph

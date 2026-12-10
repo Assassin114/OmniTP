@@ -43,6 +43,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     s = s_;
     rng = rng_;
     ctx = std::move(ctx_);
+    suffix_start = true;
     drafts.clear();
     qs.clear();
     chain = false;
@@ -62,23 +63,24 @@ void BatchLane::cut(int rows) {
     if (drafts.size() > d) drafts.resize(d), qs.resize(d);
 }
 
-BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode)
+BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode, std::shared_ptr<RollingSuffix> suffix)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), mode_(mode) {
     if (mode_ == BatchDrafts::off) throw std::runtime_error("batch decoder: FNX_BATCH_DRAFTS is off");
     if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("batch decoder: K must be 1.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("batch decoder: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     // as Session::generate reads them: whole numbers, a bad value an error here (at start) rather than read as on
+    if (RollingSuffix::enabled(LK_)) {
+        shared_suffix_ = bool(suffix);
+        suffix_ = suffix ? std::move(suffix) : std::make_shared<RollingSuffix>();
+    }
     pen_drafts_ = env_int("FNX_DRAFT_PEN", 1) != 0;
-#if FNX_HIP
-    batched_draft_ = env_int("FNX_BATCH_DRAFT", 1) != 0;   // AMD: the draft-layer steps of all the lanes in one window (greedy drafts bit-identical, 8 users 277 -> 345 tok/s)
-#else
-    batched_draft_ = env_int("FNX_BATCH_DRAFT", 0) != 0;   // NVIDIA: off in 0.2.9 (the split engines there are frozen)
-#endif
+    batched_draft_ = env_int("FNX_BATCH_DRAFT", 1) != 0;
     samp_drafts_ = env_int("FNX_DRAFT_SAMPLE", 1) != 0;
     // FNX_BATCH_FIXED=k (sweeps): every lane gets min(k, what it has on offer) drafts, no plan and no exploring
     const long long fixed = env_int("FNX_BATCH_FIXED", -1);
     if (fixed < -1 || fixed + 1 > MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
     fixed_ = (int) fixed;
+    cost_.online = fixed_ < 0 && env_int("FNX_EMA_PLANNER", 1);
     const long long horizon = env_int("FNX_BATCH_HORIZON", 4);
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
@@ -108,6 +110,7 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     Engine::Penalties::Row row;
     if (pen) row = penalty_row(pen_seq, L.s);
     int d = e_.draft(T, from_main, src_row, toks, pos0, pen ? &row : nullptr, samp);
+    cost_.observe(from_main ? cost_.call_ms : cost_.chain_ms, e_.last_draft_ms, .01, 100.);
     ++last_calls;
     q = Dist{};
     if (samp) {
@@ -136,16 +139,13 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     }
     const int T = (int) rows.size();
     const auto tv = std::chrono::steady_clock::now();
-    const std::vector<int> o = e_.verify_rows(ids, counts, rows);
-    last_verify_ms = ms_since(tv);
-    last_rows = T;
-    if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
     bool sample = false, pen = false;
     for (const BatchLane* L : lanes) {
         sample = sample || L->s.temperature > 0.f;
         pen = pen || penalizes(L->s);
     }
     std::vector<std::vector<std::pair<float, int>>> cand;
+    std::vector<int> o;
     if (sample) {
         // each row's penalties as the lane alone would apply them: its window, then its rows before this one
         Engine::Penalties P;
@@ -160,8 +160,18 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
                     P.rows.push_back(p ? penalty_row(seq, L.s) : Engine::Penalties::Row{});
                 }
             }
-        cand = e_.top_tokens(T, P);
-    }
+        if (e_.graph_sample_on()) {
+            const bool need_best = std::any_of(lanes.begin(), lanes.end(), [](const BatchLane* l) { return l->s.temperature <= 0.f; });
+            o = e_.verify_rows_sample(ids, counts, rows, P, cand, need_best);
+        } else {
+            o = e_.verify_rows(ids, counts, rows);
+            cand = e_.top_tokens(T, P);
+        }
+    } else o = e_.verify_rows(ids, counts, rows);
+    last_verify_ms = ms_since(tv);
+    if (e_.last_capture_ms == 0.) cost_.verify(T, last_verify_ms);
+    last_rows = T;
+    if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
     std::vector<int> keep((size_t) n), going;
     std::vector<Emitted> out((size_t) n);
     std::vector<std::vector<int>> got((size_t) n);
@@ -247,6 +257,22 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         if (!out[(size_t) i].eos && used < limit[(size_t) i]) going.push_back(i);
     }
     e_.commit_rows(keep);
+    if (suffix_) {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            BatchLane& lane = *lanes[i];
+            const size_t prefix = lane.ctx.size() - got[i].size();
+            if (!shared_suffix_ && lane.suffix_start)
+                suffix_->record(lane.lane, lane.ctx, 0, lane.ctx.data(), lane.ctx.size(), true);
+            else
+                suffix_->record(lane.lane, lane.ctx, prefix, got[i].data(), got[i].size());
+            lane.suffix_start = false;
+        }
+    }
+    for (int i = 0; i < n; ++i)
+        if (out[(size_t) i].eos || keep[(size_t) i] >= limit[(size_t) i] || mode_ == BatchDrafts::lookup) {
+            const int lane = lanes[(size_t) i]->lane;
+            e_.invalidate_mtp_from(lane, e_.lane_pos(lane) - keep[(size_t) i]);
+        }
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
@@ -269,7 +295,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        look[g] = lookup_drafts(L.ctx, LK_, -1);
+        if (suffix_) suffix_->query(L.ctx, LK_, -1, look[g]);
+        else look[g] = lookup_drafts(L.ctx, LK_, -1);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -288,7 +315,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
+    const double df2_call_ms = env_num("FNX_DF2_CALL_MS", cost_.df2_ms);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
     for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
     std::vector<int> plan;
@@ -372,7 +399,9 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         for (int j = 1; j < k; ++j) {
             if (pen_drafts_ && penalizes(L.s)) pen_seq.push_back(L.drafts.back());
             Dist q;
-            L.drafts.push_back(draft_one(L, 1, false, j == 1 ? used - 1 : 0, {L.drafts.back()}, p + used - 1 + j, pen_seq, q));
+            const int next = draft_one(L, 1, false, j == 1 ? used - 1 : 0, {L.drafts.back()}, p + used - 1 + j, pen_seq, q);
+            if (!keep_sampled_draft(samp_drafts_ && L.s.temperature > 0.f, L.s.spec_min_p, q.prob(next))) break;
+            L.drafts.push_back(next);
             L.qs.push_back(std::move(q));
         }
     }
@@ -420,6 +449,7 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
         off += used[g];
     }
     std::vector<int> d1 = e_.draft_lanes(rq);
+    cost_.observe(cost_.call_ms, e_.last_draft_ms / rq.size(), .01, 100.);
     ++last_calls;
     int deepest = 0;
     for (size_t g = 0; g < ng; ++g) {
@@ -465,7 +495,9 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
             cr.push_back(std::move(q));
             who.push_back(g);
         }
+        if (cr.empty()) break;
         std::vector<int> dj = e_.draft_lanes(cr);
+        cost_.observe(cost_.chain_ms, e_.last_draft_ms / cr.size(), .01, 100.);
         ++last_calls;
         for (size_t n = 0; n < who.size(); ++n) {
             const size_t g = who[n];
@@ -476,6 +508,10 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
                 std::uniform_real_distribution<double> unif(0.0, 1.0);
                 q = make_dist(e_.last_lane_cands[n], L.s);
                 dj[n] = draw(q, unif(L.rng));
+            }
+            if (!keep_sampled_draft(samp[g], L.s.spec_min_p, q.prob(dj[n]))) {
+                k[g] = j;
+                continue;
             }
             L.drafts.push_back(dj[n]);
             L.qs.push_back(std::move(q));
@@ -508,6 +544,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
     }
     if (rq.empty()) return;
     e_.df2_draft(rq);
+    cost_.observe(cost_.df2_ms, e_.last_df2_ms / rq.size(), .01, 100.);
     ++last_calls;
     for (size_t n = 0; n < who.size(); ++n) {
         const size_t g = who[n];

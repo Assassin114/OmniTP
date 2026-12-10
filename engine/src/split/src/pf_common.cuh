@@ -65,12 +65,16 @@ template <typename T> T* palloc(size_t n) {
 // FNX_HOSTRING: n zeroed values of page-locked, mapped, portable host memory both cards reach (the prompt path's exchange
 // buffers and flags), released by ~Engine
 template <typename T> T* hpalloc(size_t n) {
+#if !FNX_HOSTRING
+    return palloc<T>(n);
+#else
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
     std::memset(p, 0, n * sizeof(T));
     own_pinned(p);
     return (T*) p;
+#endif
 }
 
 #if FNX_HIP
@@ -84,6 +88,10 @@ template <typename T> T* ppalloc(size_t n) {
     own_dev(p);
     return (T*) p;
 }
+#endif
+
+#if !FNX_HIP && !FNX_HOSTRING
+template <typename T> T* ppalloc(size_t n) { return palloc<T>(n); }
 #endif
 
 // a grid of at most 4096 blocks over n values, 256 threads each
@@ -147,7 +155,7 @@ static __global__ void k_pfr_add_gather(const __half2* __restrict__ in, const fl
     if (dst.sysfence) __threadfence_system();
 #endif
 }
-#if FNX_HIP
+#if FNX_HIP || !FNX_HOSTRING
 // FNX_PF_PEER, small chunks (rows <= p.a2a_rows): the sum in ONE cross-card latency instead of the ring's NCARD hops of copy + flag + wait. Every card stores its f32 addends of the
 // chunk into slot [its number] of every other card's mailbox (device memory of the receiver, fine-grained), the last block to finish its stores raises the flag [its number] on
 // every other card; then every card waits for its NCARD - 1 flags and makes the whole sum itself, row by row in the ring's own order and roundings: part k of the rows
@@ -181,7 +189,11 @@ static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __r
     if (threadIdx.x < NCARD && (int) threadIdx.x != g) {
         const long long t0 = clock64();
         while ((int) (*(volatile const unsigned*) (flag + threadIdx.x) - seq) < 0) {
+#if FNX_HIP
             __builtin_amdgcn_s_sleep(1);
+#else
+            __nanosleep(64);
+#endif
             if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
         }
     }
@@ -339,8 +351,9 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::PASS:
                 if (rows(o.part) > 0) {
                     const size_t off = (size_t) r0(o.part) * N;
-                    if (o.part == fin_part && r.dma)   // the part finished here: device -> the next card's host gather buffer, by DMA
-                        ckc(cudaMemcpyAsync(r.nag[set] + off, r.dag[set] + off, (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
+                    // Device exchange buffers still use the copy engine when the local DMA shadows are disabled.
+                    if (o.part == fin_part && (r.dma || !FNX_HOSTRING))
+                        ckc(cudaMemcpyAsync(r.nag[set] + off, own_ag + off, (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
                             "ring gather");
                     else   // a part that arrived (three or more cards), or no DMA: host -> host by a kernel (a host-to-host memcpy would block the thread)
                         k_pfr_copy<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) (r.ag[set] + off), (uint4*) (r.nag[set] + off),

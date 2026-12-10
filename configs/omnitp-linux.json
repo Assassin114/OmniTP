@@ -1,0 +1,20 @@
+{
+  "model_name": "Qwen4-35B-A3B-UD-IQ4_XS",
+  "arch": "qwen4exp_q4_lite",
+  "backend": "cuda",
+  "exe": "../OmniTP-build/omnitp",
+  "tokenizer": "./tokenizer",
+  "host": "127.0.0.1",
+  "env": {
+    "FNX_ARENA": "0"
+  },
+  "args": [
+    "--native", "./models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "--kv", "int8",
+    "--max-context", "524288",
+    "--batch", "1",
+    "--spec", "0",
+    "--lookup", "0",
+    "--conversation-cache-mib", "0"
+  ]
+}

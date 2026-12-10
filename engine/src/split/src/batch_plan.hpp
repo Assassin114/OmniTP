@@ -7,10 +7,17 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <stdexcept>
 #include <vector>
 
 namespace fnx {
+
+// Only sampled MTP continuations use this cutoff; the first draft always goes to verification.
+inline bool keep_sampled_draft(bool sampling, float min_p, double probability) {
+    return !sampling || min_p == 0.f || probability >= min_p;
+}
 
 // a batched window's cost (Q4, lab, 2026-10-25, bdecode with fixed drafts over 1-5 lanes of code1 and edit1): a window
 // of one row costs about round_ms; each row more, whichever lane it is, row_lo up to the knee'th row of the window and
@@ -29,6 +36,36 @@ struct RowCost {
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #endif
     int knee = 8;
+    bool online = true;
+    double df2_ms = 2.5;
+    // Clamp each sample before the EMA so a single host stall moves the cost by at most 20%.
+    void observe(double& cost, double sample, double low, double high) {
+        if (!online || !std::isfinite(sample) || sample <= 0.) return;
+        sample = std::clamp(sample, std::max(low, cost * 0.5), std::min(high, cost * 2.));
+        cost += 0.2 * (sample - cost);
+    }
+    std::array<double, 17> window_ms{};
+    void verify(int rows, double ms) {
+        if (!online || rows < 1 || rows >= int(window_ms.size()) || !std::isfinite(ms) || ms <= 0.) return;
+        double& observed = window_ms[rows];
+        if (!observed) observed = round_ms + rows_ms(rows);
+        observe(observed, ms, .01, 1050.);
+        // Multi-lane batches rarely run T=1. Fit the intercept and slope using a
+        // second observed width below the knee (the widest baseline reduces noise).
+        if (rows > 1 && rows <= knee && !window_ms[1]) {
+            int other = 0;
+            for (int t=2; t<=knee && t<int(window_ms.size()); ++t)
+                if (t!=rows && window_ms[t] && (!other || std::abs(t-rows) > std::abs(other-rows))) other=t;
+            if (other) {
+                observe(row_lo, (observed-window_ms[other])/(rows-other), .01, 50.);
+                observe(round_ms, observed-(rows-1)*row_lo, .1, 250.);
+                return;
+            }
+        }
+        if (rows == 1) observe(round_ms, ms, .1, 250.);
+        else if (rows <= knee) observe(row_lo, (ms - round_ms) / (rows - 1), .01, 50.);
+        else observe(row_hi, (ms - round_ms - row_lo * (knee - 1)) / (rows - knee), .01, 50.);
+    }
     double row(int t) const { return t <= knee ? row_lo : row_hi; }   // the window's t'th row (t >= 2)
     double rows_ms(int T) const {   // rows 2 .. T
         double ms = 0.0;

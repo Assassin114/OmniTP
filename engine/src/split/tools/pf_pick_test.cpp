@@ -54,6 +54,20 @@ int main() {
     check(after.rows == 4096 && after.pass == 4, "with it: 4096 x 4 (2,906 MiB left beside the 3 GiB margin)");
     check(fnx::pf_free_after_arena(5 * GiB, 6 * GiB) == 0, "an arena larger than the free VRAM: 0, not a wrap");
 
+    // Flash-Next sm75 tries all measured shapes, including those below 4096 rows.
+    constexpr auto count = sizeof fnx::kFnxPfPicks / sizeof fnx::kFnxPfPicks[0];
+    for (size_t i = 0; i < count; ++i) {
+        const auto& p = fnx::kFnxPfPicks[i];
+        const auto& next = i + 1 < count ? fnx::kFnxPfPicks[i + 1] : p;
+        const size_t budget = margin + p.mib * MiB;
+        const auto exact = fnx::pf_pick_fnx(budget, margin);
+        const auto below = fnx::pf_pick_fnx(budget - 1, margin);
+        check(exact.rows == p.rows && exact.pass == p.pass, "Flash-Next: exact fit");
+        check(below.rows == next.rows && below.pass == next.pass, "Flash-Next: one byte short");
+    }
+    const auto fallback = fnx::pf_pick_fnx(0, margin);
+    check(fallback.rows == 512 && fallback.pass == 2, "Flash-Next: margin exceeds free memory");
+
     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

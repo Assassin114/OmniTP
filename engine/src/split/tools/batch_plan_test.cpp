@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../src/batch_plan.hpp"
+#include "../src/df2_bridge.hpp"
 
 namespace {
 constexpr int ROWS = 16;   // MAXT
@@ -50,6 +51,12 @@ int main() {
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
     int fails = 0, cases = 0;
+    if (!fnx::keep_sampled_draft(false, 0.4f, 0.1) || !fnx::keep_sampled_draft(true, 0.f, 0.0) ||
+        fnx::keep_sampled_draft(true, 0.4f, 0.39) || !fnx::keep_sampled_draft(true, 0.4f, 0.4f) ||
+        !fnx::keep_sampled_draft(true, 0.4f, 0.41)) {
+        std::printf("sampled draft cutoff failed\n");
+        ++fails;
+    }
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);
@@ -175,6 +182,48 @@ int main() {
         }
         cases += 1;
     }
+    for (size_t vocab : {32u, 67u, 106299u}) {
+        constexpr size_t stride = 2560 / 32 * 34;
+        auto left = fnx::df2::head_slice(vocab,0), right = fnx::df2::head_slice(vocab,1);
+        if (left.first || left.count != vocab/2 || right.first != left.count ||
+            right.offset(stride) + right.count*stride != vocab*stride) ++fails;
+        ++cases;
+    }
+    for (double base : {9., 17.}) {
+        fnx::RowCost learned;
+        for (int i = 0; i < 150; ++i) {
+            learned.verify(1, base);
+            learned.verify(5, base + 4.);
+            learned.verify(12, base + 7. + 8.);
+            learned.observe(learned.df2_ms, base / 4, .01, 100.);
+        }
+        if (std::abs(learned.round_ms - base) > 1e-6 || std::abs(learned.row_lo - 1.) > 1e-6 ||
+            std::abs(learned.row_hi - 2.) > 1e-6 || std::abs(learned.df2_ms - base / 4) > 1e-6) ++fails;
+        std::vector<fnx::RowOffer> offers(2, {3, {.98, .95, .90}});
+        auto plan = fnx::choose_rows(offers, ROWS, base, learned, {}, 0.);
+        learned.verify(5, 1e8);
+        if (learned.row_lo > 1.200001 || plan != fnx::choose_rows(offers, ROWS, base, learned, {}, 0.)) ++fails;
+        learned.online = false;
+        learned.verify(1, base * 2);
+        if (std::abs(learned.round_ms - base) > 1e-6) ++fails;
+        fnx::RowCost batch_only;
+        for (int i=0;i<300;++i) {
+            batch_only.verify(3,base+2*1.8);
+            batch_only.verify(7,base+6*1.8);
+        }
+        if (std::abs(batch_only.round_ms-base)>1e-5 || std::abs(batch_only.row_lo-1.8)>1e-5) ++fails;
+        cases += 4;
+    }
+    fnx::RowCost noisy;
+    double measured = 1.;
+    for (double invalid : {0., -1., std::nan(""), double(INFINITY)})
+        noisy.observe(measured, invalid, .01, 100.);
+    if (measured != 1.) ++fails;
+    for (int i=0; i<500; ++i) noisy.observe(measured, 1e12, .01, 100.);
+    if (std::abs(measured-100.) > 1e-8) ++fails;
+    for (int i=0; i<500; ++i) noisy.observe(measured, 1e-12, .01, 100.);
+    if (std::abs(measured-.01) > 1e-8) ++fails;
+    cases += 3;
     bool threw = false;
     try {
         fnx::RowOffer o;

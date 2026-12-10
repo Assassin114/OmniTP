@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@ constexpr int NCARD = FNX_NCARD;
 #ifndef FNX_27B
 #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
 #endif
+#ifndef FNX_Q4_35B
+#define FNX_Q4_35B 0
+#endif
+#if FNX_27B && FNX_Q4_35B
+#error "FNX_27B and FNX_Q4_35B cannot both be enabled"
+#endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -34,6 +41,11 @@ constexpr int FFD = 17408;                             // the dense FFN's width
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
+#elif FNX_Q4_35B
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
+constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
+constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -50,7 +62,7 @@ constexpr int EXPERT_WINDOW_SLOTS = 2 * MAXT * TOPK;
 constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
-constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_HEADS;
 
 }  // namespace fnx
 
@@ -87,13 +99,47 @@ struct DW {
     const char* const* ep = nullptr;
 };
 
+// Page geometry is shared by host-side admission, allocation and the CPU layout test.
+constexpr int kvp_slots(bool with_mtp, bool trim) {
+    return FNX_27B ? 13 : NL / 4 + (with_mtp || !trim);
+}
+constexpr size_t kv_row_halves(size_t elements, bool q8) {
+    return q8 ? elements / 2 + elements / 32 : elements;
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline unsigned char cache_pin(unsigned char heat, bool protect) {
+    return protect ? (0x80 | (heat < 3 ? heat + 1 : 3)) : 2;
+}
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline unsigned char cache_age(unsigned char ref, bool protect) {
+    return (protect ? ref > 0 && ref <= 3 : ref == 1) ? ref - 1 : ref;
+}
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline unsigned char cache_unpin(unsigned char ref, bool protect) {
+    return protect ? ref & 3 : 1;
+}
+
 // The routed experts when VRAM holds only some (FNX_EXPERT_RAM_GIB): every expert has a copy in mapped page-locked
 // host memory; VRAM holds slots (gate|up, then down) for the ones in use, filled at load with the hottest by the
 // profile, one pool per expert size (layers whose experts have the same gate|up and down bytes share a pool). A decode
 // window's experts that are not in a slot take one of their pool's (CLOCK: the first slot not used since the pool's
 // hand last passed), copied in from RAM, and the layer's tables (LayerW gu_e.ep / down_e.ep: rows of ep_gu / ep_dn)
 // follow. All device memory; the same steps on every card.
-constexpr int EC_POOLS = 4;
+constexpr int EC_POOLS = 16;
+// Retain the proven 3 GiB host budget for complex pools or severe overflow.
+// A three-pool layout keeps a smaller margin for its two non-arena allocations.
+inline double expert_auto_ram_gib(size_t pools, double expert_gib, double available_gib) {
+    if (expert_gib - available_gib >= 10 || pools >= 4) return 3.0;
+    return pools == 3 ? 0.75 : 0.0;
+}
+
 struct ExpertCache {
     int n_slots = 0;                     // all pools'
     int n_pools = 0;
@@ -113,7 +159,8 @@ struct ExpertCache {
     // its memory the engine's (the arena: K/V pages, then these slots); a pool's first lent[p] slots are lent (empty,
     // ref 3, skipped by CLOCK). -1: no arena
     int arena_pool = -1;
-    int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
+    bool hot_protect = true;
+    bool arena_full = false;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
 };
 
@@ -158,6 +205,7 @@ struct LayerW {
 };
 
 struct CardW {
+    bool hc_tp2 = false;
     int dev = 0;
     // recurrent split
     int k0 = 0, nk = 0;                // key heads [k0, k0 + nk) (their q and k)
@@ -221,6 +269,7 @@ struct MtpCard {
 struct Model;
 // its device memory is freed with it: an engine it is attached to must not run the draft layer after that
 struct Mtp {
+    std::shared_ptr<const int> layout_token;  // shared by live drafters of the same model
     std::vector<MtpCard> cards;        // one per Model card, on the same devices
     std::vector<int> vocab;            // the draft vocabulary: head row -> token id
     // vocab_file: the draft vocabulary (int32 token ids); empty: rt_dir/draft_vocab.bin. The 27B: rt_dir "nextn" (its
@@ -237,7 +286,11 @@ struct Store;
 // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
 // here by this process's settings)
 enum class Load { PLAIN, HOLD, ATTACH };
+bool hc_tp2_enabled();
 struct Model {
+    mutable std::weak_ptr<const int> mtp_layout_token;
+    double auto_ram_gib = -1;  // initial budget, retained across ram_extra retries
+    bool hc_tp2 = false;
     Gguf g;
     std::vector<CardW> cards;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host

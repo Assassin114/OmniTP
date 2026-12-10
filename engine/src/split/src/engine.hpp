@@ -2,6 +2,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,6 +23,18 @@ namespace fnx {
 // Every other exception from the engine leaves its state unknown
 struct Refused : std::runtime_error {
     using std::runtime_error::runtime_error;
+};
+
+// Shared by every parked sequence in this process. A failed reservation charges nothing.
+struct PinnedBudget {
+    std::atomic<size_t> used{0};
+    bool reserve(size_t bytes, size_t limit) {
+        size_t old = used.load(std::memory_order_relaxed);
+        while (bytes && old <= limit && bytes <= limit - old)
+            if (used.compare_exchange_weak(old, old + bytes, std::memory_order_relaxed)) return true;
+        return false;
+    }
+    void release(size_t bytes) { used.fetch_sub(bytes, std::memory_order_relaxed); }
 };
 
 struct CardBuf;
@@ -60,6 +73,12 @@ public:
         };
         std::vector<Row> rows;   // empty: none
     };
+    using Candidates = std::vector<std::vector<std::pair<float, int>>>;
+    bool graph_sample_on() const;
+    void verify_sample(const std::vector<int>& tokens, const Penalties& pen, Candidates& out, std::vector<int>* out_best = nullptr);
+    std::vector<int> verify_rows_sample(const std::vector<int>& lanes, const std::vector<int>& counts,
+                                        const std::vector<int>& tokens, const Penalties& pen, Candidates& out,
+                                        bool need_best = false);
     static constexpr int PEN_CAP = 4096;   // penalized tokens per row, at most
     // after a verify of T rows: each row's TOPK_N highest logits over the whole vocabulary with the row's penalties
     // applied, as (logit, token), logit descending and token ascending on ties. Changes the head's logits in place
@@ -140,7 +159,7 @@ public:
     // every window graph captured now (windows of 1..MAXT rows, the draft layer's, batched windows over 1..lanes()),
     // the prompt path's buffers and every lane's rotary table:
     // their memory taken at start, not when a request first needs one. Every lane is left empty
-    void warm_graphs();
+    void warm_graphs(int max_draft_lanes = MAXT);
     bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
     double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
     std::vector<long> free_vram_mib() const;   // per card
@@ -148,6 +167,8 @@ public:
     std::vector<unsigned> route_counts() const;
     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
     std::vector<unsigned long long> probe_counts() const;
+    // FNX_EC_STATS=1: four counters per card (jobs, misses, evictions, host copy bytes).
+    std::vector<unsigned long long> expert_cache_stats() const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
     void use_lane(int i);
@@ -191,14 +212,17 @@ public:
     // back to an empty sequence: the recurrent states and histories zeroed (K/V, QSA keys and the draft layer's cells
     // are written again position by position before anything reads them)
     void reset();
-    // a sequence's state in pageable host memory (copied through each card's page-locked stage halves: page-locked
-    // memory costs every card VRAM): its tokens and, per card, the recurrent states, the conv and PLE
+    // A sequence's tokens and, per card, the recurrent states, the conv and PLE
     // histories and the QSA raw-key rings (a checkpoint); with kv also its K/V rows, pooled QSA keys and the draft
     // layer's cells up to its length (a parked sequence)
+    int mtp_valid_prefix(int lane) const;
+    void invalidate_mtp_from(int lane, int pos);
     struct SeqState {
+        int mtp_valid_prefix = 0;
         std::vector<int> tokens;
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
+        std::vector<unsigned char> is_pinned;
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
         size_t total() const;
@@ -263,6 +287,7 @@ private:
     void pf_seq_reset(unsigned start);
     struct LaneHost {
         int pos = 0;
+        int mtp_gap = -1;   // first target row without MTP cells, or -1 for a complete prefix
         unsigned tag = 1;
         std::vector<int> history, pages;   // pages: logical -> physical
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
@@ -284,6 +309,7 @@ private:
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();
+    void invalidate_mtp_lane_graphs(int lane);
     std::vector<CardBuf*> cb_;
     // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
     // caller's. A window's uploads and graph launch take the host ~1 ms a card: one after another, card 2 started
@@ -305,6 +331,7 @@ private:
         unsigned* mtp_tk_err_l;
         float* ple;
         int* ctl;
+        int* batch_ctl;
         float* bv;
         int* bi;
         unsigned* err;
@@ -316,7 +343,17 @@ private:
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
     } h_{};
-    struct TopHost {             // top_tokens()'s page-locked copies
+    int prepare_top(int T, const Penalties& pen, bool fixed);
+    void upload_top(CardBuf& b, int T, int stride);
+    void sample_tail(int c, int T, int stride, bool merge);
+    Candidates collect_top(int T, int cards, bool packed = false);
+    void prepare_sample(int T, const Penalties& pen);
+    template<bool Sample> std::vector<int> verify_impl(const std::vector<int>& tokens, bool need_best = true);
+    template<bool Sample> std::vector<int> verify_rows_impl(const std::vector<int>& lanes, const std::vector<int>& counts,
+                                                            const std::vector<int>& tokens, bool need_best = true);
+    struct TopHost {
+        size_t penalty_width = 0;
+        unsigned* packed = nullptr;             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;
         float* v = nullptr;
         int* i = nullptr;
@@ -405,13 +442,15 @@ private:
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};
     float* pf_after_[PF_SETS] = {};   // pinned: the embedding of the token after a chunk's last row (the draft layer's)
-    void prefill_draft(int C, int set);
+    void prefill_draft(int C, int set, int pos);
     // draft(), from per-card source rows (T rows of D on each card)
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
+    void project_qkv(const LayerW& L, CardBuf& b, int T);
+    void project_batch_gdn(const LayerW& L, CardBuf& b, int nv, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);

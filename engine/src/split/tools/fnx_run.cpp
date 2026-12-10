@@ -29,9 +29,22 @@
 #include <cinttypes>
 #include <climits>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <direct.h>
+#define PATH_MAX _MAX_PATH
+#define realpath(p,b) _fullpath(b,p,_MAX_PATH)
+#define popen _popen
+#define pclose _pclose
+#define environ _environ
+#define setenv(k,v,o) _putenv_s(k,v)
+#define unsetenv(k) _putenv_s(k,"")
+#else
 #include <dlfcn.h>
-#include <sys/stat.h>
 #include <unistd.h>
+#endif
+#include <sys/stat.h>
 #include <iterator>
 #include <stdexcept>
 
@@ -294,7 +307,14 @@ static bool same_bytes(const std::string& a, const std::string& b) {
 }
 static std::string lab_dir() {
     if (const char* d = std::getenv("FNX_LAB_DIR")) return d;
+#ifdef _WIN32
+    char path[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, path);
+    if (!n || n >= MAX_PATH) throw std::runtime_error("cannot locate temporary directory");
+    return std::string(path) + "fnx-lab";
+#else
     return "/tmp/fnx-lab-" + std::to_string(getuid());
+#endif
 }
 
 // The exactness bar (README, "Exactness"): llama.cpp's CPU backend against its CUDA one, teacher-forced on the same
@@ -363,6 +383,11 @@ static std::string file_line(const std::string& path) {
     return path + buf;
 }
 static std::string loaded_code() {
+#ifdef _WIN32
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    return n && n < MAX_PATH ? file_line(path) : "unknown (module path unavailable)";
+#else
     Dl_info di;
     if (!dladdr((void*) &file_line, &di) || !di.dli_fname) return "unknown (dladdr failed)";
     char real[PATH_MAX];
@@ -382,6 +407,7 @@ static std::string loaded_code() {
         return same ? file_line(path) : path + " (inode " + std::to_string(ino) + ", replaced on disk since it was loaded)";
     }
     return file_line(path);
+#endif
 }
 // what the logits depend on besides the model and the code's sums: the card count it was built for, decode's ring and
 // rope scaling (named only when on, so an unscaled build's line is the one its bases recorded)
@@ -401,7 +427,7 @@ static std::string run_identity(const char* model) {
     id += "model " + file_line(realpath(model, real) ? real : model) + "\n";
     id += "code " + loaded_code() + "\n";
     std::string rev;
-    if (std::FILE* p = popen("git -C '" FNX_DIR "' describe --always --dirty --abbrev=12 2>&1", "r")) {
+    if (std::FILE* p = popen("git -C \"" FNX_DIR "\" describe --always --dirty --abbrev=12 2>&1", "r")) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, p)) rev += buf;
         if (pclose(p) != 0) rev = "unknown (git: " + rev + ")";
@@ -782,8 +808,8 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         if (theirs != id_line(me, "build")) {
             const char* rs = std::getenv("FNX_ROPE_SCALE");
             std::printf("exact: the base in %s is another build's (%s; this one: %s): give this build a lab directory of its own, "
-                        "FNX_LAB_DIR=/tmp/fnx-lab-%u-%dcard%s%s\n",
-                        dir.c_str(), theirs.c_str(), id_line(me, "build").c_str(), (unsigned) getuid(), fnx::NCARD, rs ? "-yarn" : "",
+                        "FNX_LAB_DIR=%s-%dcard%s%s\n",
+                        dir.c_str(), theirs.c_str(), id_line(me, "build").c_str(), lab_dir().c_str(), fnx::NCARD, rs ? "-yarn" : "",
                         rs ? rs : "");
             return 1;
         }

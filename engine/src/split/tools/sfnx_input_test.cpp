@@ -127,8 +127,8 @@ int main() {
         expect(f.in.yielded(3, f.q[1].second), "BYIELD for a BGEN's slot acts on that BGEN");
     }
     {
-        Fed f("BSTOP 9\nBYIELD -1\nGEN 5 1\n");
-        expect(f.q.size() == 1 && f.q[0].first == "GEN 5 1", "BSTOP / BYIELD outside the slots are dropped, not queued");
+        Fed f("BGEN 16 5 1\nBSTOP 16\nBYIELD 16\nBYIELD -1\nGEN 5 1\n");
+        expect(f.q.size() == 1 && f.q[0].first == "GEN 5 1", "BGEN / BSTOP / BYIELD outside the slots are dropped");
         expect(f.q[0].second == 1, "and take no request number");
     }
     {
@@ -141,6 +141,21 @@ int main() {
         f.in.begin(f.q[0].second);
         expect(f.q[0].first == "GEN 5 1" && f.in.stop_now, "CRLF line ends");
         f.in.end();
+    }
+    {
+        Fed f("BGEN 15 5 1\nBSTOP 15\nBYIELD 15\n");
+        expect(f.q.size() == 1 && f.q[0].first == "BGEN 15 5 1" &&
+               f.in.bstopped(15, f.q[0].second) && f.in.yielded(15, f.q[0].second),
+               "the last slot accepts BGEN, BSTOP and BYIELD");
+    }
+    {
+        using sfnx::use_batch_drafts;
+        expect(use_batch_drafts(4, 4, 16, true) && !use_batch_drafts(5, 4, 16, true),
+               "drafts allowed through the cutoff");
+        expect(!use_batch_drafts(1, 0, 16, true) && !use_batch_drafts(16, 16, 16, true),
+               "zero cutoff and a full target window disable drafts");
+        expect(!use_batch_drafts(1, 4, 16, false) && use_batch_drafts(1, 4, 16, true),
+               "falling concurrency cannot resume stale drafts; a fresh read can");
     }
     std::printf(failures ? "sfnx_input_test: %d FAILED\n" : "sfnx_input_test: all ok\n", failures);
     return failures ? 1 : 0;

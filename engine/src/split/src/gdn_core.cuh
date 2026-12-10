@@ -33,18 +33,18 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     const int r0 = gl.S ? (gl.row0 ? gl.row0[seg] : seg) : 0;
     if (gl.S) {
         S = gl.S[seg];
+        if (gl.state.snapshots) S = *reinterpret_cast<float* const*>(S) + gl.state.layer_offset;
         hist = gl.hist[seg];
         ctl = gl.ctl[seg];
-        if (gl.snap) {
-            snap = gl.snap + (size_t) r0 * nv * HS * HS;
-            hsnap = gl.hsnap + (size_t) r0 * 3 * ch;
-        }
+        if (gl.snap) snap = gl.snap + (size_t) r0 * nv * HS * HS;
+        if (gl.hsnap) hsnap = gl.hsnap + (size_t) r0 * 3 * ch;
         qkvz += (size_t) r0 * row_stride;
         ab += (size_t) r0 * 2 * nv;
         yq += (size_t) r0 * (nv * HS / 32);
         if (tq) tq += (size_t) r0 * nv * HS, td += (size_t) r0 * (nv * HS / 32);
         if (y32) y32 += (size_t) r0 * nv * HS;
     }
+    if (gl.state.live) S = *gl.state.live + gl.state.layer_offset;
     const unsigned parity = ((const unsigned*) ctl)[1] & 1u;
     const float* hin = hist + (size_t) parity * 3 * ch;
     float* hout = hist + (size_t) (parity ^ 1u) * 3 * ch;
@@ -132,7 +132,10 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
 #pragma unroll
     for (int r = 0; r < 32; ++r) s[r] = st[(size_t) r * HS];
     const float scale = rsqrtf((float) HS);
-    float ov[T];
+    // The recurrence is rolled, so a per-thread ov[t] would live in local memory.
+    // Each of the part-zero lanes stores and reads only its own column.
+    __shared__ float output[T > 1 ? T : 1][GDN_QC];
+    float single_output = 0.f;
     // rolled: unrolled over T the loop is several KB of code, fetched cold at every launch (the instruction cache does
     // not keep a kernel between layers)
 #pragma unroll 1
@@ -165,9 +168,12 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         float at = (at0 + at1) + (at2 + at3);
         at += __shfl_xor_sync(0xffffffffu, at, 1);
         at += __shfl_xor_sync(0xffffffffu, at, 2);
-        ov[t] = at * scale;
+        if constexpr (T == 1) single_output = at * scale;
+        else if (part == 0) output[t][cl] = at * scale;
         if (t < T - 1) {
-            float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
+            float* state = gl.state.snapshots ? gl.state.snapshots[r0 + t] + gl.state.layer_offset
+                                               : snap + (size_t) t * nv * HS * HS;
+            float* sp = state + (st - S);
 #pragma unroll
             for (int r = 0; r < 32; ++r) sp[(size_t) r * HS] = s[r];
         }
@@ -179,7 +185,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         float ss[T];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float v = part == 0 ? ov[t] : 0.f;
+            const float v = part == 0 ? (T == 1 ? single_output : output[t][cl]) : 0.f;
             if (part == 0) o_all[(size_t) t * nv * HS + lv * HS + col] = v;
             ss[t] = wsum(v * v);
         }

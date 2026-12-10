@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -46,33 +47,50 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "../src/peer_probe.hpp"
 
 namespace {
 
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
-const std::vector<int> EOS{248044, 248046};
+
 
 std::mutex out_mu;
-void say(const std::string& line) {
+void say(const std::string& line, bool flush = true) {
     std::lock_guard<std::mutex> lk(out_mu);
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
+    if (flush) std::fflush(stdout);
+}
+
+void flush_output() {
+    std::lock_guard<std::mutex> lk(out_mu);
     std::fflush(stdout);
+}
+
+float field_float(const std::string& cmd, const std::string& key, const std::string& v);
+
+int env_int_range(const char* name, int fallback, int lo, int hi) {
+    const long long n = fnx::env_int(name, fallback);
+    if (n < lo || n > hi) throw std::runtime_error(std::string(name) + " must be " + std::to_string(lo) + ".." + std::to_string(hi));
+    return (int) n;
 }
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
-    std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+    std::string draft = "mtp", draft_model, draft_conf;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+    float spec_min_p = 0.f;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
+    std::vector<int> eos{248044, 248046};
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    bool draft_timing = false;
 };
 
 Args parse_args(int argc, char** argv) {
     Args a;
-    bool serve = false;
+    bool serve = false, spec_cli = false, spec_min_p_cli = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() -> std::string {
@@ -85,8 +103,46 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--draft") a.draft = val();
         else if (k == "--draft-model") a.draft_model = val();
+        else if (k == "--draft-timing") a.draft_timing = true;
+        else if (k == "--prefill-rows" || k == "--arena-reserve-mib" || k == "--expert-profile") {
+            // Use the same validation and placement as the engine's existing settings.
+            const char* option = k == "--prefill-rows" ? "FNX_PF_ROWS" :
+                                 k == "--arena-reserve-mib" ? "FNX_ARENA_RESERVE_MIB" : "FNX_EXPERT_PROFILE";
+            const std::string value = val();
+            if (value.empty()) throw std::runtime_error(k + " needs a nonempty value");
+#ifdef _WIN32
+            if (_putenv_s(option, value.c_str()) != 0) throw std::runtime_error("cannot set " + k);
+#else
+            if (::setenv(option, value.c_str(), 1) != 0) throw std::runtime_error("cannot set " + k);
+#endif
+        }
+        else if (k == "--draft-conf") {
+            a.draft_conf = val();
+            const float conf = field_float("option", k, a.draft_conf);
+            if (conf < 0.f || conf > 1.f) throw std::runtime_error("--draft-conf must be 0..1");
+        }
+        else if (k == "--kv") {
+            const std::string kv = val();
+            if (kv != "int8" && kv != "f16") throw std::runtime_error("--kv takes int8 or f16");
+            const char* v = kv == "int8" ? "1" : "0";
+#ifdef _WIN32
+            _putenv_s("FNX_KV8", v);
+#else
+            ::setenv("FNX_KV8", v, 1);
+#endif
+        }
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
-        else if (k == "--spec") a.K = std::stoi(val());
+        else if (k == "--spec") {
+            a.K = std::min(fnx::MAXT - 1, std::stoi(val()));
+            spec_cli = true;
+        }
+        else if (k == "--spec-min-p") {
+            a.spec_min_p = field_float("option", k, val());
+            spec_min_p_cli = true;
+        }
+        else if (k == "--mtp-hnorm") {
+            if (val() != "pooled") throw std::runtime_error("--mtp-hnorm takes pooled");
+        }
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
@@ -101,17 +157,40 @@ Args parse_args(int argc, char** argv) {
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
 #endif
         }
+        else if (k == "--ignore-eos") a.eos.clear();
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+    if (!spec_min_p_cli)
+        if (const char* v = std::getenv("FNX_SPEC_MIN_P")) a.spec_min_p = field_float("environment", "FNX_SPEC_MIN_P", v);
+    fnx::Sampling defaults;
+    defaults.spec_min_p = a.spec_min_p;
+    fnx::check_sampling(defaults);
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
             throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
+        // An explicit MTP limit still allows adaptive chains. DFlash2 fixes its
+        // requested length unless the user has chosen an adaptation mode.
+        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT")) {
+#ifdef _WIN32
+            _putenv_s("FNX_DRAFT_ADAPT", "0");
+#else
+            ::setenv("FNX_DRAFT_ADAPT", "0", 0);
+#endif
+        }
         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
-    } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+        if (!a.draft_conf.empty()) {
+#ifdef _WIN32
+            _putenv_s("FNX_DF2_CONF", a.draft_conf.c_str());
+#else
+            ::setenv("FNX_DF2_CONF", a.draft_conf.c_str(), 1);
+#endif
+        }
+    } else if (a.gguf.empty() || (a.K != 0 && a.mtp_dir.empty())) throw std::runtime_error("--native is required; use --mtp or --spec 0");
+    if (a.K == 0 && (a.batch != 1 || a.draft == "dflash2")) throw std::runtime_error("--spec 0 needs single-request target-only decoding");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -232,10 +311,11 @@ std::vector<std::string> split_commas(const std::string& s) {
     return out;
 }
 
-GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
+GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images, float spec_min_p) {
     std::istringstream is(line);
     std::string cmd, word;
     GenReq r;
+    r.s.spec_min_p = spec_min_p;
     is >> cmd;
     if (batch) {
         if (!(is >> word)) throw std::runtime_error(cmd + ": no slot");
@@ -265,6 +345,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         else if (k == "top_p") r.s.top_p = field_float(cmd, k, v);
         else if (k == "top_k") r.s.top_k = field_int(cmd, k, v);
         else if (k == "min_p") r.s.min_p = field_float(cmd, k, v);
+        else if (k == "spec_min_p") r.s.spec_min_p = field_float(cmd, k, v);
         else if (k == "penalty_repeat") r.s.pen_repeat = field_float(cmd, k, v);
         else if (k == "penalty_freq") r.s.pen_freq = field_float(cmd, k, v);
         else if (k == "penalty_present") r.s.pen_present = field_float(cmd, k, v);
@@ -287,7 +368,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             said = true;
         }
         // Strata's per-request engine tuning (strata_tune) and its control vector: nothing in sFNX to set
-        else if (k == "pcie_frac" || k == "spec_min_p" || k == "pipe" || k == "aux_cpus" || k == "cvec") {
+        else if (k == "pcie_frac" || k == "pipe" || k == "aux_cpus" || k == "cvec") {
             static std::set<std::string> said;
             if (said.insert(k).second)
                 std::fprintf(stderr, "sfnx: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
@@ -341,8 +422,8 @@ struct Interrupted {   // a prompt read ended at a chunk boundary (BYIELD, STOP)
     int read;
 };
 
-bool is_eos(int t) {
-    for (int e : EOS)
+bool is_eos(int t, const std::vector<int>& eos) {
+    for (int e : eos)
         if (t == e) return true;
     return false;
 }
@@ -356,9 +437,11 @@ struct Slot {
     int lane = -1;
     std::unique_ptr<fnx::Session> sess;
     bool decoding = false;
+    bool mtp_synced = true;
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     int max_new = 0, produced = 0, x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
+    double draft_window_ms = 0.0;
     fnx::Sampling s;
     std::mt19937_64 rng;
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
@@ -372,7 +455,7 @@ struct Slot {
     bool paused = false;
     std::shared_ptr<fnx::Engine::SeqState> held;
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
-    fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
+    fnx::BatchLane bl;   // its context, drafts and sampler while using the batch decoder
     bool free() const { return !decoding && !paused; }
 };
 
@@ -395,7 +478,11 @@ struct Server {
     std::vector<Slot> slots;
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
-    std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+    std::unique_ptr<fnx::BatchDecoder> dec;
+    const int draft_max_slots_ = env_int_range("FNX_BATCH_DRAFT_MAX_SLOTS", 4, 0, MAX_SLOTS);
+    const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
+    const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", 2, 1, MAX_SLOTS);
+    const int force_pass_rows_ = env_int_range("FNX_FORCE_PASS_ROWS", 0, 0, INT_MAX);   // prefill parity tests
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -450,12 +537,12 @@ struct Server {
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
-        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, a.eos, 248045, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
-        if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
-            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
-        e.warm_graphs();
+        if (a.batch > 1 && draft_max_slots_ > 0 && fnx::batch_drafts() != fnx::BatchDrafts::off)
+            dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, a.eos, fnx::batch_drafts(), cache->suffix);
+        e.warm_graphs(dec ? std::min(draft_max_slots_, fnx::MAXT - 1) : 0);
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -464,7 +551,7 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
-            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, a.eos, 248045, cache, sl.lane);
         }
         return *sl.sess;
     }
@@ -579,6 +666,8 @@ struct Server {
         for (const Slot& o : slots) busy += o.decoding;
         std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
+        if (a.draft_timing && dec)
+            std::fprintf(stderr, "sfnx: slot %d draft phase: %.3f ms across %d decode windows\n", i, sl.draft_window_ms, sl.rounds);
         save_routes();
     }
 
@@ -602,7 +691,9 @@ struct Server {
         }
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
-        if (dec && !rows.empty()) {
+        const bool use_dec = dec && sfnx::use_batch_drafts((int) rows.size(), draft_max_slots_, fnx::MAXT,
+            std::all_of(rows.begin(), rows.end(), [&](int i) { return slots[(size_t) i].mtp_synced; }));
+        if (use_dec) {
             std::vector<fnx::BatchLane*> ls;
             for (int i : rows) ls.push_back(&slots[(size_t) i].bl);
             fnx::BatchDecoder::fit(ls);
@@ -617,7 +708,7 @@ struct Server {
                     slots[(size_t) i].bl.cut(std::max(1, e.lane_pages(lane) * fnx::KVP_POS - 1 - e.lane_pos(lane)));
                 }
         }
-        auto rows_of = [&](int i) { return dec ? slots[(size_t) i].bl.rows() : 1; };
+        auto rows_of = [&](int i) { return use_dec ? slots[(size_t) i].bl.rows() : 1; };
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
         // when that leaves no lane to run, a decoding slot is paused (its conversation parked) for the others' pages
         for (;;) {
@@ -656,7 +747,7 @@ struct Server {
                 std::fprintf(stderr, "sfnx: slot %d decodes again after waiting %d window(s) for a page\n", i, slots[(size_t) i].sat_out);
                 slots[(size_t) i].sat_out = 0;
             }
-        if (dec) {
+        if (use_dec) {
             std::vector<fnx::BatchLane*> ls;
             std::vector<int> limit;
             for (int i : rows) {
@@ -676,9 +767,12 @@ struct Server {
                 if (gap < 400.0) acc_out += gap;
             }
             const auto got = dec->window(ls, limit, [&](int r, int tok) {
-                say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
+                say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok), false);
                 ++slots[(size_t) rows[(size_t) r]].produced;
             });
+            flush_output();
+            if (a.draft_timing)
+                for (int i : rows) slots[(size_t) i].draft_window_ms += dec->last_draft_ms;
             if (wstats) {
                 t_prev_end = std::chrono::steady_clock::now();
                 acc_win += std::chrono::duration<double, std::milli>(t_prev_end - tw0).count();
@@ -701,9 +795,19 @@ struct Server {
         std::vector<int> lanes, xs;
         bool sample = false;
         for (int i : rows) {
-            lanes.push_back(slots[(size_t) i].lane);
-            xs.push_back(slots[(size_t) i].x);
-            sample = sample || slots[(size_t) i].s.temperature > 0.f;
+            Slot& sl = slots[(size_t) i];
+            if (dec && sl.mtp_synced) {
+                sl.x = sl.bl.ctx.back();
+                sl.recent = tail(sl.bl.ctx, recent_count(sl.s));
+                sl.rng = sl.bl.rng;
+                sl.bl.drafts.clear();
+                sl.bl.qs.clear();
+            }
+            sl.mtp_synced = false;
+            e.invalidate_mtp_from(sl.lane, e.lane_pos(sl.lane));
+            lanes.push_back(sl.lane);
+            xs.push_back(sl.x);
+            sample = sample || sl.s.temperature > 0.f;
         }
         const std::vector<int> o = e.step(lanes, xs);
         for (int i : rows) ++slots[(size_t) i].rounds;
@@ -723,14 +827,17 @@ struct Server {
             const int i = rows[r];
             Slot& sl = slots[(size_t) i];
             const int tok = sl.s.temperature > 0.f ? fnx::sample_token(cand[r], sl.s, sl.rng) : o[r];
-            say("BT " + std::to_string(i) + " " + std::to_string(tok));
+            say("BT " + std::to_string(i) + " " + std::to_string(tok), false);
             ++sl.produced;
             sl.x = tok;
+            if (cache->suffix) cache->suffix->record(sl.lane, sl.recent, sl.recent.size(), &tok, 1);
             sl.recent.push_back(tok);
+            if (dec) sl.bl.ctx.push_back(tok);
             if ((int) sl.recent.size() > 2 * fnx::Engine::PEN_CAP) sl.recent = tail(sl.recent, fnx::Engine::PEN_CAP);
-            if (is_eos(tok)) finish_slot(i, fnx::Finish::stop);
+            if (is_eos(tok, a.eos)) finish_slot(i, fnx::Finish::stop);
             else if (sl.produced >= sl.max_new) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
         }
+        flush_output();
     }
 
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
@@ -739,11 +846,13 @@ struct Server {
     std::function<void(int, int)> progress(int slot, long seq) {
         return [this, slot, seq](int done, int total) {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
-            if (in.stop_now) throw Interrupted{done};
-            if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
-            if (!any_decoding()) return;
             try {
-                decode_step();
+                for (int step = 0; ; ++step) {
+                    if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0))
+                        throw Interrupted{done};
+                    if (step == conc_decode_steps_ || !any_decoding()) break;
+                    decode_step();
+                }
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
@@ -825,7 +934,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
+            e.set_pass_rows(force_pass_rows_ ? force_pass_rows_ : any_decoding() ? conc_pass_rows_ : 0);
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -864,8 +973,15 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds));
+        if (a.draft_timing && st.draft_calls)
+            std::fprintf(stderr, "sfnx: slot %d draft phase: %.3f ms across %ld draft calls\n", slot, st.draft_ms, (long) st.draft_calls);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
+    }
+
+    int recent_count(const fnx::Sampling& s) const {
+        const int prefix = cache->suffix ? static_cast<int>(fnx::RollingSuffix::lookbehind) : 1;
+        return std::max(prefix, s.pen_last_n);
     }
 
     void admit(const GenReq& r) {
@@ -912,7 +1028,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);
+            e.set_pass_rows(force_pass_rows_ ? force_pass_rows_ : any_decoding() ? conc_pass_rows_ : 0);
             s.read(r.ids, st, progress(i, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -938,18 +1054,37 @@ struct Server {
         const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
-        sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
+        sl.recent = tail(r.ids, recent_count(r.s));
         int tok = o[0];
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
             if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
             tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
         }
+        if (cache->suffix) cache->suffix->record(sl.lane, r.ids, r.ids.size(), &tok, 1);
+        const bool more = !is_eos(tok, a.eos) && r.max_new > 1;
+        const int busy_before = (int) std::count_if(slots.begin(), slots.end(), [](const Slot& o) { return o.decoding; });
+        const bool mtp_draft = dec && more && fnx::batch_drafts() == fnx::BatchDrafts::mtp && !e.df2_on();
+        sl.mtp_synced = !mtp_draft || busy_before < draft_max_slots_;
+        const int last_prompt_pos = e.lane_pos(sl.lane) - 1;
+        if (more && e.df2_on()) {
+            // The first target step's tap would otherwise be overwritten by the next lane's step.
+            fnx::Engine::Df2Req tap{};
+            tap.lane = sl.lane;
+            tap.pos0 = last_prompt_pos;
+            e.df2_defer(tap);
+        }
+        if (mtp_draft && sl.mtp_synced) {
+            // The target step at the last prompt position did not write its MTP cells.
+            e.use_lane(sl.lane);
+            e.draft(1, true, 0, {tok}, last_prompt_pos);
+        } else {
+            e.invalidate_mtp_from(sl.lane, last_prompt_pos);
+        }
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-        const bool more = !is_eos(tok) && r.max_new > 1;
-        done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
+        done_line(st, is_eos(tok, a.eos) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
             sl.idle_since = std::chrono::steady_clock::now();
@@ -959,6 +1094,7 @@ struct Server {
         sl.max_new = r.max_new;
         sl.produced = 1;
         sl.rounds = 0;
+        sl.draft_window_ms = 0.0;
         sl.x = tok;
         sl.recent.push_back(tok);
         if (dec) {
@@ -987,6 +1123,12 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
+            if (cmd == "ECSTATS" && !any_decoding()) {
+                std::string reply = "ECSTATS";
+                for (auto count : e.expert_cache_stats()) reply += " " + std::to_string(count);
+                say(reply);
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1002,7 +1144,7 @@ struct Server {
             }
             GenReq r;
             try {
-                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images);
+                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images, a.spec_min_p);
                 if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
                 r.seq = seq;
             } catch (const std::exception& ex) {
@@ -1011,12 +1153,11 @@ struct Server {
             }
             if (batch) admit(r);
             else solo(r);
-            // FNX_ADMIT_INTERLEAVE=1 (default off): a request read takes the engine for 0.2-0.5 s even for a few tokens; the slots already decoding run one window between two
-            // admissions instead of waiting for all of them (8 users that start together: the first ones decode while the last are read)
+            // Give the active slots another decode window between admissions.
             if (batch && interleave_ && any_decoding()) decode_step();
         }
     }
-    const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
+    const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 1) != 0;
 };
 
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
@@ -1056,6 +1197,7 @@ float half_bits_to_float(uint16_t h) {
     return f;
 }
 
+#if FNX_DF2
 // DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight and the embedding of a token (the model's Q8_0 rows, dequantized as
 // Engine::embed_token does) handed to the bridge, which puts them on the first card
 void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
@@ -1071,10 +1213,9 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
             if (t < 0 || t >= m.vocab) throw std::runtime_error("dflash2: " + a.draft_vocab + " holds a token outside the vocabulary");
     }
     const fnx::Tensor* out = m.g.find("output.weight");
-    if (!out || out->type != fnx::T_Q8_0) throw std::runtime_error("dflash2: output.weight is not Q8_0");
-    const size_t rb = out->row_bytes();
-    std::vector<uint8_t> rows(vocab.size() * rb);
-    for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
+    if (!out) throw std::runtime_error("dflash2: missing output.weight");
+    const size_t rb = out->ne[0] / 32 * 34;
+    auto rows = fnx::draft_head_rows(*out, vocab);
     const fnx::Tensor* te = m.tok_embd;
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
@@ -1088,9 +1229,14 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     };
     std::string err;
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    std::fprintf(stderr, "sfnx: DFlash2: %zu draft tokens, %d drafter(s)\n", vocab.size(), br.lanes());
+    for (const auto& card : m.cards) {
+        const auto bytes = br.vram_bytes(card.dev);
+        if (bytes) std::fprintf(stderr, "sfnx: DFlash2 card %d: %.2f MiB allocated\n", card.dev, bytes / 1048576.);
+    }
 }
 
+#endif
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
 // destructors: freeing the conversation cache's pinned memory takes minutes, and the stdin reader thread keeps the
 // process up, while the front end waits for the ERR line or EOF
@@ -1107,6 +1253,14 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 int main(int argc, char** argv) {
     Args a;
     try {
+#if !FNX_HOSTRING
+        if (argc == 2 && std::string(argv[1]) == "--probe-peers") {
+            std::vector<int> devices;
+            for (int d = 0; d < FNX_NCARD; ++d) devices.push_back(d);
+            fnx::enable_and_probe_peers(devices);
+            return 0;
+        }
+#endif
         a = parse_args(argc, argv);
         check_route_env();
         check_test_prompt();
@@ -1118,19 +1272,27 @@ int main(int argc, char** argv) {
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
+#if FNX_DF2
     std::optional<fnx::df2::Bridge> df2;
+#endif
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
         if (a.draft == "dflash2") {
+#if FNX_DF2
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
-        } else {
+#else
+            throw std::runtime_error("DFlash2 is unavailable in this build");
+#endif
+        } else if (a.K > 0) {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
-        else e->df2_attach(*df2);
+#if FNX_DF2
+        else if (df2) e->df2_attach(*df2);
+#endif
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1140,9 +1302,9 @@ int main(int argc, char** argv) {
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,
-                     "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
+                     "sfnx: loaded in %.1f s, context %d, %s K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, e->df2_on() ? "DFlash2" : "MTP", a.K, a.lookup, a.batch,
                      fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());

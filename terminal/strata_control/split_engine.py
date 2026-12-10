@@ -56,11 +56,11 @@ AUTO_SPLIT_AMD_ARCHS: tuple = ("gfx1201",)
 AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
 #: routed-expert types for which mode "auto" starts it on AMD: the UD-Q4_K_XL family and the IQ3_S set (i-quant and Q2_0 experts). With the shared expert fused into the routed launches
 #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
-AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
+AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
 TESTED_CONTEXT = 131072
 MAX_CARDS = 4
 LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
-EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
+EXPERT_TYPES = {"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q4_0",    # the routed-expert kernels (decode and prompt)
                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
                 "Q2_0"}                                           # Strata's 2-bit type: the loader repacks it to Q4_0 blocks (twice the bytes)
 # the loader (Gguf::convert_small_tensors) converts the dense tensors to Q8_0/F32 only when the file has one of these routed types
@@ -666,9 +666,11 @@ def exe_takes_dflash2(exe) -> bool:
 
 # ---- the engine package and the draft layer (the Terminal's launcher and the app's start share these) ---------------------------------------
 def exe_finder(cfg: dict):
-    """exe_for_cards(n, cc=None, arch=None) for a run config: the strata-split-N build that sits beside the run config's engine, or None.
-    One build per architecture (FNX_ARCH is compile time): NVIDIA strata-split-N-sm<cc> then strata-split-N; AMD strata-split-N-<arch>, then strata-split-N-amd
-    (one binary with a code object for each RDNA architecture)."""
+    """Find an OmniTP executable beside the configured engine, with upstream package names as a fallback.
+
+    NVIDIA builds use an optional -sm<cc> suffix. AMD packages can use -<arch>
+    or -amd for a binary with several RDNA code objects.
+    """
     import pathlib
 
     def exe_for(n: int, cc: int | None = None, arch: str | None = None):
@@ -680,15 +682,13 @@ def exe_finder(cfg: dict):
         except Exception:                                    # noqa: BLE001 - no engine to look beside: no split
             return None
         suffix = ".exe" if (os.name == "nt" or str(real).lower().endswith(".exe")) else ""
-        names = (
-            (f"strata-split-{n}-{arch}{suffix}", f"strata-split-{n}-amd{suffix}")
-            if arch else
-            ((f"strata-split-{n}-sm{cc}{suffix}",) if cc else ()) + (f"strata-split-{n}{suffix}",)
-        )
-        for name in names:
-            p = pathlib.Path(str(real)).parent / name
-            if p.is_file():
-                return str(p)
+        variants = (f"-{arch}", "-amd") if arch else ((f"-sm{cc}", "") if cc else ("",))
+        directory = pathlib.Path(str(real)).parent
+        for prefix in (f"omnitp-tp{n}", f"strata-split-{n}"):
+            for variant in variants:
+                p = directory / f"{prefix}{variant}{suffix}"
+                if p.is_file():
+                    return str(p)
         return None
 
     return exe_for

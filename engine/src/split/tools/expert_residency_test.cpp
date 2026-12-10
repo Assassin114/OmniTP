@@ -1,4 +1,5 @@
 #include "../src/expert_residency.hpp"
+#include "../src/model.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +15,82 @@ template <typename F> static void refuses(F f) {
     check(false, "impossible placement must fail");
 }
 
+static void check_layout() {
+    const int full = NL / 4 + 1;
+    check(kvp_slots(true, true) == full && kvp_slots(true, false) == full, "MTP keeps its last slot");
+    check(kvp_slots(false, false) == full && kvp_slots(false, true) == full - 1, "optional draft slot");
+    for (bool q8 : {false, true}) {
+        const size_t elements = (192 / NCARD) * NKVH * HD;
+        const size_t slot = (2 * kv_row_halves(elements, q8) + 48 * QSA_KEY) * sizeof(uint16_t);
+        if (NCARD == 2) check(slot == (q8 ? 116736 : 208896), "bytes saved per card per page");
+    }
+}
+
+struct SizeGroup { int layers; size_t gu, dn; };
+
+static void check_budget(const char* name, const std::vector<SizeGroup>& groups, double expected) {
+    constexpr double gib = 1ull << 30;
+    std::vector<std::pair<size_t, size_t>> layers;
+    double bytes = 0;
+    for (const auto& g : groups) {
+        layers.insert(layers.end(), g.layers, {g.gu, g.dn});
+        bytes += double(g.gu + g.dn) * 512 * g.layers;
+    }
+    check(layers.size() == 48, "Flash-Next layer geometry");
+    const std::set<std::pair<size_t,size_t>> pools(layers.begin(), layers.end());
+    // Two SM75 cards, about 30 GiB combined available after weights and scratch.
+    const double budget = expert_auto_ram_gib(pools.size(), bytes / gib, 30.0);
+    check(budget == expected, name);
+    if (pools.size() == 1) {
+        std::vector<double> scores(48 * 512);
+        // Replay the baseline DF2 Arena shortfall of 1180 slots.
+        auto plan = expert_residency(layers, scores, 512, 320, budget * gib, 1180);
+        check(1.0 - plan.moved / bytes >= 0.95, "Q2_0 residency at the recorded shortfall");
+    }
+    std::printf("%s: %zu pools, %.2f GiB expert RAM budget\n", name, pools.size(), budget);
+}
+
+static int hot_evictions(bool protect) {
+    constexpr int n = 64;
+    std::vector<int> owner(n);
+    std::iota(owner.begin(), owner.end(), 0);
+    std::vector<unsigned char> ref(n, 1);
+    int hand = 0, evictions = 0;
+    for (int round = 0; round < 3; ++round)
+        for (int s = 0; s < 8; ++s) ref[s] = cache_unpin(cache_pin(ref[s], protect), protect);
+    // One layer hits slot 63 and then misses on 32 distinct cold jobs. A new
+    // miss stays pinned until all jobs have slots, including across hand wraps.
+    ref[63] = cache_pin(ref[63], protect);
+    for (int miss = 0; miss < 32; ++miss) {
+        int examined = 0;
+        while (ref[hand]) {
+            ref[hand] = cache_age(ref[hand], protect);
+            hand = (hand + 1) % n;
+            check(++examined <= 4 * n, "bounded CLOCK progress");
+        }
+        check(owner[hand] < n && hand != 63, "never evict this layer's jobs");
+        evictions += owner[hand] < 8;
+        owner[hand] = n + miss;
+        ref[hand] = cache_pin(0, protect);
+        hand = (hand + 1) % n;
+    }
+    return evictions;
+}
+
 int main() {
+    check_layout();
+    // Whole-expert bytes after load-time repacking. Multiple layers share each pair.
+    check_budget("Q2_0", {{48,921600,460800}}, 0);
+    check_budget("IQ2_XS", {{34,1049600,460800},{11,844800,460800},{3,1843200,460800}}, 0.75);
+    check_budget("IQ3_XXS", {{8,844800,460800},{7,1408000,460800},{6,947200,460800},
+        {6,1049600,460800},{6,1408000,921600},{4,947200,921600},{4,1049600,921600},
+        {3,1254400,921600},{3,1254400,460800},{1,844800,921600}}, 3);
+    check_budget("UD-Q4_K_XL", {{43,1843200,1228800},{4,1843200,1740800},{1,2252800,1740800}}, 3);
+    check(expert_auto_ram_gib(1, 32, 20) == 3, "heavy overflow even in one pool");
+    const int legacy = hot_evictions(false), protected_count = hot_evictions(true);
+    check(protected_count < legacy, "heat retains more frequent experts under cold churn");
+    std::printf("CLOCK hot evictions: %d legacy, %d protected\n", legacy, protected_count);
+
     // A cold one-layer pool must keep its hottest slots, even while a larger pool can still shrink.
     const std::vector<std::pair<size_t, size_t>> sizes{{3, 2}, {4, 3}, {3, 2}};
     const std::vector<double> score{10, 11, 12, 13, 0, 1, 2, 3, 14, 15, 16, 17};

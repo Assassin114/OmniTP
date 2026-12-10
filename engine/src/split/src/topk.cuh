@@ -10,14 +10,16 @@ namespace {
 constexpr int TOPK_THREADS = 1024, TOPK_CAP = 256;
 
 __device__ __forceinline__ unsigned tk_key(float v) {   // order-preserving: a larger float, a larger key
-    const unsigned u = __float_as_uint(v);
+    const unsigned bits = __float_as_uint(v);
+    const unsigned u = (bits << 1) == 0 ? 0u : bits;   // signed zeros tie by token id
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ logits, int n, int v0, const int* __restrict__ pen_tok,
                                                            const int* __restrict__ pen_cnt, const int* __restrict__ pen_n, int pen_stride,
                                                            const float* __restrict__ pen_par, float* __restrict__ out_v,
-                                                           int* __restrict__ out_i, unsigned* err) {
+                                                           int* __restrict__ out_i, unsigned* err, const unsigned* forward_err = nullptr) {
+    if (forward_err && !blockIdx.x && !threadIdx.x) atomicOr(err, *forward_err);
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
     float* L = logits + (size_t) row * n;
     // a NaN or inf among the head's logits (before the penalties, which a request sets): err bit 16
@@ -141,4 +143,45 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
     }
 }
 
+#if !FNX_HIP
+// A single CTA publishes the complete peer slice. Every writer fences its stores before
+// the publishing thread releases the flag. Both graphs load the current ctl tag on replay.
+__global__ void k_topk_publish(int n, const float* v, const int* i, const unsigned* err,
+                               float* pv, int* pi, unsigned* pe, unsigned* flag, const int* ctl) {
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        pv[j] = v[j];
+        pi[j] = i[j];
+    }
+    if (!threadIdx.x) *pe = *err;
+    __threadfence_system();
+    __syncthreads();
+    if (!threadIdx.x)
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(ctl[1]) : "memory");
+}
+
+__global__ void k_topk_merge_nvlink(const float* v, const int* i, const unsigned* err,
+                                    const float* pv, const int* pi, const unsigned* pe,
+                                    const unsigned* flag, const int* ctl, float* ov, int* oi, unsigned* oe) {
+    const auto start = clock64();
+    const unsigned tag = (unsigned) ctl[1];
+    for (;;) {
+        unsigned observed;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(observed) : "l"(flag) : "memory");
+        if (observed == tag) break;
+        if (clock64() - start > 1000000000ull) {
+            atomicOr(oe, 32u);
+            return;
+        }
+    }
+    if (!blockIdx.x) atomicOr(oe, *err | *pe);
+    const int base = blockIdx.x * TOPK_N;
+    int a = base, b = base;
+    for (int k = 0; k < TOPK_N; ++k) {
+        const unsigned av = tk_key(v[a]), bv = tk_key(pv[b]);
+        const bool local = av > bv || (av == bv && i[a] < pi[b]);
+        ov[base + k] = local ? v[a] : pv[b];
+        oi[base + k] = local ? i[a++] : pi[b++];
+    }
+}
+#endif
 }  // namespace

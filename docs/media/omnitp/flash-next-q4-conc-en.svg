@@ -1,0 +1,208 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="776" viewBox="0 0 960 776" xml:lang="en" role="img" aria-labelledby="title desc">
+<title id="title">Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)</title>
+<desc id="desc">OmniTP v0.1.0 · 2 × RTX 2080 Ti 22GB · Windows 11 · INT8 KV · MTP (--spec 4). 128K pool · 4K in → 256 out per request · 0 prefix reuses · 0 KV pauses · 37.8%–40.4% of routed experts in VRAM</desc>
+<style>text{font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x="0" y="0" width="960" height="776" fill="#101820" rx="16"/>
+<text x="40" y="49" font-size="31" fill="#edf4fb" font-weight="700" text-anchor="start">Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)</text>
+<text x="40" y="76" font-size="15" fill="#b5c5d5" font-weight="400" text-anchor="start">OmniTP v0.1.0 · 2 × RTX 2080 Ti 22GB · Windows 11 · INT8 KV · MTP (--spec 4)</text>
+<text x="40" y="99" font-size="13" fill="#b5c5d5" font-weight="400" text-anchor="start">128K pool · 4K in → 256 out per request · 0 prefix reuses · 0 KV pauses · 37.8%–40.4% of routed experts in VRAM</text>
+<rect x="40" y="118" width="18" height="8" fill="#54e2a5" rx="4" data-kind="legend"/>
+<text x="66" y="126" font-size="14" fill="#edf4fb" font-weight="600" text-anchor="start">With NVLink (P2P ON)</text>
+<rect x="246" y="118" width="18" height="8" fill="#75baff" rx="4" data-kind="legend"/>
+<text x="272" y="126" font-size="14" fill="#edf4fb" font-weight="600" text-anchor="start">NVLink Disabled · HostRing (P2P OFF)</text>
+<rect x="24" y="145" width="912" height="286" fill="#17232e" rx="11"/>
+<text x="40" y="174" font-size="20" fill="#edf4fb" font-weight="700" text-anchor="start">Decode Throughput (tok/s)</text>
+<text x="916" y="172" font-size="13" fill="#b5c5d5" font-weight="400" text-anchor="end">Full-overlap window · Panel scale 0–100</text>
+<line x1="40" y1="186" x2="916" y2="186" stroke="#344756"/>
+<text x="40" y="210" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="start">Batch × Prompt (Total)</text>
+<text x="798" y="210" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="end">Aggregate (tok/s)</text>
+<text x="916" y="210" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="end">Per-req</text>
+<text x="228.0" y="210" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">0</text>
+<line x1="228" y1="220" x2="228" y2="409" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="228.0" y="426" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">0</text>
+<text x="332.0" y="210" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">25</text>
+<line x1="332" y1="220" x2="332" y2="409" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="332.0" y="426" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">25</text>
+<text x="436.0" y="210" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">50</text>
+<line x1="436" y1="220" x2="436" y2="409" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="436.0" y="426" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">50</text>
+<text x="540.0" y="210" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">75</text>
+<line x1="540" y1="220" x2="540" y2="409" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="540.0" y="426" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">75</text>
+<text x="644.0" y="210" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">100</text>
+<line x1="644" y1="220" x2="644" y2="409" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="644.0" y="426" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">100</text>
+<g data-batch="1">
+<text x="40" y="245" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">1×4K (4K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="226.5" width="244.774" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="235.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">58.8</text>
+<text x="916" y="235.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">58.8</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="245.5" width="232.086" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="254.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">55.8</text>
+<text x="916" y="254.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">55.8</text>
+</g>
+</g>
+<line x1="40" y1="259.5" x2="212" y2="259.5" stroke="#344756"/>
+<line x1="660" y1="259.5" x2="916" y2="259.5" stroke="#344756"/>
+<g data-batch="2">
+<text x="40" y="284" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">2×4K (8K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="265.5" width="301.933" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="274.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">72.6</text>
+<text x="916" y="274.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">36.3</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="284.5" width="292.198" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="293.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">70.2</text>
+<text x="916" y="293.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">35.1</text>
+</g>
+</g>
+<line x1="40" y1="298.5" x2="212" y2="298.5" stroke="#344756"/>
+<line x1="660" y1="298.5" x2="916" y2="298.5" stroke="#344756"/>
+<g data-batch="4">
+<text x="40" y="323" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">4×4K (16K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="304.5" width="344.365" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="313.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">82.8</text>
+<text x="916" y="313.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">20.7</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="323.5" width="334.963" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="332.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">80.5</text>
+<text x="916" y="332.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">20.1</text>
+</g>
+</g>
+<line x1="40" y1="337.5" x2="212" y2="337.5" stroke="#344756"/>
+<line x1="660" y1="337.5" x2="916" y2="337.5" stroke="#344756"/>
+<g data-batch="8">
+<text x="40" y="362" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">8×4K (32K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="343.5" width="381.971" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="352.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">91.8</text>
+<text x="916" y="352.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">11.5</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="362.5" width="372.403" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="371.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">89.5</text>
+<text x="916" y="371.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">11.2</text>
+</g>
+</g>
+<line x1="40" y1="376.5" x2="212" y2="376.5" stroke="#344756"/>
+<line x1="660" y1="376.5" x2="916" y2="376.5" stroke="#344756"/>
+<g data-batch="16">
+<text x="40" y="401" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">16×4K (64K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="382.5" width="318.989" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="391.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">76.7</text>
+<text x="916" y="391.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">4.8</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="401.5" width="322.525" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="410.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="steady_agg_tok_s">77.5</text>
+<text x="916" y="410.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="per_slot_tok_s">4.8</text>
+</g>
+</g>
+<rect x="24" y="439" width="912" height="286" fill="#17232e" rx="11"/>
+<text x="40" y="468" font-size="20" fill="#edf4fb" font-weight="700" text-anchor="start">Prefill Throughput (tok/s)</text>
+<text x="916" y="466" font-size="13" fill="#b5c5d5" font-weight="400" text-anchor="end">Total prompt ÷ admit time · Panel scale 0–250</text>
+<line x1="40" y1="480" x2="916" y2="480" stroke="#344756"/>
+<text x="40" y="504" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="start">Batch × Prompt (Total)</text>
+<text x="798" y="504" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="end">Prefill (tok/s)</text>
+<text x="916" y="504" font-size="13" fill="#b5c5d5" font-weight="600" text-anchor="end">vs NVLink</text>
+<text x="228.0" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">0</text>
+<line x1="228" y1="514" x2="228" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="228.0" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">0</text>
+<text x="311.2" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">50</text>
+<line x1="311.2" y1="514" x2="311.2" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="311.2" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">50</text>
+<text x="394.4" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">100</text>
+<line x1="394.4" y1="514" x2="394.4" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="394.4" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">100</text>
+<text x="477.6" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">150</text>
+<line x1="477.6" y1="514" x2="477.6" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="477.6" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">150</text>
+<text x="560.8" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">200</text>
+<line x1="560.8" y1="514" x2="560.8" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="560.8" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">200</text>
+<text x="644.0" y="504" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">250</text>
+<line x1="644" y1="514" x2="644" y2="703" stroke="#465d70" stroke-dasharray="3 4"/>
+<text x="644.0" y="720" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="middle">250</text>
+<g data-batch="1">
+<text x="40" y="539" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">1×4K (4K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="520.5" width="395.866" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="529.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">237.9</text>
+<text x="916" y="529.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="vs_nvlink">ref</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="539.5" width="353.883" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="548.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">212.7</text>
+<text x="916" y="548.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="vs_nvlink">-10.6%</text>
+</g>
+</g>
+<line x1="40" y1="553.5" x2="212" y2="553.5" stroke="#344756"/>
+<line x1="660" y1="553.5" x2="916" y2="553.5" stroke="#344756"/>
+<g data-batch="2">
+<text x="40" y="578" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">2×4K (8K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="559.5" width="388.993" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="568.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">233.8</text>
+<text x="916" y="568.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="vs_nvlink">ref</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="578.5" width="348.874" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="587.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">209.7</text>
+<text x="916" y="587.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="vs_nvlink">-10.3%</text>
+</g>
+</g>
+<line x1="40" y1="592.5" x2="212" y2="592.5" stroke="#344756"/>
+<line x1="660" y1="592.5" x2="916" y2="592.5" stroke="#344756"/>
+<g data-batch="4">
+<text x="40" y="617" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">4×4K (16K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="598.5" width="380.89" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="607.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">228.9</text>
+<text x="916" y="607.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="vs_nvlink">ref</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="617.5" width="340.837" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="626.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">204.8</text>
+<text x="916" y="626.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="vs_nvlink">-10.5%</text>
+</g>
+</g>
+<line x1="40" y1="631.5" x2="212" y2="631.5" stroke="#344756"/>
+<line x1="660" y1="631.5" x2="916" y2="631.5" stroke="#344756"/>
+<g data-batch="8">
+<text x="40" y="656" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">8×4K (32K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="637.5" width="371.405" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="646.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">223.2</text>
+<text x="916" y="646.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="vs_nvlink">ref</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="656.5" width="333.665" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="665.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">200.5</text>
+<text x="916" y="665.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="vs_nvlink">-10.2%</text>
+</g>
+</g>
+<line x1="40" y1="670.5" x2="212" y2="670.5" stroke="#344756"/>
+<line x1="660" y1="670.5" x2="916" y2="670.5" stroke="#344756"/>
+<g data-batch="16">
+<text x="40" y="695" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">16×4K (64K)</text>
+<g data-transport="NVLink">
+<rect x="228" y="676.5" width="347.26" height="8" fill="#54e2a5" rx="4" data-kind="bar"/>
+<text x="798" y="685.5" font-size="14" fill="#54e2a5" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">208.7</text>
+<text x="916" y="685.5" font-size="13" fill="#54e2a5" font-weight="600" text-anchor="end" data-metric="vs_nvlink">ref</text>
+</g>
+<g data-transport="HostRing">
+<rect x="228" y="695.5" width="314.429" height="8" fill="#75baff" rx="4" data-kind="bar"/>
+<text x="798" y="704.5" font-size="14" fill="#75baff" font-weight="700" text-anchor="end" data-metric="prefill_tok_s">189.0</text>
+<text x="916" y="704.5" font-size="13" fill="#75baff" font-weight="600" text-anchor="end" data-metric="vs_nvlink">-9.5%</text>
+</g>
+</g>
+<text x="40" y="742" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="start">Single: engine timing. Multi: full-overlap decode, total prompt ÷ admit time. 1K = 1,024 tokens. HostRing: same PC and bridge, P2P off.</text>
+<text x="40" y="760" font-size="12" fill="#b5c5d5" font-weight="400" text-anchor="start">37.8%–40.4% of routed experts in VRAM; the rest loaded from RAM at original quantization. External MTP; decode peaks at 8. Min free RAM: 14.04 GiB.</text>
+</svg>

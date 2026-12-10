@@ -15,6 +15,7 @@ namespace fnx {
 // a lane decoding in batched windows
 struct BatchLane {
     int lane = -1;
+    bool suffix_start = true;
     Sampling s;
     std::mt19937_64 rng;
     std::vector<int> ctx;      // every token so far; the last is the next window's first row (not in the engine yet)
@@ -39,7 +40,8 @@ struct BatchLane {
 class BatchDecoder {
 public:
     // K: the draft layer's chain length at most; lookup_k: lookup drafts at most (0: none); eos: tokens that end a reply
-    BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode);
+    BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode,
+                 std::shared_ptr<RollingSuffix> suffix = {});
     // the lanes' drafts cut until the window holds at most MAXT rows, from the lane with the most
     static void fit(const std::vector<BatchLane*>& lanes);
     struct Emitted {
@@ -60,6 +62,8 @@ private:
     int K_, LK_;
     std::vector<int> eos_;
     BatchDrafts mode_;
+    std::shared_ptr<RollingSuffix> suffix_;
+    bool shared_suffix_ = false;
     bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms

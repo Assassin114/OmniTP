@@ -9,6 +9,11 @@
 static int bad = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++bad; } } while (0)
 
+#ifdef _WIN32
+#define unsetenv(k) _putenv_s(k, "")
+#define setenv(k,v,o) _putenv_s(k,v)
+#endif
+
 int main() {
     using namespace fnx;
     int calls = 0;

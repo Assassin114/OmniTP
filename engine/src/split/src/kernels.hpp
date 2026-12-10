@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <string>
 
+#if FNX_CPU_COLD_BUILD
+#include "cpu_cold_moe.hpp"
+#endif
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -21,6 +24,11 @@ struct Job {
     int y[MAXT];        // activation rows (q8_1)
     int out[MAXT];      // output rows
 };
+
+#if FNX_CPU_COLD_BUILD
+void cold_moe_route(ColdBuffers,Job*,Job*,int*,const int*,int,int*,const void*,int,cudaStream_t);
+void cold_moe_join(ColdBuffers,float*,int,cudaStream_t);
+#endif
 
 // the prompt path's expert jobs: up to PF_JOB rows of one expert (64: four 16-token tiles per job; 128: eight, the expert's weight tile is then
 // dequantized once for twice the tokens; a build option, STRATA_SPLIT_PF_JOB)
@@ -49,6 +57,8 @@ void q8_untwin(const void* q8);
 void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, const void* y,
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
+void dense_quant_gemv(const DW& w, const void* y, float* out, int stride, int T, void* st);
+void dense_quant_f16(const DW& w, int first, int rows, void* dst, void* st);
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
@@ -66,6 +76,39 @@ int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs the
 // grid. cap > 0: at most cap blocks, as a card with that many SMs would run (kbench)
 int hc_prepare(float* scratch, int cap = 0);
 int hc1_rows();   // FNX_HC1: windows of up to this many rows take the read's one-barrier form (read once; throws if bad)
+constexpr bool q8s_imma_policy(int rows, int cols, int T, bool sm75_table) {
+    if (cols % 32 || T < 5 || T > MAXT) return false;
+    if (!sm75_table) return T >= 8;
+    if (rows >= 12000) return T >= (cols >= 2560 ? 5 : 10);
+    if (cols < 2560) return false;
+    if (rows >= 5000) return T >= 14;
+    if (cols >= 3072) return T >= 11;
+    return T >= 12;
+}
+
+struct HcPeer {
+    // Zero for packed shards. Replicas use the threshold and full up-weight stream stride.
+    int wide_min_t = 0;
+    int card = 0;
+    unsigned* tag = nullptr;
+    void *local_lo[2]{}, *peer_lo[2]{};
+    unsigned *local_flag_lo[2]{}, *peer_flag_lo[2]{};
+    unsigned *local_flag_up[2]{}, *peer_flag_up[2]{};
+    float* peer_mixed = nullptr;
+    void* peer_q8 = nullptr;
+    int8_t* peer_tq = nullptr;
+    float* peer_td = nullptr;
+    unsigned* bar = nullptr;
+};
+inline bool hc_tp2_window(const HcPeer& peer, int call, int tokens) {
+    return peer.tag && call >= 0 && tokens >= peer.wide_min_t;
+}
+size_t hc_tp2_scratch_floats(int T);
+size_t hc_tp2_mailbox_bytes(int T);
+void hc_peer_twin(HcPeer& peer);
+void hc_read_tp2(const HcPeer& peer, int call, float* R, const float* bo, const float* inj_prev, const float* w_norm,
+                 const Q8S& w_down, const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject,
+                 float* scratch, unsigned* err, int T, void* st, void* q8);
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
              const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
              int T, void* st, void* q8 = nullptr);
@@ -93,9 +136,16 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* y, int 
 // per-head counters in it are left at zero). For cutting a window back: snap [MAXT - 1][nv][HS][HS] gets the state
 // after each row but the last, hsnap [MAXT][3][ch] the history left by keeping only the first n rows (at n - 1)
 size_t gdn_scratch_floats(int nv);
+// Stable device addresses for a lane's live state and the window's snapshot
+// rows. Each pointer names storage for all recurrent layers of that row.
+struct GdnStateRows {
+    float* const* live = nullptr;
+    float* const* snapshots = nullptr;
+    size_t layer_offset = 0;
+};
 void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
               const float* nw, float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv,
-              const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+              const int* vmap, int T, float eps, void* st, float* y32 = nullptr, GdnStateRows state = {});
 // a batched window's T rows, one row each from a lane of its own: device arrays of row r's lane's state, conv history
 // (this layer's) and ctl. With row0: segments of several rows of one lane, indexed by segment, segment s's rows from
 // window row row0[s] (device), its snapshots (snap and hsnap as gdn_core's, this layer's) from that row on
@@ -106,6 +156,7 @@ struct GdnLanes {
     const int* row0 = nullptr;
     float* snap = nullptr;
     float* hsnap = nullptr;
+    GdnStateRows state;
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
@@ -152,7 +203,7 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
 #else
-constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
+constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;   // slots: NL / 4 attention layers + the draft layer
 #endif
 static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
@@ -161,11 +212,10 @@ bool kv_q8();
 __host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
 // halves of one layer's K (or V) rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
-    return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
-              : (size_t) kvp_rows(card) * NKVH * HD;
+    return kv_row_halves((size_t) kvp_rows(card) * NKVH * HD, q8);
 }
 inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
-inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
+inline size_t kvp_page(int card, bool q8, int slots = KVP_SLOTS) { return slots * kvp_slot(card, q8); }                            // halves
 inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
 inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
 struct KvPages {
@@ -209,21 +259,25 @@ __device__ __forceinline__ KvPages row_pages(KvPages g, const LaneRows& lr, int 
 // (-1: dense)
 int qsa_maxsel();
 int qsa_rows();
+size_t qsa_workspace_words(int max_pools);
 int qsa_ring_rows();
+constexpr int QSA_RAW_TAIL = 4, QSA_DECODE_ROWS = MAXT + QSA_RAW_TAIL;
 // the prompt path's rows per chunk, before any raw-key ring is allocated (the rings hold a chunk and a block back)
 void set_prompt_rows(int rows);
 // the indexer's per-row steps alone, for rows already projected (y): the query, the raw keys, the completed blocks
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, void* st);
+               float eps, Rope base, void* st, int ring_rows = QSA_DECODE_ROWS);
 // the scores and the selection of rows whose query is in q
+void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t* const* rings, uint16_t* pooled,
+                     const KvPages& g, float* q, LaneRows lr, int T, float eps, Rope base, const int* const* mropes, void* st);
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st);
+                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped);
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st);
+         Rope base, int card, void* st, unsigned* workspace);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {
@@ -261,6 +315,9 @@ void attn_prompt_merge(const float* own, const float* recv, const float* qg, flo
 // quantized to int8 (g.q8)
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st);
 // attn_prep (NQH, NKVH) and kv_append in one launch, the same values
+void attn_prep_append_lanes(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm,
+                            uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, LaneRows lr,
+                            float eps, Rope base, const int* const* mropes, void* st);
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                       const KvPages& g, int card, int T, const int* pos0, float eps, Rope base, void* st);
 // cnt[e] += how many of the n picks in topi are expert e (FNX_ROUTE_COUNT's tallies)
@@ -276,6 +333,8 @@ int kv_rows_per_card(int n_ctx);
 
 // per-layer token embedding block (layer 1)
 // hsnap [MAXT][9][D]: the history left by keeping only the first n rows (at n - 1), for cutting a window back
+void ple_post_lanes(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                    const float* conv, float* const* histories, int T, float eps, void* st);
 void ple_post(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
               const float* convw, float* hist, float* hsnap, int T, float eps, void* st, float* scratch);   // scratch: 2 T D floats, apart from key
 
@@ -292,7 +351,8 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr);
+                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr,
+                 bool wide_iq4 = false);
 // the same for jobs of up to MAXT rows each, njobs_cap of them at most (the prompt path's)
 void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
 // the same with BigJobs (njobs_cap of them at most)
@@ -308,6 +368,9 @@ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
                const int* njobs = nullptr);
+// Diagnostic planner. A null list counts jobs on the fully resident path.
+void moe_cache_count(int layer, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs,
+                     unsigned long long* stats);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
@@ -334,9 +397,8 @@ struct Ring {
     void* next_in;       // card (card + 1) % NCARD's
     void* next_ag;
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop sum reads each card's mailbox)
-    bool onehop = false;         // NCARD > 2 and fp16 words: one hop for a window's sum (k_ring_a2a), the ring's 2 (NCARD - 1) hops otherwise
-    // FNX_PEER (AMD, src/hip/peer.h): the one-hop sum pushed into the other cards' device memory instead of read from host mailboxes. pk: this card's mailbox
-    // [2 sets][NCARD sources][MAXT * N / 2] tagged words (fine-grained device memory); peer_pk[d]: card d's
+    bool onehop = false;         // one hop for fp16 window sums (k_ring_a2a)
+    // Peer push writes tagged FP16 pairs to the receiving card's device mailbox.
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
     bool peer = false;
@@ -388,7 +450,7 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
 struct CopyJob {
     void* dst;
     const void* src;
-    size_t bytes;
+    size_t bytes;   // zero exchanges two device float* entries (a GDN rollback)
 };
 void copy_many(const CopyJob* jobs, int n, void* st);
 
@@ -403,7 +465,11 @@ void penalize_row(float* row, int n, const int* pen, const float* par, void* st)
 // into out_v / out_i (logit descending, id ascending on ties, however many tie); err bit 16: a logit was NaN or inf
 // before the penalties
 constexpr int TOPK_N = 64;
+#if !FNX_HIP
+void topk_exchange(bool publish, int T, float* v, int* i, unsigned* err, float* pv, int* pi, unsigned* pe,
+                   unsigned* flag, const int* ctl, float* ov, int* oi, unsigned* oe, void* st);
+#endif
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
-                const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st);   // pen_par: per row repeat, freq, present
+                const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st, const unsigned* forward_err = nullptr);   // pen_par: per row repeat, freq, present
 
 }  // namespace fnx

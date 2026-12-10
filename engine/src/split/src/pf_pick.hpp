@@ -28,6 +28,40 @@ inline PfPick pf_pick(size_t free_min, size_t margin) {
     return kPfPicks[sizeof kPfPicks / sizeof kPfPicks[0] - 1];
 }
 
+// Qwen4 TP2 Q8_0, sm_75, 512K, baseline NVLink with both DMA shadows enabled.
+// FNX_PF_TIMING measurements rounded UP by one MiB. These are conservative at
+// lower contexts.
+inline constexpr PfPick kQ4PfPicks[] = {
+    {4096,4,1750}, {4096,2,1302}, {2048,4,747}, {2048,2,523},
+    {1024,4,390}, {1024,2,278}, {512,4,212}, {512,2,155}, {256,4,122}, {256,2,94}
+};
+inline PfPick pf_pick_q4(size_t free_min, size_t margin, size_t saved_bytes_per_row) {
+    PfPick last=kQ4PfPicks[sizeof kQ4PfPicks / sizeof kQ4PfPicks[0]-1];
+    for (PfPick p:kQ4PfPicks) {
+        const size_t original=p.mib<<20, saved=saved_bytes_per_row*(size_t)p.rows;
+        const size_t bytes=original>saved ? original-saved : 0;
+        p.mib=(bytes+((1ull<<20)-1))>>20;
+        last=p;
+        if (margin<=free_min && bytes<=free_min-margin) return p;
+    }
+    return last;
+}
+
+// Flash-Next Q2_0 TP2, sm_75 NVLink, int8 KV, 64K, Arena and MTP.
+// Round each FNX_PF_TIMING reading up by one MiB. The raw-key ring and
+// the two expert transfer stages are budgeted separately by Engine.
+inline constexpr PfPick kFnxPfPicks[] = {
+    {4096, 4, 1874}, {4096, 2, 1314}, {2048, 4, 874}, {2048, 2, 594},
+    {1024, 4, 454}, {1024, 2, 313}, {512, 4, 243}, {512, 2, 173},
+};
+
+inline PfPick pf_pick_fnx(size_t free_min, size_t margin) {
+    if (margin <= free_min)
+        for (const PfPick& p : kFnxPfPicks)
+            if ((p.mib << 20) <= free_min - margin) return p;
+    return kFnxPfPicks[sizeof kFnxPfPicks / sizeof kFnxPfPicks[0] - 1];
+}
+
 // the bytes the arena's pool will still take on a card: 0 without the arena or without an arena pool
 template <class EC>
 size_t pf_arena_unallocated(const EC& ec, bool arena) {

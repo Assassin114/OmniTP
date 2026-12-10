@@ -101,6 +101,9 @@ int main(int argc, char** argv) {
                 cudaMemcpy(d_we, we, row_a * nrows, cudaMemcpyHostToDevice);
                 cudaMemset(d_out, 0xFF, (size_t) nrows * ncols * 2);
                 switch (t.type) {
+                    case T_Q2_0: run<T_Q2_0>(d_we, row_a, nrows, ncols, d_out); break;
+                    case T_IQ2_XXS: run<T_IQ2_XXS>(d_we, row_a, nrows, ncols, d_out); break;
+                    case T_IQ2_XS: run<T_IQ2_XS>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_Q4_0: run<T_Q4_0>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_IQ4_NL: run<T_IQ4_NL>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_IQ4_XS: run<T_IQ4_XS>(d_we, row_a, nrows, ncols, d_out); break;
@@ -109,6 +112,7 @@ int main(int argc, char** argv) {
                     case T_IQ2_S: run<T_IQ2_S>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_Q4_K: run<T_Q4_K>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_Q5_K: run<T_Q5_K>(d_we, row_a, nrows, ncols, d_out); break;
+                    case T_Q6_K: run<T_Q6_K>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_Q5_1: run<T_Q5_1>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_Q8_0: run<T_Q8_0>(d_we, row_a, nrows, ncols, d_out); break;
                     default: std::printf("skip %s type %u\n", t.name.c_str(), t.type); cudaFree(d_we); cudaFree(d_out); continue;

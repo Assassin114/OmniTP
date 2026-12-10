@@ -5,9 +5,13 @@
 //   4 raise    a soft limit below the need and a hard limit above it is raised (child process)
 #include "../src/memlock.hpp"
 
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+static void munmap(void* p, size_t) { VirtualFree(p, 0, MEM_RELEASE); }
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -29,8 +33,13 @@ int fails = 0;
 constexpr size_t MiB = 1u << 20;
 
 uint8_t* map_pages(size_t n, uint8_t seed) {
+#ifdef _WIN32
+    void* p = VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) std::abort();
+#else
     void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) std::abort();
+#endif
     auto* b = (uint8_t*) p;
     for (size_t i = 0; i < n; ++i) b[i] = (uint8_t) (seed + i * 7);
     return b;
@@ -152,6 +161,7 @@ void test_fake() {
 }
 
 // runs `f` in a child (limits set there stay there); returns the child's exit code
+#ifndef _WIN32
 template <class F> int in_child(F f) {
     const pid_t pid = fork();
     if (pid == 0) _exit(f());
@@ -160,6 +170,7 @@ template <class F> int in_child(F f) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
+#endif
 // the sentences in the owner's wording of 11-11, at the real sizes
 void test_words() {
     const uint64_t G = 1ull << 30;
@@ -184,6 +195,7 @@ void test_words() {
     CHECK(lock_line(none, o).empty());
 }
 
+#ifndef _WIN32
 void test_real() {
     // the soft AND hard limit are lowered to 256 KiB: the soft limit cannot be raised, the real mlock refuses most of 10 MiB (a process with CAP_IPC_LOCK is not limited: then all locks)
     const int rc = in_child([] {
@@ -224,14 +236,19 @@ void test_raise() {
     CHECK(rc == 0 || rc == 77);
 }
 
+#endif
 }  // namespace
 
 int main() {
     test_plan();
     test_fake();
     test_words();
+#ifdef _WIN32
+    CHECK(read_lock_env(MiB).limit == 0);
+#else
     test_real();
     test_raise();
+#endif
     std::printf("%s\n", fails ? "memlock_test: FAILED" : "memlock_test: all passed");
     return fails ? 1 : 0;
 }

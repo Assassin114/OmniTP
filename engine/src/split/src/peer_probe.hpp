@@ -34,6 +34,8 @@ inline double peer_gbs(double us) { return PEER_PROBE_BYTES / (us * 1e3); }
 // n (n - 1) directed pairs; throws, or ends the process, as above
 std::vector<PeerRate> probe_peer_stores(const std::vector<int>& devs);
 
+void enable_and_probe_peers(const std::vector<int>& devs);
+
 // one line for the whole probe, then a warning for each slow pair, each line ready for stderr. ncard: the cards probed,
 // so a run that left a pair out is refused rather than reported as healthy
 inline std::vector<std::string> peer_report(const std::vector<PeerRate>& r, int ncard) {

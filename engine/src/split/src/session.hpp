@@ -11,12 +11,14 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "rolling_suffix.hpp"
 
 namespace fnx {
 
 struct Sampling {
     float temperature = 0.f;   // 0: greedy
     float top_p = 1.f, min_p = 0.f;
+    float spec_min_p = 0.f;
     int top_k = 0;             // 0: no cut
     float pen_repeat = 1.f, pen_freq = 0.f, pen_present = 0.f;
     int pen_last_n = 64;
@@ -32,7 +34,7 @@ const char* finish_name(Finish f);
 Engine::Penalties::Row penalty_row(const std::vector<int>& seq, const Sampling& s);
 bool penalizes(const Sampling& s);
 // throws std::runtime_error naming the first value out of range (the ranges Strata's sampler takes; a greedy request's
-// values other than the temperature are not used and not checked)
+// other sampler values are skipped, except the speculative cutoff)
 void check_sampling(const Sampling& s);
 int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling& s, std::mt19937_64& rng);
 // a row's distribution from its candidates (logit descending, token ascending on ties), as Strata's sampler makes it:
@@ -85,6 +87,7 @@ struct CachedConv {
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another
 struct ConvCache {
+    std::shared_ptr<RollingSuffix> suffix;
     std::vector<CachedConv> parked;
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
@@ -137,7 +140,7 @@ private:
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;
-    std::vector<int> lookup(const std::vector<int>& ctx, int d1) const;
+    void lookup(const std::vector<int>& ctx, int d1, std::vector<int>& drafts) const;
 };
 
 }  // namespace fnx
