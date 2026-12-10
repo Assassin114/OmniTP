@@ -1,0 +1,85 @@
+name: OmniTP CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+concurrency:
+  group: omnitp-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux / configs, scripts, charts, docs, launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check JSON configs (UTF-8 no BOM & valid JSON)
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          for path in sorted(Path('configs').glob('*.json')):
+              data = path.read_bytes()
+              assert not data.startswith(b'\xef\xbb\xbf'), f'{path}: unexpected UTF-8 BOM'
+              try:
+                  json.loads(data.decode('utf-8'))
+              except ValueError as error:
+                  raise ValueError(f'{path}: {error}') from error
+          PY
+      - name: Check Python and Bash syntax
+        run: |
+          python -m py_compile scripts/export_tokenizer.py scripts/serve_omnitp.py benchmarks/bench_concurrency.py tools/render_readme_charts.py terminal/serve/server.py terminal/strata_control/split_engine.py terminal/strata_control/drafting.py
+          bash -n scripts/build_omnitp.sh
+      - name: Verify charts reproducibility
+        run: |
+          python tools/render_readme_charts.py
+          git diff --exit-code -- docs/media/omnitp
+      - name: Check documentation links and anchors
+        run: python tools/check_links.py --anchors
+      - name: Build and test OmniTP launcher (CPU only)
+        run: |
+          cmake -S scripts/split_cmake -B "$RUNNER_TEMP/omnitp-launcher" -DOMNITP_LAUNCHER_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/omnitp-launcher" --parallel
+          ctest --test-dir "$RUNNER_TEMP/omnitp-launcher" --output-on-failure
+
+  windows:
+    name: Windows / PowerShell syntax & launcher
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check PowerShell scripts AST
+        shell: powershell
+        run: |
+          foreach ($path in 'scripts/build_omnitp.ps1', 'scripts/package_omnitp.ps1') {
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $path).Path, [ref]$null, [ref]$parseErrors)
+            if ($parseErrors) {
+              $parseErrors | Out-String | Write-Error
+              exit 1
+            }
+          }
+      - name: Build and test OmniTP launcher (MSVC, CPU only)
+        shell: powershell
+        run: |
+          cmake -S scripts/split_cmake -B "$env:RUNNER_TEMP\omnitp-launcher" -DOMNITP_LAUNCHER_ONLY=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build "$env:RUNNER_TEMP\omnitp-launcher" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir "$env:RUNNER_TEMP\omnitp-launcher" -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

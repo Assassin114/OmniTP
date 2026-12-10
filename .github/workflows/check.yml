@@ -4,58 +4,9 @@ name: Checks
 # typecheck / test / build.  No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
 # and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
 
+# The upstream Strata desktop and legacy terminal test suite is available for manual runs.
+# OmniTP automatic checks run in omnitp-ci.yml, backends.yml, and docs.yml.
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/check.yml
-      - tools/check
-      - requirements*.txt
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/bench/micro/**
-      - engine/third_party/**
-      - tests/**
-      - terminal/serve/**
-      - terminal/strata.py
-      - terminal/setup.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/tools/**
-      - tools/packaging/**
-      - tools/docker/**
-      - app/host/**
-      - app/desktop/**
-      - engine/metal/**
-      - engine/sycl/**
-  pull_request:
-    paths:
-      - .github/workflows/check.yml
-      - tools/check
-      - requirements*.txt
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/bench/micro/**
-      - engine/third_party/**
-      - tests/**
-      - terminal/serve/**
-      - terminal/strata.py
-      - terminal/setup.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/tools/**
-      - tools/packaging/**
-      - tools/docker/**
-      - app/host/**
-      - app/desktop/**
-      - engine/metal/**
-      - engine/sycl/**
   workflow_dispatch:
 
 permissions:
