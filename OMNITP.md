@@ -8,9 +8,10 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 
 ## 实测摘要
 
-测试机为 Windows 11、Ryzen 9 5950X、128 GiB DDR4、两张魔改 RTX 2080 Ti 22GB、PCIe 3.0 ×8、NVLink NV2 桥、驱动 621.14、CUDA 13.5.37。以下均为 `v0.1.0` 同一构建、每路生成 256 词元的实测，完整记录见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
+测试机为 Windows 11、Ryzen 9 5950X、128 GiB DDR4、两张魔改 RTX 2080 Ti 22GB、PCIe 3.0 ×8、NVLink NV2 桥、驱动 621.14、CUDA 13.5.37。原基准和并发矩阵每路生成 256 词元，4 × 256K 扩池实测每路生成 640 词元。完整记录见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
 
 - **Q4（`UD-IQ4_XS`）· 512K 配置 · MTP。** 单路生成从 8K 的 198.2 tok/s 降到 480K 的 129.4 tok/s；4 路各 120K 聚合 381.0 tok/s，每路平均 95.2 tok/s。全部路由专家和稠密计算层权重驻显存，量化格式不变；PLE 嵌入表按 Qwen4 架构留在主机内存。
+- **Q4（`UD-IQ4_XS`）· 4 × 256K → 640 · MTP。** NVLink / HostRing 的预填充为 3,000.9 / 2,776.5 tok/s，聚合解码为 319.6 / 289.2 tok/s，每路平均 79.9 / 72.3 tok/s。共享 KV 池扩至 1,144,704 / 1,170,624 槽位，全重叠 3.52 s / 3.73 s，每卡剩余 846 / 848 MiB，路由专家 100% 驻显存，KV 暂停均为 0 次。
 - **同机对照 llama.cpp `b13101`。** 同一 GGUF、都不开推测时，8K 预填充 4,000 对 2,981 tok/s（1.34×），8K 后生成 144.5 对 78.5 tok/s（1.84×），对比的是 llama.cpp 较快的 `layer` 模式。
 - **有 / 无 NVLink。** HostRing 构建（CMake `OMNITP_NVLINK_P2P=OFF`）禁用 NVLink，走主机锁页内存传输，在同一台机器上复测，未物理拆桥。[并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)覆盖 6 种模型与量化组合，逐项对照两种传输在 1、2、4、8、16 路下的表现，60 条用例全部通过。
 - **质量。** 491,520 词元长文正中间埋入的密钥，在单次实测中原样答出。`Q8_0` 在历史档案中另有 20/20 长文大海捞针命中。
@@ -21,7 +22,7 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 ## 工程结构
 
 1. **通信。** 双卡共同计算每一层。NVLink 在计算核内直写对端显存，HostRing 经锁页内存中转。
-2. **调度与显存。** 多路请求共用 CUDA Graph 和一个 KV 池。动态专家池可把冷专家槽位借给 KV；未挂载 MTP 时裁掉 MTP 专用 KV 槽位。
+2. **调度与显存。** 多路请求共用 CUDA Graph 和一个 KV 池。动态专家池可把冷专家槽位借给 KV；未挂载 MTP 时裁掉 MTP 专用 KV 槽位。`FNX_KV_EXPAND_RESERVE_MIB` 默认未设置，沿用初版的固定池分配。在 `FNX_ARENA=0` 下设置该变量后，以各卡预留指定 MiB 后可容纳的页数为准，按其中最小值扩充共享 KV 池。4 × 256K 实测预留 1,024 MiB。
 3. **计算。** QSA 稀疏注意力是 Qwen4 的原生结构，引擎只优化它的计算核。低比特专家直接读取打包权重，SM75 按窗口形状选用 INT8 Tensor Core。其他架构、Linux、多于双卡及 AMD HIP 的验证状态见[硬件表](README.md#硬件和平台验证)。
 
 构建入口为 [Windows 脚本](scripts/build_omnitp.ps1) 和 [Linux 脚本](scripts/build_omnitp.sh)，需要 CMake 3.25+（见 [scripts/split_cmake/CMakeLists.txt](scripts/split_cmake/CMakeLists.txt) 第 1 行），默认输出到仓库外的 `../OmniTP-build/`。现成启动配置在 [configs/](configs/)，模型路径按 `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir ./models` 的落盘位置填写。

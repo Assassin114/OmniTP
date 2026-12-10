@@ -662,6 +662,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     } else {
         prefill_stages();
     }
+    if (!m.arena && std::getenv("FNX_KV_EXPAND_RESERVE_MIB")) {
+        const long long reserve_mib = env_int("FNX_KV_EXPAND_RESERVE_MIB", 512);
+        if (reserve_mib < 0)
+            throw std::runtime_error("FNX_KV_EXPAND_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
+        const size_t reserve = (size_t) reserve_mib << 20;
+        int fit_pages = INT32_MAX;
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "cudaSetDevice");
+            size_t fr = 0, tot = 0;
+            ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+            const size_t page = cb_[c]->pg.page * sizeof(uint16_t);
+            const int fit = fr > reserve ? (int) ((fr - reserve) / page) : 0;
+            fit_pages = std::min(fit_pages, fit);
+        }
+        if (fit_pages > n_pages) {
+            std::fprintf(stderr, "fnx: kv expand: %d -> %d pages (%d -> %d positions, reserve %lld MiB)\n",
+                         n_pages, fit_pages, (n_pages - extra_pages) * KVP_POS, (fit_pages - extra_pages) * KVP_POS, reserve_mib);
+            n_pages = fit_pages;
+        }
+    }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf* b = cb_[c];
         ck(cudaSetDevice(b->dev), "cudaSetDevice");

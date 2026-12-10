@@ -11,11 +11,11 @@
 
 > 当前实测覆盖：Windows 11 · 双 RTX 2080 Ti 22GB（扩容版）。其他平台的状态见[硬件和平台验证](#硬件和平台验证)。
 
-OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。下面是同一台 Windows 11 机器上的 `v0.1.0` 实测，包含 [60/60 条通过的并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)和原有长文、同机对照。速度测试每路输出 256 词元。
+OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。下面是同一台 Windows 11 机器上的 `v0.1.0` 实测，包含 [60/60 条通过的并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)和原有长文、同机对照。其中 `4 × 256K` 使用 `--max-new 640` 与 `FNX_KV_EXPAND_RESERVE_MIB=1024` 扩池，其余速度测试每路输出 256 词元。
 
 <table>
 <tr>
-<td width="50%" valign="top"><h3>381.0 / 325.0 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 4 × 120K</b><br>MTP 聚合解码 · 全重叠窗口 0.70 s / 0.84 s（NVLink / HostRing）</td>
+<td width="50%" valign="top"><h3>381.0 / 325.0 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 4 × 120K（每路 95.2 / 81.2）</b><br>MTP 聚合解码 · 全重叠窗口 0.70 s / 0.84 s（NVLink / HostRing）</td>
 <td width="50%" valign="top"><h3>129.4 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 单路 480K</b><br>NVLink + MTP 解码 · 同配置大海捞针命中</td>
 </tr>
 <tr>
@@ -23,7 +23,8 @@ OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGU
 <td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K 池 · 16 × 8K</b><br>MTP 全重叠聚合解码 · NVLink / HostRing · 100% 路由专家驻显存</td>
 </tr>
 <tr>
-<td colspan="2" valign="top"><h3>1.84× / 2.52×</h3><b>Qwen4 Q4 · 同机对照 llama.cpp b13101 layer</b><br>单路 8K 后生成 256 词元 · OmniTP NVLink 无草稿 / MTP</td>
+<td width="50%" valign="top"><h3>319.6 / 289.2 tok/s</h3><b>Qwen4 Q4 · 4 × 256K（每路 79.9 / 72.3）</b><br>扩池 114 万+ 槽位 · MTP 聚合解码 · 全重叠窗口 3.52 s / 3.73 s（NVLink / HostRing）</td>
+<td width="50%" valign="top"><h3>1.84× / 2.52×</h3><b>Qwen4 Q4 · 同机对照 llama.cpp b13101 layer</b><br>单路 8K 后生成 256 词元 · OmniTP NVLink 无草稿 / MTP</td>
 </tr>
 </table>
 
@@ -58,7 +59,7 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 | 两种传输 | NVLink：`-Transport nvlink` 构建，卡间用 NVLink P2P 直写。HostRing：`-Transport hostring` 构建（CMake `OMNITP_NVLINK_P2P=OFF`），禁用 NVLink，走主机锁页内存传输。两者在同一台机器上测试，HostRing 未物理拆桥 |
 | 软件 | NVIDIA 驱动 621.14 · CUDA 13.5.37 · OmniTP `v0.1.0` 发布基线 |
 
-全套 60 项并发矩阵与原 5 组实测使用同一套 `v0.1.0` 引擎源码；全部实测二进制的 SHA-256 见 [v0.1.0 实测报告](docs/BENCHMARKS_V010_2080TI.md)。
+全套 60 项并发矩阵与原 5 组实测使用初版 `v0.1.0` 引擎源码；全部实测二进制的 SHA-256 见 [v0.1.0 实测报告](docs/BENCHMARKS_V010_2080TI.md)。
 
 - **传输。** 同机测试 NVLink（`OMNITP_NVLINK_P2P=ON`）和 HostRing（`OMNITP_NVLINK_P2P=OFF`）。HostRing 测试时桥仍在机上，由构建开关禁用 GPU 间 P2P。
 - **计时。** 固定的带标签合成文本，各路内容不同。单路取引擎自报的预填充和解码速度，多路预填充为总输入除以全部入场耗时，聚合解码只计全部请求同时解码的窗口。每个用例测一次。
@@ -82,7 +83,7 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 
 #### Qwen4 Q4 超长上下文
 
-512K 池，`UD-IQ4_XS`，MTP（`--spec 4`），每路输出 256 词元。每格为预填充 / 聚合解码（tok/s）。
+`UD-IQ4_XS`，MTP（`--spec 4`），单路上下文上限 512K。4 × 256K 使用扩池，每路输出 640 词元。其余用例使用 512K 池，每路输出 256 词元。每格为预填充 / 聚合解码（tok/s）。
 
 | 路数 × 每路输入 | NVLink | HostRing |
 | --- | ---: | ---: |
@@ -90,8 +91,11 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 | 1 × 256K | 3,073.1 / 146.7 | 未测 |
 | 1 × 480K | 2,406.7 / 129.4 | 未测 |
 | 4 × 120K | 3,521.5 / 381.0 | 3,268.8 / 325.0 |
+| 4 × 256K | 3,000.9 / 319.6 | 2,776.5 / 289.2 |
 
 4 × 120K 共读入 480K，全重叠窗口为 0.70 s / 0.84 s，每路平均为 95.2 / 81.2 tok/s（NVLink / HostRing）。
+
+4 × 256K 共读入 1,048,576 词元。NVLink / HostRing 的共享 KV 池分别扩到 1,144,704 / 1,170,624 槽位，全重叠窗口为 3.52 s / 3.73 s，每路平均为 79.9 / 72.3 tok/s，初始化 KV 池后每卡剩余 846 / 848 MiB。两种传输的路由专家均 100% 驻显存，KV 暂停均为 0 次。
 
 <a id="llama-cpp-compare"></a>
 
@@ -217,11 +221,12 @@ python scripts/export_tokenizer.py --gguf models/flash-next/Q2_0/Qwen3.8-Flash-N
 
 ### 复现实测
 
-先关掉服务，让两张卡空闲。把命令里的路径换成你自己的。以下是 Windows 上的两项主推用例。
+先关掉服务，让两张卡空闲。把命令里的路径换成你自己的。以下是 Windows 上的三项主推用例。
 
 ```powershell
 python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
 python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 262144 --max-new 640 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --env FNX_KV_EXPAND_RESERVE_MIB=1024 --timeout 900 --out results/q4-4x256k-nvlink.json
 ```
 
 以下是对应的 Linux 命令，尚未在 Linux 真机实测。
@@ -229,7 +234,10 @@ python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe -
 ```bash
 python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
 python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 262144 --max-new 640 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --env FNX_KV_EXPAND_RESERVE_MIB=1024 --timeout 900 --out results/q4-4x256k-nvlink.json
 ```
+
+复现 4 × 256K 的 HostRing 数据时，将 `OMNITP_TRANSPORT` 改为 `hostring`，并换一个输出 JSON 路径。
 
 这个脚本固定使用 INT8 KV 和 `--spec 4`。无草稿用例的引擎参数和 llama-bench 命令见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
 
@@ -256,7 +264,7 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 <a id="how-does-it-work"></a>
 
 <details>
-<summary>引擎原理与 15 个环境变量</summary>
+<summary>引擎原理与 16 个环境变量</summary>
 
 - **计算核。** 在 SM75 上，稠密投影按窗口形状选用 INT8 Tensor Core（IMMA）。QSA 稀疏注意力是模型原生结构，引擎在长窗口时用 Tensor Core 计算它，宽窗口时把 Hyper-Connection（HC）分到两张卡。低比特专家直接读取打包权重。
 - **通信与调度。** NVLink 在计算核内直写对端显存，HostRing 经锁页内存中转。多路请求共用 CUDA Graph，按实时耗时调节草稿窗口和调度。
@@ -265,6 +273,7 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `FNX_ARENA` | 1 | 动态专家池：冷专家槽位可借给 KV。设为 0 时关闭借位 |
+| `FNX_KV_EXPAND_RESERVE_MIB` | 未设置（关闭） | 在 `FNX_ARENA=0` 下，每张卡预留指定 MiB，再按可用显存自动扩充共享 KV 池 |
 | `FNX_EXPERT_RAM_GIB` | Qwen4 为 0 | 留在内存的冷专家预算（GiB）。设为 `off` 且 `FNX_ARENA=0` 时关闭专家缓存 |
 | `FNX_Q8S_IMMA_TABLE` | 1 | 按窗口形状选择 SM75 的 INT8 Tensor Core 计算核 |
 | `FNX_QSA_TC_DECODE` | 1 | 长窗口时用 Tensor Core 计算 QSA 稀疏注意力 |

@@ -11,11 +11,11 @@
 
 > Measured so far on: Windows 11 · dual RTX 2080 Ti 22GB (VRAM-modded). Other platforms: see [hardware and platform validation](#hardware-and-platform-validation).
 
-OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL. The `v0.1.0` results below come from one Windows 11 PC and cover the [concurrency matrix with 60/60 passing runs](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix), long prompts, and a same-PC comparison. Speed runs generate 256 tokens per request.
+OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL. The `v0.1.0` results below come from one Windows 11 PC and cover the [concurrency matrix with 60/60 passing runs](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix), long prompts, and a same-PC comparison. The `4 × 256K` run uses `--max-new 640` and expands the KV pool with `FNX_KV_EXPAND_RESERVE_MIB=1024`. All other speed runs generate 256 tokens per request.
 
 <table>
 <tr>
-<td width="50%" valign="top"><h3>381.0 / 325.0 tok/s</h3><b>Qwen4 Q4 · 512K pool · 4 × 120K</b><br>MTP aggregate decode · 0.70 s / 0.84 s of full overlap (NVLink / HostRing)</td>
+<td width="50%" valign="top"><h3>381.0 / 325.0 tok/s</h3><b>Qwen4 Q4 · 512K pool · 4 × 120K (95.2 / 81.2 per request)</b><br>MTP aggregate decode · 0.70 s / 0.84 s of full overlap (NVLink / HostRing)</td>
 <td width="50%" valign="top"><h3>129.4 tok/s</h3><b>Qwen4 Q4 · 512K pool · one 480K prompt</b><br>NVLink + MTP decode · exact needle recall in the same setup</td>
 </tr>
 <tr>
@@ -23,7 +23,8 @@ OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It r
 <td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K pool · 16 × 8K</b><br>MTP total decode in the full-overlap window · NVLink / HostRing · 100% of routed experts in VRAM</td>
 </tr>
 <tr>
-<td colspan="2" valign="top"><h3>1.84× / 2.52×</h3><b>Qwen4 Q4 · vs. llama.cpp b13101 layer on the same PC</b><br>One 8K prompt and 256 generated tokens · OmniTP NVLink with no drafting / with MTP</td>
+<td width="50%" valign="top"><h3>319.6 / 289.2 tok/s</h3><b>Qwen4 Q4 · 4 × 256K (79.9 / 72.3 per request)</b><br>Expanded KV pool with 1.14 million+ slots · MTP aggregate decode · 3.52 s / 3.73 s of full overlap (NVLink / HostRing)</td>
+<td width="50%" valign="top"><h3>1.84× / 2.52×</h3><b>Qwen4 Q4 · vs. llama.cpp b13101 layer on the same PC</b><br>One 8K prompt and 256 generated tokens · OmniTP NVLink with no drafting / with MTP</td>
 </tr>
 </table>
 
@@ -58,7 +59,7 @@ The author currently has just the PC listed below, with Windows 11, 128 GiB of R
 | Two transports | NVLink: `-Transport nvlink` build, in-kernel NVLink P2P writes. HostRing: `-Transport hostring` build (CMake `OMNITP_NVLINK_P2P=OFF`), NVLink disabled, HostRing pinned-memory transport. Both were measured on the same PC; the bridge was not removed for the HostRing runs |
 | Software | NVIDIA driver 621.14 · CUDA 13.5.37 · OmniTP `v0.1.0` release baseline |
 
-The 60-case concurrency matrix and the 5-group baseline share the exact same `v0.1.0` engine source; SHA-256 digests for all benchmark binaries are listed in [v0.1.0 benchmarks](docs/BENCHMARKS_V010_2080TI.md).
+The 60-case concurrency matrix and the original 5 benchmark groups use the initial `v0.1.0` engine source; SHA-256 digests for all benchmark binaries are listed in [v0.1.0 benchmarks](docs/BENCHMARKS_V010_2080TI.md).
 
 - **Transport.** NVLink (`OMNITP_NVLINK_P2P=ON`) and HostRing (`OMNITP_NVLINK_P2P=OFF`) were measured on the same PC. The bridge remained installed for HostRing, with GPU-to-GPU P2P disabled by the build.
 - **Timing.** Each request uses distinct, fixed tagged synthetic text. For one request, the engine reports prefill and decode rates. For multiple requests, prefill is total prompt tokens divided by time to admit all requests, and total decode counts only the window when all requests decode together. Each case ran once.
@@ -82,7 +83,7 @@ Throughput is listed as NVLink / HostRing.
 
 #### Qwen4 Q4 long context
 
-512K pool, `UD-IQ4_XS`, MTP (`--spec 4`), and 256 generated tokens per request. Cells show prefill / total decode (tok/s).
+`UD-IQ4_XS`, MTP (`--spec 4`), and a 512K context limit per request. The 4 × 256K run uses an expanded pool and generates 640 tokens per request. The other runs use a 512K pool and generate 256 tokens per request. Cells show prefill / total decode (tok/s).
 
 | Requests × prompt | NVLink | HostRing |
 | --- | ---: | ---: |
@@ -90,8 +91,11 @@ Throughput is listed as NVLink / HostRing.
 | 1 × 256K | 3,073.1 / 146.7 | Not measured |
 | 1 × 480K | 2,406.7 / 129.4 | Not measured |
 | 4 × 120K | 3,521.5 / 381.0 | 3,268.8 / 325.0 |
+| 4 × 256K | 3,000.9 / 319.6 | 2,776.5 / 289.2 |
 
 The 4 × 120K run reads 480K prompt tokens in total. The full-overlap windows lasted 0.70 s / 0.84 s, with a mean of 95.2 / 81.2 tok/s per request (NVLink / HostRing).
+
+The 4 × 256K run reads 1,048,576 prompt tokens in total. With NVLink / HostRing, the shared KV pool grew to 1,144,704 / 1,170,624 slots, full overlap lasted 3.52 s / 3.73 s, and mean throughput was 79.9 / 72.3 tok/s per request. Each GPU had 846 / 848 MiB free after KV pool initialization. Both transports kept 100% of routed experts in VRAM and recorded zero KV pauses.
 
 <a id="llama-cpp-compare"></a>
 
@@ -217,11 +221,12 @@ python scripts/export_tokenizer.py --gguf models/flash-next/Q2_0/Qwen3.8-Flash-N
 
 ### Reproduce the benchmarks
 
-Stop the server first so both GPUs are idle. Replace the paths in the commands with yours. These are the two featured cases on Windows.
+Stop the server first so both GPUs are idle. Replace the paths in the commands with yours. These are the three featured cases on Windows.
 
 ```powershell
 python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
 python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+python benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp.exe --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 262144 --max-new 640 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --env FNX_KV_EXPAND_RESERVE_MIB=1024 --timeout 900 --out results/q4-4x256k-nvlink.json
 ```
 
 Here are the equivalent Linux commands. They have yet to be run on a Linux test machine.
@@ -229,7 +234,10 @@ Here are the equivalent Linux commands. They have yet to be run on a Linux test 
 ```bash
 python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 1 --prompt-len 491520 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --timeout 900 --out results/q4-1x480k.json
 python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 122880 --max-new 256 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --timeout 900 --out results/q4-4x120k.json
+python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --model models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mtp models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --batch 4 --prompt-len 262144 --max-new 640 --max-context 524288 --env OMNITP_TRANSPORT=nvlink --env FNX_ARENA=0 --env FNX_CONC_PASS_ROWS=0 --env FNX_CONC_DECODE_STEPS=1 --env FNX_ADMIT_INTERLEAVE=0 --env FNX_KV_EXPAND_RESERVE_MIB=1024 --timeout 900 --out results/q4-4x256k-nvlink.json
 ```
+
+For the 4 × 256K HostRing run, set `OMNITP_TRANSPORT=hostring` and use a different output JSON path.
 
 The harness always uses INT8 KV and `--spec 4`. The engine arguments for the no-drafting cases and the llama-bench command are in the [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md).
 
@@ -256,7 +264,7 @@ Please include six items in a community report:
 <a id="how-does-it-work"></a>
 
 <details>
-<summary>Engine design and 15 environment variables</summary>
+<summary>Engine internals and 16 environment variables</summary>
 
 - **Kernels.** On SM75, dense projections pick INT8 Tensor Core (IMMA) kernels by window shape. QSA sparse attention is part of the model; the engine computes it with Tensor Cores in long windows and splits Hyper-Connection (HC) work across both GPUs in wide windows. Low-bit expert kernels read packed weights directly.
 - **Transport and scheduling.** NVLink writes into the other GPU's memory from inside the kernel; HostRing relays through pinned RAM. Concurrent requests share CUDA Graphs, and live timings tune the draft window and scheduling.
@@ -265,6 +273,7 @@ Please include six items in a community report:
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
 | `FNX_ARENA` | 1 | Dynamic expert pool: cold-expert slots can be lent to the KV cache. 0 turns lending off |
+| `FNX_KV_EXPAND_RESERVE_MIB` | Unset (off) | With `FNX_ARENA=0`, expand the shared KV pool automatically while reserving the specified MiB on each GPU |
 | `FNX_EXPERT_RAM_GIB` | 0 for Qwen4 | RAM budget (GiB) for cold experts. `off` with `FNX_ARENA=0` turns the expert cache off |
 | `FNX_Q8S_IMMA_TABLE` | 1 | Selects SM75 INT8 Tensor Core kernels by window shape |
 | `FNX_QSA_TC_DECODE` | 1 | Computes QSA sparse attention with Tensor Cores in long windows |
