@@ -762,3 +762,13 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
+## OmniTP 模型加载设置（5）
+
+| 环境变量 | 默认值 | 可选值 | 作用 |
+|---|---|---|---|
+| `FNX_SINGLE_PASS_LOAD` | `1` | 0 / 1 | 一次算出专家池预算，确定分配后再用异步 DMA 上传。设为 0 恢复旧加载方式。 |
+| `FNX_PIN_SLAB_MIB` | `2048` | 0 或正整数（MiB） | 每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。 |
+| `FNX_HOST_Q8S_CONVERT` | `1` | 0 / 1 | 在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。 |
+| `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB） | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
+| `FNX_CONVERT_THREADS` | `auto` | auto / 0 / 1–256 | 并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。 |
+

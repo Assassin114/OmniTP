@@ -3,8 +3,12 @@
 // embeddings are copied. Two sums across the cards per layer.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -281,6 +285,97 @@ struct Mtp {
 };
 
 struct Store;
+struct HostPinArena;
+
+struct EvictPlan {
+    int extra = 0;                       // extra cold experts to move to RAM beyond initial FNX_EXPERT_RAM_GIB
+    std::vector<size_t> freed_bytes;     // exact bytes freed per card [ncard]
+    std::vector<int> pool_slots;         // resulting resident slot count per pool [n_pools]
+    bool met_with_margin = true;         // true if freed_bytes[c] >= hard_deficit[c] + safety_margin on every short card
+};
+
+// Exact single-pass eviction planner: walks cold resident experts in the same score order as expert_residency()
+// and accumulates each candidate's actual per-card pool_slot_bytes (respecting each pool's window floor).
+inline EvictPlan plan_single_pass_eviction(
+    int ncard, int n_pools, int nexp, int floor,
+    const int* pool_of_layer, int nl,
+    const std::vector<std::vector<size_t>>& card_slot_bytes,
+    const std::vector<std::vector<char>>& resident,
+    const std::vector<double>& score,
+    const std::vector<size_t>& hard_deficit,
+    size_t safety_margin = (256ull << 20)) {
+    if (ncard <= 0 || n_pools <= 0 || nl <= 0 || nexp <= 0)
+        throw std::runtime_error("plan_single_pass_eviction: invalid geometry");
+    std::vector<int> left((size_t) n_pools, 0);
+    for (int l = 0; l < nl; ++l) {
+        const int p = pool_of_layer[l];
+        if (p < 0 || p >= n_pools) throw std::runtime_error("plan_single_pass_eviction: invalid pool index");
+        for (int e = 0; e < nexp; ++e)
+            if (resident[(size_t) l][(size_t) e]) ++left[(size_t) p];
+    }
+    for (int p = 0; p < n_pools; ++p)
+        if (left[(size_t) p] < floor)
+            throw std::runtime_error("expert residency: a size pool has fewer experts than a window needs");
+    bool any_short = false;
+    for (int c = 0; c < ncard; ++c)
+        if (hard_deficit[(size_t) c] > 0) any_short = true;
+    if (!any_short) return EvictPlan{0, std::vector<size_t>((size_t) ncard, 0), std::move(left), true};
+
+    std::vector<size_t> target((size_t) ncard, 0);
+    for (int c = 0; c < ncard; ++c) {
+        const size_t hd = hard_deficit[(size_t) c];
+        if (hd > 0) target[(size_t) c] = hd > SIZE_MAX - safety_margin ? SIZE_MAX : hd + safety_margin;
+    }
+    std::vector<int> order((size_t) nl * nexp);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
+
+    std::vector<size_t> freed((size_t) ncard, 0);
+    auto met = [&](const std::vector<size_t>& req) {
+        for (int c = 0; c < ncard; ++c)
+            if (freed[(size_t) c] < req[(size_t) c]) return false;
+        return true;
+    };
+    int extra = 0;
+    for (int idx : order) {
+        if (met(target)) break;
+        const int l = idx / nexp, e = idx % nexp, p = pool_of_layer[l];
+        if (!resident[(size_t) l][(size_t) e]) continue;
+        if (left[(size_t) p] <= floor) continue;
+        --left[(size_t) p];
+        ++extra;
+        for (int c = 0; c < ncard; ++c)
+            freed[(size_t) c] += card_slot_bytes[(size_t) c][(size_t) p];
+    }
+    if (!met(hard_deficit))
+        throw std::runtime_error("FNX_ARENA: VRAM still short even after moving cold experts down to the window floor");
+    const bool ok_margin = met(target);
+    return EvictPlan{extra, std::move(freed), std::move(left), ok_margin};
+}
+
+inline size_t add_expert_bytes(size_t a, size_t b) {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
+// Moving experts out can increase both prefill stages. Rebuild only host tables
+// until the current placement fits the original free-memory snapshot.
+template<class Replan, class Pending, class Evict>
+int settle_expert_budget(int& ram_extra, int ncard, const size_t* card_free, const size_t* card_base_need,
+                         const std::function<size_t(int)>& stage_bytes_fn, Replan replan, Pending pending, Evict evict) {
+    std::vector<size_t> deficit((size_t) ncard);
+    for (int iter = 0; iter < 8; ++iter) {
+        replan();
+        for (int c = 0; c < ncard; ++c) {
+            const size_t need = add_expert_bytes(pending(c), add_expert_bytes(card_base_need[c], stage_bytes_fn(c)));
+            deficit[c] = need > card_free[c] ? need - card_free[c] : 0;
+        }
+        const EvictPlan ev = evict(deficit, (iter ? 64ull : 256ull) << 20);
+        if (!ev.extra) return iter + 1;
+        ram_extra += ev.extra;
+    }
+    throw std::runtime_error("FNX_ARENA: expert and stage budget did not converge in 8 rounds");
+}
+
 // How a Model loads: PLAIN (bin/sfnx, fnx_run: everything its own); HOLD (the lab's holder, tools/fnx_hold.cpp: the
 // weights into the Store's shared memory, every routed expert to a host copy, none placed); ATTACH (a lab worker,
 // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
@@ -289,8 +384,13 @@ enum class Load { PLAIN, HOLD, ATTACH };
 bool hc_tp2_enabled();
 struct Model {
     mutable std::weak_ptr<const int> mtp_layout_token;
+    std::shared_ptr<HostPinArena> pin_arena_;   // RAII page-locked host slabs (freed with the Model)
     double auto_ram_gib = -1;  // initial budget, retained across ram_extra retries
     bool hc_tp2 = false;
+    bool single_pass_load = true;
+    bool experts_placed_ = false;
+    bool residency_ready_ = false;
+    int planned_ram_extra_ = -1;
     Gguf g;
     std::vector<CardW> cards;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host
@@ -314,7 +414,12 @@ struct Model {
     std::vector<double> score;           // [NL * NEXP]
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
-    void choose_residency();
+    void choose_residency(bool log = true);
+    bool experts_placed() const { return experts_placed_; }
+    size_t unplaced_non_arena_bytes(int card) const;
+    void plan_experts();
+    void place_experts_single_pass(const size_t* card_free, const size_t* card_base_need,
+                                   const std::function<size_t(int)>& stage_bytes_fn);
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
     // largest pool left to the engine). free_experts gives that back, so new settings can place them again
     void place_experts();

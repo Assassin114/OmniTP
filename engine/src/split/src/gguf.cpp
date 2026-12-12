@@ -122,13 +122,38 @@ int64_t read_int(Cur& c, uint32_t t) {
 }
 }  // namespace
 
-// Threads for the load-time conversion: STRATA_CONVERT_THREADS (1 = the single-threaded loop), else the machine's threads up to 8 (each holds one tensor as
-// floats, 2 GB for the embedding table), never more than there are tensors to convert.
-static int convert_threads(int jobs) {
-    int n = 0;
-    if (const char* v = std::getenv("STRATA_CONVERT_THREADS")) n = std::atoi(v);
-    if (n <= 0) n = (int) std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
-    return std::max(1, std::min(n, jobs));
+// Threads for the load-time conversion:
+// - FNX_CONVERT_THREADS=auto (default): up to 32 hardware threads (16-32 on modern many-core CPUs, now safe with 64 KiB L1 chunking);
+// - FNX_CONVERT_THREADS=0: legacy path capped at 8 threads with whole-tensor job scheduling;
+// - FNX_CONVERT_THREADS=N (1..256): explicit thread count;
+// - STRATA_CONVERT_THREADS: honoured when FNX_CONVERT_THREADS is unset.
+struct ConvertConcurrency {
+    int threads = 1;
+    bool legacy = false;
+};
+
+static ConvertConcurrency convert_concurrency(int jobs) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* fnx_v = std::getenv("FNX_CONVERT_THREADS")) {
+        if (std::strcmp(fnx_v, "auto") == 0) {
+            const int cap = (int) std::min(32u, hw);
+            return {std::max(1, std::min(cap, jobs)), false};
+        }
+        long long n = 0;
+        if (!parse_whole(fnx_v, n) || n < 0 || n > 256)
+            throw std::runtime_error(std::string("FNX_CONVERT_THREADS: want 'auto', 0, or 1..256, got '") + fnx_v + "'");
+        if (n == 0) {
+            const int cap = (int) std::min(8u, hw);
+            return {std::max(1, std::min(cap, jobs)), true};
+        }
+        return {std::max(1, std::min((int) n, jobs)), false};
+    }
+    if (const char* v = std::getenv("STRATA_CONVERT_THREADS")) {
+        const int n = std::atoi(v);
+        if (n > 0) return {std::max(1, std::min(n, jobs)), false};
+    }
+    const int cap = (int) std::min(32u, hw);
+    return {std::max(1, std::min(cap, jobs)), false};
 }
 
 Gguf::Gguf(const std::string& first) : Gguf(first, true) {}
@@ -258,6 +283,7 @@ void Gguf::convert_small_tensors(bool native_q2_down) {
         uint32_t want;   // the type to convert to
         bool repack;     // use Q4_0 for IQ1_M and down slices that cut a Q2_0 block
         std::vector<uint8_t>* out;
+        size_t n_elems = 0;
     };
     std::vector<Job> jobs;
     for (auto& kv : tensors_) {
@@ -265,42 +291,121 @@ void Gguf::convert_small_tensors(bool native_q2_down) {
         const uint32_t want = wanted_type(t);
         if (repack_routed(t, want)) {
             owned_.emplace_back();
-            jobs.push_back({&t, 0, true, &owned_.back()});
+            jobs.push_back({&t, 0, true, &owned_.back(), 0});
             continue;
         }
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
-        jobs.push_back({&t, want, false, &owned_.back()});
+        jobs.push_back({&t, want, false, &owned_.back(), 0});
     }
-    const int n_threads = convert_threads((int) jobs.size());
-    std::atomic<size_t> next{0};
-    std::exception_ptr failed;
-    std::mutex failed_mu;
-    auto work = [&] {
-        for (;;) {
-            const size_t i = next.fetch_add(1);
-            if (i >= jobs.size()) return;
-            try {
-                const Job& j = jobs[i];
-                if (!j.repack) conv::convert(*j.t, j.want, *j.out);
-                else if (j.t->type == T_Q2_0) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
-                else conv::repack_small_iq_to_q4_0(*j.t, T_IQ1_M, *j.out);
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(failed_mu);
-                if (!failed) failed = std::current_exception();
-                next.store(jobs.size());   // the others stop at their next tensor
-                return;
+    const size_t chunk_bytes = conv::convert_chunk_bytes();
+    const ConvertConcurrency probe_cc = convert_concurrency(std::max((int) jobs.size(), 256));
+    if (probe_cc.legacy || probe_cc.threads <= 1 || chunk_bytes == 0) {
+        const int n_threads = convert_concurrency((int) jobs.size()).threads;
+        std::atomic<size_t> next{0};
+        std::exception_ptr failed;
+        std::mutex failed_mu;
+        auto work = [&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= jobs.size()) return;
+                try {
+                    const Job& j = jobs[i];
+                    if (!j.repack) conv::convert(*j.t, j.want, *j.out);
+                    else if (j.t->type == T_Q2_0) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
+                    else conv::repack_small_iq_to_q4_0(*j.t, T_IQ1_M, *j.out);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(failed_mu);
+                    if (!failed) failed = std::current_exception();
+                    next.store(jobs.size());   // the others stop at their next tensor
+                    return;
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            work();
+        } else {
+            std::vector<std::thread> pool;
+            for (int k = 0; k < n_threads; ++k) pool.emplace_back(work);
+            for (std::thread& th : pool) th.join();
+        }
+        if (failed) std::rethrow_exception(failed);
+    } else {
+        // Pre-validate shapes and split multi-megabyte matrices (token_embd.weight, output.weight) into row slices so 16-32 threads stay saturated.
+        struct Task {
+            size_t job_idx;
+            size_t elem_off;
+            size_t elem_count;
+            bool whole;
+        };
+        std::vector<Task> tasks;
+        constexpr size_t SLICE_TARGET_ELEMS = 1ull << 20;   // ~1M elements per parallel slice on giant matrices
+        for (size_t idx = 0; idx < jobs.size(); ++idx) {
+            Job& j = jobs[idx];
+            if (j.repack) {
+                tasks.push_back({idx, 0, 0, true});
+                continue;
+            }
+            size_t out_bytes = 0;
+            j.n_elems = conv::validate_convert_size(*j.t, j.want, out_bytes);
+            j.out->resize(out_bytes);
+            const TypeInfo from = type_info(j.t->type);
+            const size_t gran = std::max<size_t>(from.block, j.want == T_Q8_0 ? 32u : 1u);
+            const size_t row_elems = (size_t) j.t->ne[0];
+            if (j.n_elems > SLICE_TARGET_ELEMS * 2 && row_elems >= gran && row_elems % gran == 0) {
+                const size_t total_rows = j.n_elems / row_elems;
+                const size_t rows_per_slice = std::max<size_t>(1, SLICE_TARGET_ELEMS / row_elems);
+                for (size_t r = 0; r < total_rows; r += rows_per_slice) {
+                    const size_t nr = std::min(rows_per_slice, total_rows - r);
+                    tasks.push_back({idx, r * row_elems, nr * row_elems, false});
+                }
+            } else {
+                tasks.push_back({idx, 0, j.n_elems, false});
             }
         }
-    };
-    if (n_threads <= 1) {
-        work();
-    } else {
-        std::vector<std::thread> pool;
-        for (int k = 0; k < n_threads; ++k) pool.emplace_back(work);
-        for (std::thread& th : pool) th.join();
+        const int n_threads = convert_concurrency((int) tasks.size()).threads;
+        std::atomic<size_t> next{0};
+        std::exception_ptr failed;
+        std::mutex failed_mu;
+        auto work = [&] {
+            for (;;) {
+                const size_t ti = next.fetch_add(1);
+                if (ti >= tasks.size()) return;
+                try {
+                    const Task& tk = tasks[ti];
+                    Job& j = jobs[tk.job_idx];
+                    if (tk.whole) {
+                        if (j.t->type == T_Q2_0) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
+                        else conv::repack_small_iq_to_q4_0(*j.t, T_IQ1_M, *j.out);
+                    } else {
+                        conv::convert_elements(j.t->type, j.t->data, j.want, j.out->data(),
+                                               tk.elem_off, tk.elem_count, (size_t) j.t->ne[0], chunk_bytes);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(failed_mu);
+                    if (!failed) failed = std::current_exception();
+                    next.store(tasks.size());
+                    return;
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            work();
+        } else {
+            std::vector<std::thread> pool;
+            for (int k = 0; k < n_threads; ++k) pool.emplace_back(work);
+            for (std::thread& th : pool) th.join();
+        }
+        if (failed) std::rethrow_exception(failed);
+        for (Job& j : jobs) {
+            if (j.repack) continue;
+            j.t->type = j.want;
+            j.t->data = j.out->data();
+            j.t->nbytes = j.out->size();
+            j.t->shard = -1;
+            j.t->offset = 0;
+        }
     }
-    if (failed) std::rethrow_exception(failed);
     converted_ = (int) jobs.size();
     std::fprintf(stderr, "gguf: %d tensors converted at load (dense Q8_0/F32 and routed Q4_0 repacks)\n", converted_);
 }

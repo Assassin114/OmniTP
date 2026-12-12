@@ -608,6 +608,17 @@ def render_page(entries):
         for e in q4:
             out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
         out.append("")
+    omnitp = [e for e in launch_settings() if e.get("family") == "omnitp"]
+    if omnitp:
+        out += [
+            f"## OmniTP 模型加载设置（{len(omnitp)}）",
+            "",
+            "| 环境变量 | 默认值 | 可选值 | 作用 |",
+            "|---|---|---|---|",
+        ]
+        for e in omnitp:
+            out.append(f"| `{e['name']}` | `{e['default']}` | {e['values']} | {e['note']} |")
+        out.append("")
     out.append("")
     return "\n".join(out)
 

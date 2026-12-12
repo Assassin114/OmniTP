@@ -16,7 +16,29 @@
 #include <string>
 #include <vector>
 
+#include "env.hpp"
 #include "gguf.hpp"
+
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(_MSC_VER)
+#define FNX_CONV_X86_SIMD 1
+#define FNX_CONV_AVX2_TARGET
+#include <immintrin.h>
+#include <intrin.h>
+#elif !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+#define FNX_CONV_X86_SIMD 1
+#define FNX_CONV_AVX2_TARGET __attribute__((target("avx2,f16c")))
+#include <immintrin.h>
+#elif defined(__AVX2__) && defined(__F16C__)
+#define FNX_CONV_X86_SIMD 1
+#define FNX_CONV_AVX2_TARGET
+#include <immintrin.h>
+#else
+#define FNX_CONV_X86_SIMD 0
+#endif
+#else
+#define FNX_CONV_X86_SIMD 0
+#endif
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "../../../include/strata/quant/strata-quant-common.h"
@@ -116,7 +138,7 @@ inline void dequant_iq1_m(const uint8_t* src, float* y) {
 }
 
 // n values (a whole number of blocks) of `type` at `src`, as floats; throws on a type it has no reader for
-inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
+inline void dequantize_scalar(uint32_t type, const uint8_t* src, size_t n, float* y) {
     switch (type) {
     case T_F32: std::memcpy(y, src, n * 4); return;
     case T_F16:
@@ -342,7 +364,7 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
 }
 
 // Q8_0 as ggml's quantize_row_q8_0_ref: per 32 values d = amax / 127 (stored as f16), q = round(x / d)
-inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
+inline void quantize_q8_0_scalar(const float* x, size_t n, uint8_t* dst) {
     for (size_t b = 0; b < n / 32; ++b) {
         float amax = 0.f;
         for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(x[b * 32 + j]));
@@ -351,6 +373,203 @@ inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
         std::memcpy(dst + b * 34, &dh, 2);
         for (int j = 0; j < 32; ++j) dst[b * 34 + 2 + j] = (uint8_t) (int8_t) std::lround(x[b * 32 + j] * id);
     }
+}
+
+inline bool has_avx2_f16c() {
+#if FNX_CONV_X86_SIMD
+    static const bool ok = []() {
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        __cpuid(info, 1);
+        const bool osxsave = (info[2] & (1 << 27)) != 0;
+        const bool avx     = (info[2] & (1 << 28)) != 0;
+        const bool f16c    = (info[2] & (1 << 29)) != 0;
+        if (!osxsave || !avx || !f16c) return false;
+        if ((_xgetbv(0) & 0x6) != 0x6) return false;
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+#else
+        return true;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+#if FNX_CONV_X86_SIMD
+FNX_CONV_AVX2_TARGET inline void dequant_f16_avx2(const uint8_t* src, size_t n, float* y) {
+    size_t i = 0;
+    const __m128i exp_mask = _mm_set1_epi16(0x7c00);
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h, exp_mask), exp_mask)) == 0) {
+            _mm256_storeu_ps(y + i, _mm256_cvtph_ps(h));
+        } else {
+            for (size_t k = 0; k < 8; ++k) {
+                uint16_t hk;
+                std::memcpy(&hk, src + 2 * (i + k), 2);
+                y[i + k] = h2f(hk);
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        uint16_t hk;
+        std::memcpy(&hk, src + 2 * i, 2);
+        y[i] = h2f(hk);
+    }
+}
+
+FNX_CONV_AVX2_TARGET inline void dequant_bf16_avx2(const uint8_t* src, size_t n, float* y) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i));
+        const __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b8), 16);
+        _mm256_storeu_ps(y + i, _mm256_castsi256_ps(u32));
+    }
+    for (; i < n; ++i) {
+        uint16_t hk;
+        std::memcpy(&hk, src + 2 * i, 2);
+        y[i] = bf2f(hk);
+    }
+}
+
+FNX_CONV_AVX2_TARGET inline void dequant_q8_0_avx2(const uint8_t* src, size_t n, float* y) {
+    for (size_t b = 0; b < n / 32; ++b) {
+        const uint8_t* p = src + b * 34;
+        uint16_t dh;
+        std::memcpy(&dh, p, 2);
+        const float d = h2f(dh);
+        const __m256 vd = _mm256_set1_ps(d);
+        for (int g = 0; g < 4; ++g) {
+            const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 2 + g * 8));
+            const __m256 fq = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+            _mm256_storeu_ps(y + b * 32 + g * 8, _mm256_mul_ps(vd, fq));
+        }
+    }
+}
+
+FNX_CONV_AVX2_TARGET inline void dequant_q4_0_avx2(const uint8_t* src, size_t n, float* y) {
+    const __m128i low_mask = _mm_set1_epi8(0x0F);
+    const __m128i sub8 = _mm_set1_epi8(8);
+    for (size_t b = 0; b < n / 32; ++b) {
+        const uint8_t* p = src + b * 18;
+        uint16_t dh;
+        std::memcpy(&dh, p, 2);
+        const float d = h2f(dh);
+        const __m256 vd = _mm256_set1_ps(d);
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
+        const __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, low_mask), sub8);
+        const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), low_mask), sub8);
+        _mm256_storeu_ps(y + b * 32 + 0,  _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+        _mm256_storeu_ps(y + b * 32 + 8,  _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))));
+        _mm256_storeu_ps(y + b * 32 + 16, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+        _mm256_storeu_ps(y + b * 32 + 24, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))));
+    }
+}
+
+FNX_CONV_AVX2_TARGET inline __m256i lround_avx2(__m256 v) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 half_pos = _mm256_set1_ps(0.5f);
+    const __m256 half_neg = _mm256_set1_ps(-0.5f);
+    __m256i r = _mm256_cvtps_epi32(v);
+    const __m256 diff = _mm256_sub_ps(v, _mm256_cvtepi32_ps(r));
+    // Match std::lround (ties away from zero) bit-for-bit across all floats, including 0.49999997f and +/-0.5f.
+    const __m256 pos_tie = _mm256_and_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ), _mm256_cmp_ps(diff, half_pos, _CMP_EQ_OQ));
+    const __m256 neg_tie = _mm256_and_ps(_mm256_cmp_ps(v, zero, _CMP_LT_OQ), _mm256_cmp_ps(diff, half_neg, _CMP_EQ_OQ));
+    r = _mm256_sub_epi32(r, _mm256_castps_si256(pos_tie));
+    r = _mm256_add_epi32(r, _mm256_castps_si256(neg_tie));
+    return r;
+}
+
+FNX_CONV_AVX2_TARGET inline void quantize_q8_0_avx2(const float* x, size_t n, uint8_t* dst) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (size_t b = 0; b < n / 32; ++b) {
+        const float* bx = x + b * 32;
+        const __m256 v0 = _mm256_loadu_ps(bx);
+        const __m256 v1 = _mm256_loadu_ps(bx + 8);
+        const __m256 v2 = _mm256_loadu_ps(bx + 16);
+        const __m256 v3 = _mm256_loadu_ps(bx + 24);
+        const __m256 a0 = _mm256_andnot_ps(sign_mask, v0);
+        const __m256 a1 = _mm256_andnot_ps(sign_mask, v1);
+        const __m256 a2 = _mm256_andnot_ps(sign_mask, v2);
+        const __m256 a3 = _mm256_andnot_ps(sign_mask, v3);
+        const __m256 asum = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        if (_mm256_movemask_ps(_mm256_cmp_ps(asum, asum, _CMP_UNORD_Q)) != 0) {
+            quantize_q8_0_scalar(bx, 32, dst + b * 34);
+            continue;
+        }
+        const __m256 m = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        const float amax = _mm_cvtss_f32(m128);
+        if (!std::isfinite(amax)) {
+            quantize_q8_0_scalar(bx, 32, dst + b * 34);
+            continue;
+        }
+        const float d = amax / 127.0f, id = d != 0.f ? 1.0f / d : 0.f;
+        const uint16_t dh = f2h(d);
+        uint8_t* out = dst + b * 34;
+        std::memcpy(out, &dh, 2);
+        if (id == 0.f) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2), _mm256_setzero_si256());
+            continue;
+        }
+        const __m256 vid = _mm256_set1_ps(id);
+        const __m256i r0 = lround_avx2(_mm256_mul_ps(v0, vid));
+        const __m256i r1 = lround_avx2(_mm256_mul_ps(v1, vid));
+        const __m256i r2 = lround_avx2(_mm256_mul_ps(v2, vid));
+        const __m256i r3 = lround_avx2(_mm256_mul_ps(v3, vid));
+        const __m256i p01 = _mm256_packs_epi32(r0, r1);
+        const __m256i p23 = _mm256_packs_epi32(r2, r3);
+        const __m256i p = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2), p);
+    }
+}
+#endif  // FNX_CONV_X86_SIMD
+
+inline void dequantize_ex(uint32_t type, const uint8_t* src, size_t n, float* y, bool simd) {
+#if FNX_CONV_X86_SIMD
+    if (simd && has_avx2_f16c()) {
+        switch (type) {
+        case T_F16:  dequant_f16_avx2(src, n, y);  return;
+        case T_BF16: dequant_bf16_avx2(src, n, y); return;
+        case T_Q8_0: dequant_q8_0_avx2(src, n, y); return;
+        case T_Q4_0: dequant_q4_0_avx2(src, n, y); return;
+        default: break;
+        }
+    }
+#else
+    (void) simd;
+#endif
+    dequantize_scalar(type, src, n, y);
+}
+
+inline void quantize_q8_0_ex(const float* x, size_t n, uint8_t* dst, bool simd) {
+#if FNX_CONV_X86_SIMD
+    if (simd && has_avx2_f16c()) {
+        quantize_q8_0_avx2(x, n, dst);
+        return;
+    }
+#else
+    (void) simd;
+#endif
+    quantize_q8_0_scalar(x, n, dst);
+}
+
+inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
+    dequantize_ex(type, src, n, y, true);
+}
+
+inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
+    quantize_q8_0_ex(x, n, dst, true);
 }
 
 inline std::vector<uint8_t> draft_head_rows(const Tensor& t, const std::vector<int>& rows) {
@@ -388,29 +607,143 @@ inline uint32_t wanted_type(const std::string& name) {
     return 0xFFFFFFFFu;
 }
 
-// `t` converted to `target` (Q8_0 or F32) into `out`; the Tensor then points at `out`
-inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
+// Chunk bytes for L1-resident streaming conversion: FNX_CONVERT_CHUNK_KIB=64 by default; 0 falls back to whole-tensor scalar path.
+inline size_t convert_chunk_bytes() {
+    const long long kib = env_int("FNX_CONVERT_CHUNK_KIB", 64);
+    if (kib < 0) throw std::runtime_error("FNX_CONVERT_CHUNK_KIB: want KiB >= 0, got " + std::to_string(kib));
+    return (size_t) kib * 1024;
+}
+
+inline size_t validate_convert_size(const Tensor& t, uint32_t target, size_t& out_bytes) {
     size_t n = 1;
     for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
     const TypeInfo from = type_info(t.type);
     if (n % (size_t) from.block) throw std::runtime_error(t.name + ": not a whole number of blocks");
     if (target == T_Q8_0 && t.ne[0] % 32) throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
-    std::vector<float> f(n);
-    dequantize(t.type, t.data, n, f.data());
-    if (target == T_F32) {
-        out.resize(n * 4);
-        std::memcpy(out.data(), f.data(), n * 4);
-    } else if (target == T_Q8_0) {
-        out.resize(n / 32 * 34);
-        quantize_q8_0(f.data(), n, out.data());
-    } else {
-        throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+    if (target == T_F32) out_bytes = n * 4;
+    else if (target == T_Q8_0) out_bytes = n / 32 * 34;
+    else throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+    return n;
+}
+
+// Convert element sub-range [elem_off, elem_off + elem_count) of `src_data` into `dst_data` at the matching target offset.
+// `elem_off` and `elem_count` must be multiples of max(from.block, target == T_Q8_0 ? 32 : 1).
+inline void convert_elements(uint32_t src_type, const uint8_t* src_data, uint32_t target, uint8_t* dst_data,
+                             size_t elem_off, size_t elem_count, size_t row_elems, size_t chunk_bytes) {
+    if (elem_count == 0) return;
+    const TypeInfo from = type_info(src_type);
+    const size_t to_block = target == T_Q8_0 ? 32u : 1u;
+    const size_t gran = (std::max)((size_t) from.block, to_block);
+    const bool simd = chunk_bytes > 0;
+    if (!simd) {
+        std::vector<float> f(elem_count);
+        const uint8_t* sp = src_data + (elem_off / (size_t) from.block) * (size_t) from.bytes;
+        dequantize_ex(src_type, sp, elem_count, f.data(), false);
+        if (target == T_F32) {
+            std::memcpy(dst_data + elem_off * 4, f.data(), elem_count * 4);
+        } else {
+            quantize_q8_0_ex(f.data(), elem_count, dst_data + (elem_off / 32) * 34, false);
+        }
+        return;
     }
+    const size_t max_floats = (std::max)(gran, chunk_bytes / sizeof(float));
+    size_t step = gran;
+    if (row_elems >= gran && row_elems % gran == 0 && row_elems <= max_floats) {
+        step = (max_floats / row_elems) * row_elems;
+    } else {
+        step = (max_floats / gran) * gran;
+    }
+    step = (std::min)(step, elem_count);
+    if (target == T_F32) {
+        for (size_t pos = 0; pos < elem_count; pos += step) {
+            const size_t cur = (std::min)(step, elem_count - pos);
+            const uint8_t* sp = src_data + ((elem_off + pos) / (size_t) from.block) * (size_t) from.bytes;
+            float* dp = reinterpret_cast<float*>(dst_data + (elem_off + pos) * 4);
+            dequantize_ex(src_type, sp, cur, dp, true);
+        }
+        return;
+    }
+    std::vector<float> f(step);
+    for (size_t pos = 0; pos < elem_count; pos += step) {
+        const size_t cur = (std::min)(step, elem_count - pos);
+        const uint8_t* sp = src_data + ((elem_off + pos) / (size_t) from.block) * (size_t) from.bytes;
+        uint8_t* dp = dst_data + ((elem_off + pos) / 32) * 34;
+        dequantize_ex(src_type, sp, cur, f.data(), true);
+        quantize_q8_0_ex(f.data(), cur, dp, true);
+    }
+}
+
+// `t` converted to `target` (Q8_0 or F32) into `out`; the Tensor then points at `out`
+inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
+    size_t out_bytes = 0;
+    const size_t n = validate_convert_size(t, target, out_bytes);
+    const size_t chunk_bytes = convert_chunk_bytes();
+    out.resize(out_bytes);
+    convert_elements(t.type, t.data, target, out.data(), 0, n, (size_t) t.ne[0], chunk_bytes);
     t.type = target;
     t.data = out.data();
     t.nbytes = out.size();
     t.shard = -1;   // not in a GGUF file any more: readers that stage from the file by offset must take the bytes at t.data
     t.offset = 0;
+}
+
+// Host-side direct Q8_0 -> Q8S layout splitters (separating 32-byte int8 quants and 2-byte f16 scales without intermediate 34-byte buffers).
+inline void q8s_split_blocks(const uint8_t* src, size_t nblk, int8_t* q_dst, uint16_t* d_dst) {
+    for (size_t b = 0; b < nblk; ++b) {
+        const uint8_t* blk = src + b * 34;
+        std::memcpy(d_dst + b, blk, 2);
+        std::memcpy(q_dst + b * 32, blk + 2, 32);
+    }
+}
+
+inline const uint8_t* checked_row_of(const Tensor& t, int r, size_t row_bytes) {
+    if (r < 0 || r >= t.nrows())
+        throw std::runtime_error(t.name + ": row " + std::to_string(r) + " asked for, it has " + std::to_string(t.nrows()));
+    return t.data + (size_t) r * row_bytes;
+}
+
+inline void q8s_pack_rows(const Tensor& t, const std::vector<int>& rows, int8_t* q_dst, uint16_t* d_dst) {
+    if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8s_pack_rows needs Q8_0");
+    const size_t rb = t.row_bytes(), rblk = rb / 34;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const uint8_t* row = checked_row_of(t, rows[i], rb);
+        q8s_split_blocks(row, rblk, q_dst + i * rblk * 32, d_dst + i * rblk);
+    }
+}
+
+inline void q8s_pack_rows2(const Tensor& t1, const std::vector<int>& r1,
+                           const Tensor& t2, const std::vector<int>& r2,
+                           int8_t* q_dst, uint16_t* d_dst) {
+    if (t1.type != T_Q8_0 || t2.type != T_Q8_0 || t1.ne[0] != t2.ne[0])
+        throw std::runtime_error(t1.name + " and " + t2.name + " do not stack as Q8_0");
+    const size_t rblk = t1.row_bytes() / 34;
+    q8s_pack_rows(t1, r1, q_dst, d_dst);
+    q8s_pack_rows(t2, r2, q_dst + r1.size() * rblk * 32, d_dst + r1.size() * rblk);
+}
+
+inline void q8s_pack_cols(const Tensor& t, const std::vector<int>& selected_blocks, int8_t* q_dst, uint16_t* d_dst) {
+    if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8s_pack_cols needs Q8_0");
+    const size_t src_row = t.row_bytes(), n_out = (size_t) t.ne[1], rblk = selected_blocks.size();
+    for (int b : selected_blocks)
+        if (b < 0 || (size_t) (b + 1) * 34 > src_row)
+            throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / 34));
+    // Collapse contiguous runs of blocks so common slices (range(a, b) or per-head block runs) stream linearly.
+    struct Run { size_t src_blk, count; };
+    std::vector<Run> runs;
+    for (int b : selected_blocks) {
+        if (!runs.empty() && runs.back().src_blk + runs.back().count == (size_t) b) ++runs.back().count;
+        else runs.push_back(Run{(size_t) b, 1});
+    }
+    for (size_t r = 0; r < n_out; ++r) {
+        const uint8_t* row = t.data + r * src_row;
+        int8_t* qr = q_dst + r * rblk * 32;
+        uint16_t* dr = d_dst + r * rblk;
+        size_t off = 0;
+        for (const Run& run : runs) {
+            q8s_split_blocks(row + run.src_blk * 34, run.count, qr + off * 32, dr + off);
+            off += run.count;
+        }
+    }
 }
 
 // Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two

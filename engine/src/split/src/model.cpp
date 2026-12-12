@@ -4,6 +4,7 @@
 #include "expert_residency.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
+#include "tensor_convert.hpp"
 
 #include "store.hpp"
 #if FNX_HIP
@@ -31,6 +32,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -43,6 +45,110 @@
 #include <thread>
 
 namespace fnx {
+
+struct HostPinArena {
+    struct Slab {
+        uint8_t* hp = nullptr;
+        char* dp = nullptr;
+        size_t size = 0;
+        size_t used = 0;
+    };
+    struct Card {
+        int dev = 0;
+        size_t slab_unit = 0;
+        std::deque<size_t> planned_sizes;
+        std::vector<Slab> slabs;
+        std::vector<void*> raw;
+    };
+    std::vector<Card> cards;
+    HostPinArena(int ncard, size_t unit) : cards((size_t) ncard) {
+        for (int c = 0; c < ncard; ++c) {
+            cards[(size_t) c].dev = c;
+            cards[(size_t) c].slab_unit = unit;
+        }
+    }
+    ~HostPinArena() {
+        for (Card& card : cards) {
+            for (Slab& s : card.slabs)
+                if (s.hp) cudaFreeHost(s.hp);
+            for (void* p : card.raw)
+                if (p) cudaFreeHost(p);
+        }
+    }
+    static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
+    void add_slab(int c, size_t bytes) {
+        Card& card = cards[(size_t) c];
+        void* hp = nullptr;
+        const cudaError_t err = cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        if (err != cudaSuccess)
+            throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB page-locked host slab on card " +
+                                     std::to_string(c) + ": " + cudaGetErrorString(err));
+        void* dp = nullptr;
+        const cudaError_t derr = cudaHostGetDevicePointer(&dp, hp, 0);
+        if (derr != cudaSuccess) {
+            cudaFreeHost(hp);
+            throw std::runtime_error(std::string("place: mapped slab pointer: ") + cudaGetErrorString(derr));
+        }
+        card.slabs.push_back(Slab{(uint8_t*) hp, (char*) dp, bytes, 0});
+    }
+    // Plan in load_card order. Pinning the entire plan here would evict unread GGUF pages on Windows.
+    void plan_card(int c, int dev, const std::vector<size_t>& reqs) {
+        Card& card = cards[(size_t) c];
+        card.dev = dev;
+        card.planned_sizes.clear();
+        if (card.slab_unit == 0 || reqs.empty()) return;
+        size_t cur = 0;
+        for (size_t raw_b : reqs) {
+            const size_t b = align256(raw_b);
+            if (cur <= card.slab_unit && b <= card.slab_unit - cur) {
+                cur += b;
+            } else {
+                if (cur > 0) card.planned_sizes.push_back(cur);
+                cur = b;
+            }
+        }
+        if (cur > 0) card.planned_sizes.push_back(cur);
+    }
+    uint8_t* take(int c, size_t bytes, char** dp_out) {
+        Card& card = cards[(size_t) c];
+        if (card.slab_unit == 0) {
+            void* hp = nullptr;
+            const cudaError_t err = cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+            if (err != cudaSuccess)
+                throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
+                                         cudaGetErrorString(err));
+            card.raw.push_back(hp);
+            void* dp = nullptr;
+            const cudaError_t derr = cudaHostGetDevicePointer(&dp, hp, 0);
+            if (derr != cudaSuccess)
+                throw std::runtime_error(std::string("place: mapped pointer: ") + cudaGetErrorString(derr));
+            if (dp_out) *dp_out = (char*) dp;
+            return (uint8_t*) hp;
+        }
+        const size_t need = align256(bytes);
+        for (Slab& s : card.slabs) {
+            if (need <= s.size - s.used) {
+                uint8_t* hp = s.hp + s.used;
+                if (dp_out) *dp_out = s.dp + s.used;
+                s.used += need;
+                return hp;
+            }
+        }
+        // Only this card's loader consumes its plan, after Stager has supplied the layer.
+        const cudaError_t se = cudaSetDevice(card.dev);
+        if (se != cudaSuccess)
+            throw std::runtime_error(std::string("cudaSetDevice for host slab: ") + cudaGetErrorString(se));
+        auto& plan = card.planned_sizes;
+        while (!plan.empty() && plan.front() < need) plan.pop_front();
+        add_slab(c, plan.empty() ? std::max(need, card.slab_unit) : plan.front());
+        if (!plan.empty()) plan.pop_front();
+        Slab& s = card.slabs.back();
+        uint8_t* hp = s.hp;
+        if (dp_out) *dp_out = s.dp;
+        s.used = need;
+        return hp;
+    }
+};
 
 bool hc_tp2_enabled() {
 #if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_27B && !FNX_HIP
@@ -271,18 +377,167 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     return gs;
 }
 
+struct PinnedStage {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    bool pinned = false;
+    std::vector<uint8_t> fallback;
+    ~PinnedStage() {
+        if (pinned && ptr) cudaFreeHost(ptr);
+    }
+    uint8_t* ensure(size_t need) {
+        if (need <= cap) return ptr;
+        if (pinned && ptr) {
+            cudaFreeHost(ptr);
+            ptr = nullptr;
+            pinned = false;
+        }
+        cap = std::max(need, cap ? cap * 2 : (size_t) (32ull << 20));
+        void* hp = nullptr;
+        if (cudaHostAlloc(&hp, cap, cudaHostAllocDefault) == cudaSuccess) {
+            ptr = (uint8_t*) hp;
+            pinned = true;
+            return ptr;
+        }
+        cudaGetLastError();
+        fallback.resize(cap);
+        ptr = fallback.data();
+        return ptr;
+    }
+};
+
+struct StreamGuard {
+    cudaStream_t st = nullptr;
+    ~StreamGuard() {
+        if (st) cudaStreamDestroy(st);
+    }
+};
+
+bool single_pass_load_enabled() {
+    const long long v = env_int("FNX_SINGLE_PASS_LOAD", 1);
+    if (v != 0 && v != 1)
+        throw std::runtime_error("FNX_SINGLE_PASS_LOAD: want 0 or 1, got " + std::to_string(v));
+    return v != 0;
+}
+
+size_t pin_slab_unit_bytes() {
+    const long long mib = env_int("FNX_PIN_SLAB_MIB", 2048);
+    if (mib < 0)
+        throw std::runtime_error("FNX_PIN_SLAB_MIB: want MiB >= 0, got " + std::to_string(mib));
+    return (size_t) mib << 20;
+}
+
+bool host_q8s_convert_enabled() {
+    const long long v = env_int("FNX_HOST_Q8S_CONVERT", 1);
+    if (v != 0 && v != 1)
+        throw std::runtime_error("FNX_HOST_Q8S_CONVERT: want 0 or 1, got " + std::to_string(v));
+    return v != 0;
+}
+
+void resolve_host_copy_ptr(const char* mapped_or_host, const char*& src_out, cudaMemcpyKind& kind_out) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, mapped_or_host) == cudaSuccess && attr.hostPointer) {
+        src_out = (const char*) attr.hostPointer;
+        kind_out = cudaMemcpyHostToDevice;
+        return;
+    }
+    cudaGetLastError();
+    src_out = mapped_or_host;
+    kind_out = cudaMemcpyDefault;
+}
+
+void plan_expert_cache(CardW& c, const std::vector<std::vector<char>>& res, const std::vector<double>* arena_score) {
+    ExpertCache& ec = c.ec;
+    ec = ExpertCache{};
+    ec.hot_protect = env_int("FNX_EC_HOT_PROTECT", 1) != 0;
+    std::vector<std::pair<size_t, size_t>> sizes;   // each pool's (gate|up, down) bytes
+    for (int l = 0; l < NL; ++l) {
+        const LayerW& L = c.L[(size_t) l];
+        if (L.gu_e_stride % 16 || L.down_e_stride % 16) throw std::runtime_error("expert cache: expert strides not in 16-byte units");
+        const std::pair<size_t, size_t> s{L.gu_e_stride, L.down_e_stride};
+        auto it = std::find(sizes.begin(), sizes.end(), s);
+        if (it == sizes.end()) {
+            if (sizes.size() == EC_POOLS) throw std::runtime_error("expert cache: more than " + std::to_string(EC_POOLS) + " expert sizes");
+            sizes.push_back(s);
+            it = sizes.end() - 1;
+        }
+        ec.pool_of[l] = (int) (it - sizes.begin());
+    }
+    ec.n_pools = (int) sizes.size();
+    if (arena_score) {   // the largest pool by bytes
+        size_t most = 0;
+        for (int p = 0; p < ec.n_pools; ++p) {
+            size_t b = 0;
+            for (int l = 0; l < NL; ++l) b += ec.pool_of[l] == p ? (size_t) NEXP * (sizes[(size_t) p].first + sizes[(size_t) p].second) : 0;
+            if (b > most) most = b, ec.arena_pool = p;
+        }
+    }
+    std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
+    for (int p = 0; p < ec.n_pools; ++p) {
+        ec.s0[p] = (int) owner.size();
+        for (int l = 0; l < NL; ++l)
+            if (ec.pool_of[l] == p)
+                for (int e = 0; e < NEXP; ++e)
+                    if (res[(size_t) l][(size_t) e]) owner.push_back(l * NEXP + e);
+        if (p == ec.arena_pool)
+            std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
+                             [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
+        for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
+        ec.n[p] = (int) owner.size() - ec.s0[p];
+        if (ec.n[p] < EXPERT_WINDOW_SLOTS)
+            throw std::runtime_error("expert cache: pool " + std::to_string(p) + " has " + std::to_string(ec.n[p]) + " slots, a window needs " +
+                                     std::to_string(EXPERT_WINDOW_SLOTS) + " (fewer experts in RAM)");
+        ec.dn_off[p] = sizes[(size_t) p].first;
+        ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
+    }
+    ec.n_slots = (int) owner.size();
+    ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
+    c.ec_owner0 = std::move(owner);
+    c.ec_slot0 = std::move(slot_of);
+}
+
 struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
-    template <typename T> T* put(const void* host, size_t bytes) {
+    HostPinArena* pin_arena = nullptr;
+    int card_idx = 0;
+    bool host_q8s = host_q8s_convert_enabled();
+    PinnedStage q8s_stage{};
+    template <typename T> T* alloc_dev(size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
         else ck(cudaMalloc(&d, bytes), "cudaMalloc");
         if (track) track->push_back(d);
-        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
         c.bytes += bytes;
         return (T*) d;
+    }
+    template <typename T> T* put(const void* host, size_t bytes) {
+        T* d = alloc_dev<T>(bytes);
+        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
+        return d;
+    }
+    template <typename T> T* put_async(const void* pinned_host, size_t bytes, cudaStream_t st) {
+        T* d = alloc_dev<T>(bytes);
+        const cudaMemcpyKind kind = q8s_stage.pinned ? cudaMemcpyHostToDevice : cudaMemcpyDefault;
+        ck(cudaMemcpyAsync(d, pinned_host, bytes, kind, st), "async upload");
+        return d;
+    }
+    void stage_q8s_buffers(size_t nblk, int8_t*& q_out, uint16_t*& d_out) {
+        const size_t q_bytes = nblk * 32;
+        const size_t d_off = (q_bytes + 15) & ~(size_t) 15;
+        uint8_t* base = q8s_stage.ensure(d_off + nblk * 2);
+        q_out = reinterpret_cast<int8_t*>(base);
+        d_out = reinterpret_cast<uint16_t*>(base + d_off);
+    }
+    Q8S upload_staged_q8s(const int8_t* q_host, const uint16_t* d_host, size_t nblk) {
+        Q8S s;
+        const cudaMemcpyKind kind = q8s_stage.pinned ? cudaMemcpyHostToDevice : cudaMemcpyDefault;
+        s.q = alloc_dev<int8_t>(nblk * 32);
+        ck(cudaMemcpy(s.q, q_host, nblk * 32, kind), "upload q8s.q");
+        s.d = alloc_dev<uint16_t>(nblk * 2);
+        ck(cudaMemcpy(s.d, d_host, nblk * 2, kind), "upload q8s.d");
+        return s;
     }
     // a norm or small weight as the window reads it: exactly n floats (F32 as-is, F16/BF16 widened to F32).
     // A tensor of another width would feed garbage rows silently; the whole tensor must match.
@@ -311,112 +566,146 @@ struct Up {
         }
         throw std::runtime_error(t.name + " is not F32, F16 or BF16");
     }
-    // where a tensor's routed experts are assembled: with an ExpertCache (host_of) their mapped page-locked host copy,
-    // else tmp
-    uint8_t* expert_buf(size_t bytes, const char** host_of, std::vector<uint8_t>& tmp) {
+    struct ExpertBuf {
+        uint8_t* hp = nullptr;
+        char* dp = nullptr;
+    };
+    // where a tensor's routed experts are assembled: with an ExpertCache (host_of) their mapped page-locked host copy
+    // (sub-allocated from lazy slabs when FNX_PIN_SLAB_MIB > 0), else tmp
+    ExpertBuf expert_buf(size_t bytes, const char** host_of, std::vector<uint8_t>& tmp) {
         if (!host_of) {
             tmp.resize(bytes);
-            return tmp.data();
+            return {tmp.data(), nullptr};
+        }
+        if (store) {
+            void* hp = store->host(c.dev, bytes);
+            c.host_bytes += bytes;
+            return {(uint8_t*) hp, (char*) hp};
+        }
+        if (pin_arena) {
+            char* dp = nullptr;
+            uint8_t* hp = pin_arena->take(card_idx, bytes, &dp);
+            c.host_bytes += bytes;
+            return {hp, dp};
         }
         void* hp = nullptr;
-        const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        const cudaError_t err = cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
+        void* dp = nullptr;
+        ck(cudaHostGetDevicePointer(&dp, hp, 0), "place: mapped pointer");
         c.host_bytes += bytes;
-        return (uint8_t*) hp;
+        return {(uint8_t*) hp, (char*) dp};
     }
-    // routed experts (h from expert_buf: every expert's matrix, stride bytes apart): to VRAM at p, or with an
+    // routed experts (eb from expert_buf: every expert's matrix, stride bytes apart): to VRAM at p, or with an
     // ExpertCache each one's address in host_of (the layer's row of the card's host addresses)
-    void place(DW& w, const uint8_t* h, size_t bytes, size_t stride, const char** host_of) {
+    void place(DW& w, const ExpertBuf& eb, size_t bytes, size_t stride, const char** host_of) {
         if (!host_of) {
-            w.p = put<uint8_t>(h, bytes);
+            w.p = put<uint8_t>(eb.hp, bytes);
             return;
         }
-        void* dp = nullptr;
-        if (store) dp = (void*) h;   // the shared host memory has one address for the CPU and the cards
-        else ck(cudaHostGetDevicePointer(&dp, (void*) h, 0), "place: mapped pointer");
-        for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = (const char*) dp + e * stride;
+        for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = eb.dp + e * stride;
     }
     // the card's ExpertCache: a slot for each resident expert (res) in its size's pool, filled from its host copy; the
     // layers' tables. With arena_score (FNX_ARENA) the largest pool's slots go coldest first and are neither allocated
     // nor filled here: the engine puts them in its arena (Engine::arena_fill); until then its experts point at RAM
     void expert_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu, const std::vector<const char*>& hdn,
-                      const std::vector<double>* arena_score) {
+                      const std::vector<double>* arena_score, bool async_dma = true) {
+        plan_expert_cache(c, res, arena_score);
         ExpertCache& ec = c.ec;
-        ec.hot_protect = env_int("FNX_EC_HOT_PROTECT", 1) != 0;
-        std::vector<std::pair<size_t, size_t>> sizes;   // each pool's (gate|up, down) bytes
-        for (int l = 0; l < NL; ++l) {
-            const LayerW& L = c.L[(size_t) l];
-            if (L.gu_e_stride % 16 || L.down_e_stride % 16) throw std::runtime_error("expert cache: expert strides not in 16-byte units");
-            const std::pair<size_t, size_t> s{L.gu_e_stride, L.down_e_stride};
-            auto it = std::find(sizes.begin(), sizes.end(), s);
-            if (it == sizes.end()) {
-                if (sizes.size() == EC_POOLS) throw std::runtime_error("expert cache: more than " + std::to_string(EC_POOLS) + " expert sizes");
-                sizes.push_back(s);
-                it = sizes.end() - 1;
-            }
-            ec.pool_of[l] = (int) (it - sizes.begin());
-        }
-        ec.n_pools = (int) sizes.size();
-        if (arena_score) {   // the largest pool by bytes
-            size_t most = 0;
-            for (int p = 0; p < ec.n_pools; ++p) {
-                size_t b = 0;
-                for (int l = 0; l < NL; ++l) b += ec.pool_of[l] == p ? (size_t) NEXP * (sizes[(size_t) p].first + sizes[(size_t) p].second) : 0;
-                if (b > most) most = b, ec.arena_pool = p;
-            }
-        }
-        std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
         for (int p = 0; p < ec.n_pools; ++p) {
-            ec.s0[p] = (int) owner.size();
-            for (int l = 0; l < NL; ++l)
-                if (ec.pool_of[l] == p)
-                    for (int e = 0; e < NEXP; ++e)
-                        if (res[(size_t) l][(size_t) e]) owner.push_back(l * NEXP + e);
-            if (p == ec.arena_pool)
-                std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
-                                 [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
-            for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
-            ec.n[p] = (int) owner.size() - ec.s0[p];
-            if (ec.n[p] < EXPERT_WINDOW_SLOTS)
-                throw std::runtime_error("expert cache: pool " + std::to_string(p) + " has " + std::to_string(ec.n[p]) + " slots, a window needs " +
-                                         std::to_string(EXPERT_WINDOW_SLOTS) + " (fewer experts in RAM)");
-            ec.dn_off[p] = sizes[(size_t) p].first;
-            ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
             if (p == ec.arena_pool) continue;
             ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
             if (track) track->push_back(ec.pool[p]);
             c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
         }
-        ec.n_slots = (int) owner.size();
-        ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
         std::vector<const char*> epg(hgu), epd(hdn);
-        for (int s = 0; s < ec.n_slots; ++s) {
-            const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
-            if (p == ec.arena_pool) continue;
-            const LayerW& L = c.L[(size_t) (i / NEXP)];
-            char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
-            ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
-            ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
-            epg[(size_t) i] = at;
-            epd[(size_t) i] = at + ec.dn_off[p];
+        if (!async_dma) {
+            for (int s = 0; s < ec.n_slots; ++s) {
+                const int i = c.ec_owner0[(size_t) s], p = ec.pool_of[i / NEXP];
+                if (p == ec.arena_pool) continue;
+                const LayerW& L = c.L[(size_t) (i / NEXP)];
+                char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
+                ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
+                ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
+                epg[(size_t) i] = at;
+                epd[(size_t) i] = at + ec.dn_off[p];
+            }
+            ec.ep_gu = put<const char*>(epg.data(), epg.size() * sizeof(char*));
+            ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
+            ec.host_gu = put<const char*>(hgu.data(), hgu.size() * sizeof(char*));
+            ec.host_dn = put<const char*>(hdn.data(), hdn.size() * sizeof(char*));
+            c.ec_host_gu = hgu;
+            c.ec_host_dn = hdn;
+            ec.slot_of = put<int>(c.ec_slot0.data(), c.ec_slot0.size() * sizeof(int));
+            ec.owner = put<int>(c.ec_owner0.data(), c.ec_owner0.size() * sizeof(int));
+            const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
+            ec.ref = put<unsigned char>(ref.data(), ref.size());
+            ec.hand = put<int>(ec.s0, sizeof ec.s0);
+            const int none[EC_POOLS] = {};
+            ec.lent = put<int>(none, sizeof none);
+        } else {
+            StreamGuard sg;
+            ck(cudaStreamCreateWithFlags(&sg.st, cudaStreamNonBlocking), "expert cache: stream");
+            std::vector<const char*> cpu_gu(NL), cpu_dn(NL);
+            std::vector<cudaMemcpyKind> kind_gu(NL), kind_dn(NL);
+            for (int l = 0; l < NL; ++l) {
+                resolve_host_copy_ptr(hgu[(size_t) l * NEXP], cpu_gu[(size_t) l], kind_gu[(size_t) l]);
+                resolve_host_copy_ptr(hdn[(size_t) l * NEXP], cpu_dn[(size_t) l], kind_dn[(size_t) l]);
+            }
+            for (int s = 0; s < ec.n_slots; ++s) {
+                const int i = c.ec_owner0[(size_t) s], l = i / NEXP, e = i % NEXP, p = ec.pool_of[l];
+                if (p == ec.arena_pool) continue;
+                const LayerW& L = c.L[(size_t) l];
+                char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
+                ck(cudaMemcpyAsync(at, cpu_gu[(size_t) l] + (size_t) e * L.gu_e_stride, L.gu_e_stride, kind_gu[(size_t) l], sg.st),
+                   "expert cache: async fill");
+                ck(cudaMemcpyAsync(at + ec.dn_off[p], cpu_dn[(size_t) l] + (size_t) e * L.down_e_stride, L.down_e_stride, kind_dn[(size_t) l], sg.st),
+                   "expert cache: async fill");
+                epg[(size_t) i] = at;
+                epd[(size_t) i] = at + ec.dn_off[p];
+            }
+            c.ec_host_gu = hgu;
+            c.ec_host_dn = hdn;
+            // Pack all 9 metadata tables into the pinned stage buffer for batched async DMA upload on the same stream.
+            auto align16 = [](size_t x) { return (x + 15) & ~(size_t) 15; };
+            const size_t sz_ptr = epg.size() * sizeof(char*);
+            const size_t sz_slot = c.ec_slot0.size() * sizeof(int);
+            const size_t sz_own = c.ec_owner0.size() * sizeof(int);
+            const size_t sz_ref = (size_t) ec.n_slots;
+            const size_t sz_pools = sizeof ec.s0;
+            size_t off = 0;
+            const size_t o_epg = off; off += align16(sz_ptr);
+            const size_t o_epd = off; off += align16(sz_ptr);
+            const size_t o_hgu = off; off += align16(sz_ptr);
+            const size_t o_hdn = off; off += align16(sz_ptr);
+            const size_t o_slt = off; off += align16(sz_slot);
+            const size_t o_own = off; off += align16(sz_own);
+            const size_t o_ref = off; off += align16(sz_ref);
+            const size_t o_hnd = off; off += align16(sz_pools);
+            const size_t o_lnt = off; off += align16(sz_pools);
+            uint8_t* stg = q8s_stage.ensure(off);
+            std::memcpy(stg + o_epg, epg.data(), sz_ptr);
+            std::memcpy(stg + o_epd, epd.data(), sz_ptr);
+            std::memcpy(stg + o_hgu, hgu.data(), sz_ptr);
+            std::memcpy(stg + o_hdn, hdn.data(), sz_ptr);
+            std::memcpy(stg + o_slt, c.ec_slot0.data(), sz_slot);
+            std::memcpy(stg + o_own, c.ec_owner0.data(), sz_own);
+            if (sz_ref) std::memset(stg + o_ref, 0, sz_ref);
+            std::memcpy(stg + o_hnd, ec.s0, sz_pools);
+            std::memset(stg + o_lnt, 0, sz_pools);
+            ec.ep_gu = put_async<const char*>(stg + o_epg, sz_ptr, sg.st);
+            ec.ep_dn = put_async<const char*>(stg + o_epd, sz_ptr, sg.st);
+            ec.host_gu = put_async<const char*>(stg + o_hgu, sz_ptr, sg.st);
+            ec.host_dn = put_async<const char*>(stg + o_hdn, sz_ptr, sg.st);
+            ec.slot_of = put_async<int>(stg + o_slt, sz_slot, sg.st);
+            ec.owner = put_async<int>(stg + o_own, sz_own, sg.st);
+            ec.ref = put_async<unsigned char>(stg + o_ref, sz_ref, sg.st);
+            ec.hand = put_async<int>(stg + o_hnd, sz_pools, sg.st);
+            ec.lent = put_async<int>(stg + o_lnt, sz_pools, sg.st);
+            ck(cudaStreamSynchronize(sg.st), "expert cache: async sync");
         }
-        ec.ep_gu = put<const char*>(epg.data(), epg.size() * sizeof(char*));
-        ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
-        ec.host_gu = put<const char*>(hgu.data(), hgu.size() * sizeof(char*));
-        ec.host_dn = put<const char*>(hdn.data(), hdn.size() * sizeof(char*));
-        c.ec_host_gu = hgu;
-        c.ec_host_dn = hdn;
-        ec.slot_of = put<int>(slot_of.data(), slot_of.size() * sizeof(int));
-        c.ec_owner0 = owner;
-        c.ec_slot0 = slot_of;
-        ec.owner = put<int>(owner.data(), owner.size() * sizeof(int));
-        const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
-        ec.ref = put<unsigned char>(ref.data(), ref.size());
-        ec.hand = put<int>(ec.s0, sizeof ec.s0);   // each pool's hand at its first slot
-        const int none[EC_POOLS] = {};
-        ec.lent = put<int>(none, sizeof none);
         for (int l = 0; l < NL; ++l) {
             c.L[(size_t) l].gu_e.ep = ec.ep_gu + (size_t) l * NEXP;
             c.L[(size_t) l].down_e.ep = ec.ep_dn + (size_t) l * NEXP;
@@ -462,9 +751,9 @@ struct Up {
         }
         return put<uint16_t>(h.data(), h.size() * 2);
     }
-    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
+    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types, or Q8_0 already split on the host, stay as they are)
     DW dense(DW w) {
-        if (w.type != T_Q8_0) return w;
+        if (w.type != T_Q8_0 || w.s.q != nullptr) return w;
         const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
         std::vector<uint8_t> h(bytes);
         ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "dense: download");
@@ -506,10 +795,17 @@ struct Up {
     // a whole Q8_0 tensor as int8 values and f16 scales
     Q8S q8split(const Tensor& t) {
         if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
-        const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]), nblk = n / 32;
+        if (host_q8s) {
+            int8_t* q = nullptr;
+            uint16_t* d = nullptr;
+            stage_q8s_buffers(nblk, q, d);
+            conv::q8s_split_blocks(t.data, nblk, q, d);
+            return upload_staged_q8s(q, d, nblk);
+        }
         std::vector<int8_t> q(n);
-        std::vector<uint16_t> d(n / 32);
-        for (size_t b = 0; b < n / 32; ++b) {
+        std::vector<uint16_t> d(nblk);
+        for (size_t b = 0; b < nblk; ++b) {
             const uint8_t* blk = t.data + b * 34;
             std::memcpy(&d[b], blk, 2);
             std::memcpy(&q[b * 32], blk + 2, 32);
@@ -541,6 +837,15 @@ struct Up {
         w.n_in = (int) t.ne[0];
         w.n_out = (int) rows.size();
         w.row_bytes = t.row_bytes();
+        if (host_q8s && t.type == T_Q8_0) {
+            const size_t nblk = (rows.size() * w.row_bytes) / 34;
+            int8_t* q = nullptr;
+            uint16_t* d = nullptr;
+            stage_q8s_buffers(nblk, q, d);
+            conv::q8s_pack_rows(t, rows, q, d);
+            w.s = upload_staged_q8s(q, d, nblk);
+            return w;
+        }
         std::vector<uint8_t> h(rows.size() * w.row_bytes);
         for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
         w.p = put<uint8_t>(h.data(), h.size());
@@ -570,6 +875,15 @@ struct Up {
         w.n_in = (int) t1.ne[0];
         w.n_out = (int) (r1.size() + r2.size());
         w.row_bytes = t1.row_bytes();
+        if (host_q8s && t1.type == T_Q8_0) {
+            const size_t nblk = ((size_t) w.n_out * w.row_bytes) / 34;
+            int8_t* q = nullptr;
+            uint16_t* d = nullptr;
+            stage_q8s_buffers(nblk, q, d);
+            conv::q8s_pack_rows2(t1, r1, t2, r2, q, d);
+            w.s = upload_staged_q8s(q, d, nblk);
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         size_t o = 0;
         for (int r : r1) { std::memcpy(&h[o], row_of(t1, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
@@ -588,6 +902,19 @@ struct Up {
         w.n_in = (int) t1.ne[0];
         w.n_out = (int) (r1.size() + r2.size() + r3.size());
         w.row_bytes = t1.row_bytes();
+        if (host_q8s && t1.type == T_Q8_0) {
+            const size_t rblk = w.row_bytes / 34, nblk = (size_t) w.n_out * rblk;
+            int8_t* q = nullptr;
+            uint16_t* d = nullptr;
+            stage_q8s_buffers(nblk, q, d);
+            size_t off_rows = 0;
+            for (const auto& [t, rs] : {std::pair{&t1, &r1}, std::pair{&t2, &r2}, std::pair{&t3, &r3}}) {
+                conv::q8s_pack_rows(*t, *rs, q + off_rows * rblk * 32, d + off_rows * rblk);
+                off_rows += rs->size();
+            }
+            w.s = upload_staged_q8s(q, d, nblk);
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         size_t o = 0;
         for (const auto& [t, rs] : {std::pair{&t1, &r1}, std::pair{&t2, &r2}, std::pair{&t3, &r3}})
@@ -645,6 +972,15 @@ struct Up {
         for (int b : selected)
             if (b < 0 || (size_t) (b + 1) * ti.bytes > src_row)
                 throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / ti.bytes));
+        if (host_q8s && t.type == T_Q8_0) {
+            const size_t nblk = (size_t) w.n_out * selected.size();
+            int8_t* q = nullptr;
+            uint16_t* d = nullptr;
+            stage_q8s_buffers(nblk, q, d);
+            conv::q8s_pack_cols(t, selected, q, d);
+            w.s = upload_staged_q8s(q, d, nblk);
+            return w;
+        }
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         for (int r = 0; r < w.n_out; ++r)
             for (size_t b = 0; b < selected.size(); ++b)
@@ -686,12 +1022,13 @@ struct Up {
         const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t1.ne[2] * stride;
-        uint8_t* h = expert_buf(bytes, host_of, tmp);
+        const ExpertBuf eb = expert_buf(bytes, host_of, tmp);
+        uint8_t* h = eb.hp;
         for (int64_t e = 0; e < t1.ne[2]; ++e) {
             std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
             std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
         }
-        place(w, h, bytes, stride, host_of);
+        place(w, eb, bytes, stride, host_of);
         return w;
     }
     // f32 tensors' rows one after another
@@ -723,11 +1060,12 @@ struct Up {
                                      std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t.ne[2] * stride;
-        uint8_t* h = expert_buf(bytes, host_of, tmp);
+        const ExpertBuf eb = expert_buf(bytes, host_of, tmp);
+        uint8_t* h = eb.hp;
         for (int64_t e = 0; e < t.ne[2]; ++e)
             for (int r = 0; r < w.n_out; ++r)
                 std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+        place(w, eb, bytes, stride, host_of);
         return w;
     }
 };
@@ -829,10 +1167,10 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
-void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
+               Store* store, HostPinArena* pin_arena, bool host_experts, bool defer_experts) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
-    Up up{c, store};
+    Up up{c, store, nullptr, pin_arena, card_idx};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -868,7 +1206,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
 #if FNX_27B
-    (void) resident, (void) arena_score, (void) host_experts;
+    (void) resident, (void) arena_score, (void) host_experts, (void) defer_experts;
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks);
     return;
 #endif
@@ -967,10 +1305,16 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
-        const size_t before = c.bytes;
-        Up ue{c, store, &c.expert_mem};
-        ue.expert_cache(resident, hgu, hdn, arena_score);
-        c.expert_bytes = c.bytes - before;
+        if (defer_experts) {
+            c.ec_host_gu = std::move(hgu);
+            c.ec_host_dn = std::move(hdn);
+            plan_expert_cache(c, resident, arena_score);
+        } else {
+            const size_t before = c.bytes;
+            Up ue{c, store, &c.expert_mem};
+            ue.expert_cache(resident, hgu, hdn, arena_score, false);
+            c.expert_bytes = c.bytes - before;
+        }
     } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
 }
 
@@ -1657,16 +2001,51 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
     if (how != Load::PLAIN) throw std::runtime_error("27b: plain loads only (the lab's holder does not hold the 27B)");
 #endif
+    single_pass_load = single_pass_load_enabled();
     if (how == Load::ATTACH) {   // a lab worker: the holder's weights are mapped already; take its tables, place the experts
         if (!image) throw std::runtime_error("fnx: attaching needs the holder's image");
         if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
         restore(*image, *store);
-        place_experts();
+        choose_residency();
+        if (single_pass_load && arena && !resident.empty()) {
+            plan_experts();
+            experts_placed_ = false;
+        } else {
+            place_experts();
+        }
         return;
     }
     if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
 #if !FNX_27B
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
+#endif
+    const bool host_experts = !FNX_27B && (how == Load::HOLD || !resident.empty());
+    const bool defer_experts = !FNX_27B && how == Load::PLAIN && single_pass_load && arena && !resident.empty();
+#if !FNX_27B
+    if (how == Load::PLAIN && host_experts) {
+        const size_t slab_unit = pin_slab_unit_bytes();
+        pin_arena_ = std::make_shared<HostPinArena>(NCARD, slab_unit);
+        if (slab_unit > 0) {
+            // Size only. Each card pins one slab at a time as it consumes staged layers.
+            for (int c = 0; c < NCARD; ++c) {
+                const int ffs = cards[c].ff1 - cards[c].ff0;
+                std::vector<size_t> reqs;
+                reqs.reserve((size_t) 2 * NL);
+                for (int l = 0; l < NL; ++l) {
+                    const std::string b = "blk." + std::to_string(l) + ".";
+                    const Tensor& tg = g.t(b + "ffn_gate_exps.weight");
+                    const Tensor& td = g.t(b + "ffn_down_exps.weight");
+                    const TypeInfo ti_d = type_info(td.type);
+                    const size_t gu_stride = 2 * (size_t) ffs * tg.row_bytes();
+                    const size_t dn_row_bytes = (size_t) (ffs / ti_d.block) * ti_d.bytes;
+                    const size_t dn_stride = (size_t) td.ne[1] * dn_row_bytes;
+                    reqs.push_back((size_t) tg.ne[2] * gu_stride);
+                    reqs.push_back((size_t) td.ne[2] * dn_stride);
+                }
+                pin_arena_->plan_card(c, cards[c].dev, reqs);
+            }
+        }
+    }
 #endif
     const auto t0 = std::chrono::steady_clock::now();
     Stager st(g, stage_groups(g), NCARD);
@@ -1675,8 +2054,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                load_card(st, cards[c], c, resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+                          pin_arena_.get(), host_experts, defer_experts);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1685,6 +2064,18 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    if (pin_arena_) {
+        for (const auto& card : pin_arena_->cards) {
+            size_t allocated = 0, used = 0;
+            for (const auto& slab : card.slabs) {
+                allocated += slab.size;
+                used += slab.used;
+            }
+            std::fprintf(stderr, "fnx: expert pins on card %d: %zu raw, %zu slabs, %zu/%zu slab bytes used, %zu unconsumed\n",
+                         card.dev, card.raw.size(), card.slabs.size(), used, allocated, card.planned_sizes.size());
+        }
+    }
+    experts_placed_ = (how != Load::HOLD) && !defer_experts;
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
@@ -1693,7 +2084,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void Model::choose_residency() {
+void Model::choose_residency(bool log) {
     resident.clear();
     score.clear();
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
@@ -1774,16 +2165,19 @@ void Model::choose_residency() {
         const double want = ram_gib * (1ull << 30);
         auto plan = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
         resident = std::move(plan.resident);
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30),
-                     have_prof ? prof : "uniform",
-                     ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
-        if (env_flag("FNX_EXPERT_PLACEMENT_STATS")) {
+        if (log)
+            std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30),
+                         have_prof ? prof : "uniform",
+                         ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
+        if (log && env_flag("FNX_EXPERT_PLACEMENT_STATS")) {
             constexpr double gib = 1ull << 30;
             const double total = std::accumulate(bytes.begin(), bytes.end(), 0.0) * NEXP;
             std::fprintf(stderr, "fnx: expert placement: %.3f GiB resident, %.3f GiB RAM-only, %.3f GiB host backing\n",
                          (total - plan.moved) / gib, plan.moved / gib, total / gib);
         }
     }
+    residency_ready_ = true;
+    planned_ram_extra_ = ram_extra;
 }
 
 namespace {
@@ -1804,24 +2198,105 @@ void each_card(std::vector<CardW>& cards, F f) {
 }
 }  // namespace
 
+size_t Model::unplaced_non_arena_bytes(int card) const {
+    if (experts_placed_ || card < 0 || card >= (int) cards.size()) return 0;
+    const CardW& cw = cards[(size_t) card];
+    if (resident.empty()) {
+        size_t total = 0;
+        for (const LayerW& L : cw.L)
+            total += (size_t) NEXP * (L.gu_e_stride + L.down_e_stride) + (4ull << 20);
+        return total;
+    }
+    const ExpertCache& ec = cw.ec;
+    if (ec.n_slots <= 0) return 0;
+    constexpr size_t kDriverAlign = 2ull << 20;
+    auto align_up = [](size_t b, size_t a) { return (b + a - 1) / a * a; };
+    size_t bytes = 0;
+    for (int p = 0; p < ec.n_pools; ++p) {
+        if (p == ec.arena_pool || ec.pool[p] != nullptr) continue;
+        bytes += align_up((size_t) ec.n[p] * ec.slot_bytes[p], kDriverAlign) + kDriverAlign;
+    }
+    const size_t n_all = (size_t) NL * NEXP;
+    const size_t tables = 4 * n_all * sizeof(char*) + n_all * sizeof(int) +
+                          (size_t) ec.n_slots * (sizeof(int) + 1) + 2 * sizeof(ec.s0);
+    bytes += align_up(tables, kDriverAlign);
+    return bytes;
+}
+
+void Model::plan_experts() {
+    if (!residency_ready_ || planned_ram_extra_ != ram_extra) choose_residency();
+    for (CardW& c : cards) {
+        if (!resident.empty()) plan_expert_cache(c, resident, arena ? &score : nullptr);
+    }
+}
+
+void Model::place_experts_single_pass(const size_t* card_free, const size_t* card_base_need,
+                                      const std::function<size_t(int)>& stage_bytes_fn) {
+    // Pool geometry is fixed by the layers; only the slot counts change.
+    const int n_pools = cards[0].ec.n_pools;
+    std::vector<std::vector<size_t>> slot_bytes(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        const auto& ec = cards[c].ec;
+        slot_bytes[c].assign(ec.slot_bytes, ec.slot_bytes + n_pools);
+    }
+    const int before = ram_extra;
+    const int rounds = settle_expert_budget(ram_extra, NCARD, card_free, card_base_need, stage_bytes_fn,
+        [&] {
+            if (planned_ram_extra_ != ram_extra) choose_residency(false);
+            plan_experts();
+        },
+        [&](int c) {
+            const auto& ec = cards[c].ec;
+            const int p = ec.arena_pool;
+            return add_expert_bytes((size_t) ec.n[p] * ec.slot_bytes[p], unplaced_non_arena_bytes(c));
+        },
+        [&](const std::vector<size_t>& deficit, size_t margin) {
+            return plan_single_pass_eviction(NCARD, n_pools, NEXP, EXPERT_WINDOW_SLOTS, cards[0].ec.pool_of,
+                                             NL, slot_bytes, resident, score, deficit, margin);
+        });
+    std::fprintf(stderr, "fnx: single-pass plan: %d rounds, %d extra, %d of %d routed experts in RAM\n",
+                 rounds, ram_extra - before, NL * NEXP - cards[0].ec.n_slots, NL * NEXP);
+    place_experts();
+}
+
 void Model::place_experts() {
-    choose_residency();
+    if (!residency_ready_ || planned_ram_extra_ != ram_extra) choose_residency();
+    const bool async_dma = single_pass_load;
     each_card(cards, [&](CardW& c) {
         if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
         const size_t before = c.bytes;
         Up up{c, nullptr, &c.expert_mem};
         if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
-            for (int l = 0; l < NL; ++l) {
-                LayerW& L = c.L[(size_t) l];
-                L.gu_e.p = up.put<uint8_t>(c.ec_host_gu[(size_t) l * NEXP], (size_t) NEXP * L.gu_e_stride);
-                L.down_e.p = up.put<uint8_t>(c.ec_host_dn[(size_t) l * NEXP], (size_t) NEXP * L.down_e_stride);
+            if (!async_dma) {
+                for (int l = 0; l < NL; ++l) {
+                    LayerW& L = c.L[(size_t) l];
+                    L.gu_e.p = up.put<uint8_t>(c.ec_host_gu[(size_t) l * NEXP], (size_t) NEXP * L.gu_e_stride);
+                    L.down_e.p = up.put<uint8_t>(c.ec_host_dn[(size_t) l * NEXP], (size_t) NEXP * L.down_e_stride);
+                }
+            } else {
+                StreamGuard sg;
+                ck(cudaStreamCreateWithFlags(&sg.st, cudaStreamNonBlocking), "place experts: stream");
+                for (int l = 0; l < NL; ++l) {
+                    LayerW& L = c.L[(size_t) l];
+                    const size_t gu_b = (size_t) NEXP * L.gu_e_stride, dn_b = (size_t) NEXP * L.down_e_stride;
+                    const char *s_gu = nullptr, *s_dn = nullptr;
+                    cudaMemcpyKind k_gu = cudaMemcpyDefault, k_dn = cudaMemcpyDefault;
+                    resolve_host_copy_ptr(c.ec_host_gu[(size_t) l * NEXP], s_gu, k_gu);
+                    resolve_host_copy_ptr(c.ec_host_dn[(size_t) l * NEXP], s_dn, k_dn);
+                    L.gu_e.p = up.alloc_dev<uint8_t>(gu_b);
+                    L.down_e.p = up.alloc_dev<uint8_t>(dn_b);
+                    ck(cudaMemcpyAsync(L.gu_e.p, s_gu, gu_b, k_gu, sg.st), "place experts: async gu");
+                    ck(cudaMemcpyAsync(L.down_e.p, s_dn, dn_b, k_dn, sg.st), "place experts: async down");
+                }
+                ck(cudaStreamSynchronize(sg.st), "place experts: async sync");
             }
         } else {
             const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
-            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr, async_dma);
         }
         c.expert_bytes = c.bytes - before;
     });
+    experts_placed_ = true;
 }
 
 void Model::free_experts() {
@@ -1838,6 +2313,7 @@ void Model::free_experts() {
             L.gu_e.ep = L.down_e.ep = nullptr;
         }
     });
+    experts_placed_ = false;
 }
 
 // ---------------------------------------------------------------- the holder's tables for a worker

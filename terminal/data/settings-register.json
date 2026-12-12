@@ -71418,6 +71418,66 @@
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
+  },
+  {
+   "name": "FNX_SINGLE_PASS_LOAD",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "一次算出专家池预算，确定分配后再用异步 DMA 上传。设为 0 恢复旧加载方式。",
+   "where": {
+    "engine/src/split/src/model.cpp": "\"FNX_SINGLE_PASS_LOAD\""
+   }
+  },
+  {
+   "name": "FNX_PIN_SLAB_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "2048",
+   "values": "0 或正整数（MiB）",
+   "note": "每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。",
+   "where": {
+    "engine/src/split/src/model.cpp": "\"FNX_PIN_SLAB_MIB\""
+   }
+  },
+  {
+   "name": "FNX_HOST_Q8S_CONVERT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。",
+   "where": {
+    "engine/src/split/src/model.cpp": "\"FNX_HOST_Q8S_CONVERT\""
+   }
+  },
+  {
+   "name": "FNX_CONVERT_CHUNK_KIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "64",
+   "values": "0 或正整数（KiB）",
+   "note": "按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。",
+   "where": {
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_CONVERT_CHUNK_KIB\""
+   }
+  },
+  {
+   "name": "FNX_CONVERT_THREADS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "auto",
+   "values": "auto / 0 / 1–256",
+   "note": "并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。",
+   "where": {
+    "engine/src/split/src/gguf.cpp": "\"FNX_CONVERT_THREADS\""
+   }
   }
  ]
 }

@@ -485,6 +485,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
     // the prompt path's buffers now, so the arena below is sized from what is left after them
 #if !FNX_HIP
+    const auto pending_experts = [&](int c) {
+        return add_expert_bytes(pf_arena_unallocated(m.cards[c].ec, m.arena), m.unplaced_non_arena_bytes(c));
+    };
     if (q4_auto_pick) {
         // Decode state and P2P mailboxes already exist. Account for the still
         // unallocated K/V pool, BOTH expert stages, and later graph workspaces.
@@ -492,7 +495,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c=0;c<NCARD;++c) {
             ck(cudaSetDevice(cb_[c]->dev),"set for Qwen4 prompt budget");
             size_t fr=0,total=0;ck(cudaMemGetInfo(&fr,&total),"Qwen4 prompt budget");
-            free_min=std::min(free_min,pf_free_after_arena(fr,pf_arena_unallocated(m.cards[c].ec,m.arena)));
+            free_min=std::min(free_min,pf_free_after_arena(fr,pending_experts(c)));
             // The arena grows K/V by lending resident expert slots. Requiring
             // the entire context beside ALL slots would count that memory twice.
             const int own_pages=m.arena ? (int)env_int("FNX_ARENA_BASE_PAGES",extra_pages+1) : n_pages;
@@ -536,7 +539,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaMemGetInfo(&free, &total), "Flash-Next prompt budget");
             const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
             const size_t margin = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes;
-            const size_t after_experts = pf_free_after_arena(free, pf_arena_unallocated(m.cards[c].ec, m.arena));
+            const size_t after_experts = pf_free_after_arena(free, pending_experts(c));
             budget = std::min(budget, pf_free_after_arena(after_experts, margin));
             if (m.arena) {
                 const ExpertCache& ec = m.cards[c].ec;
@@ -581,26 +584,28 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 if (pick.rows >= pf_c_ && pick.pass >= pass) prompt_mib = std::min(prompt_mib, pick.mib);
         }
         const size_t need = (prompt_mib + 256) << 20;  // include the raw-key ring and transient buffers
-        for (int round = 0;; ++round) {
-            int more = 0;
-            for (int c = 0; c < NCARD; ++c) {
-                const ExpertCache& ec = m.cards[c].ec;
-                ck(cudaSetDevice(m.cards[c].dev), "set for prompt budget");
-                size_t fr = 0, total = 0;
-                ck(cudaMemGetInfo(&fr, &total), "prompt budget");
-                if (fr < need) {
-                    const size_t slot = ec.slot_bytes[ec.arena_pool];
-                    // Cold picks can come from the arena pool (not yet allocated)
-                    // or smaller pools. Leave room so retries do not chase the last MiB.
-                    more = std::max(more, (int) ((need - fr + (256u << 20) + slot - 1) / slot));
+        if (m.experts_placed()) {
+            for (int round = 0;; ++round) {
+                int more = 0;
+                for (int c = 0; c < NCARD; ++c) {
+                    const ExpertCache& ec = m.cards[c].ec;
+                    ck(cudaSetDevice(m.cards[c].dev), "set for prompt budget");
+                    size_t fr = 0, total = 0;
+                    ck(cudaMemGetInfo(&fr, &total), "prompt budget");
+                    if (fr < need) {
+                        const size_t slot = ec.slot_bytes[ec.arena_pool];
+                        // Cold picks can come from the arena pool (not yet allocated)
+                        // or smaller pools. Leave room so retries do not chase the last MiB.
+                        more = std::max(more, (int) ((need - fr + (256u << 20) + slot - 1) / slot));
+                    }
                 }
+                if (!more) break;
+                if (round == 8) throw std::runtime_error("FNX_ARENA: prompt buffers still short on VRAM after moving cold experts");
+                std::fprintf(stderr, "fnx: prompt budget: %d more of the coldest experts to RAM\n", more);
+                m.free_experts();
+                m.ram_extra += more;
+                m.place_experts();
             }
-            if (!more) break;
-            if (round == 8) throw std::runtime_error("FNX_ARENA: prompt buffers still short on VRAM after moving cold experts");
-            std::fprintf(stderr, "fnx: prompt budget: %d more of the coldest experts to RAM\n", more);
-            m.free_experts();
-            m.ram_extra += more;
-            m.place_experts();
         }
     }
     for (CardBuf* b : cb_) {
@@ -608,6 +613,21 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_ring_scratch = dalloc<uint16_t>((size_t) qsa_ring_rows() * QSA_KEY);
     }
     prefill_alloc();
+    if (m.arena && !m.experts_placed()) {
+        const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", 512);
+        if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
+        const size_t reserve = (size_t) reserve_mib << 20;
+        size_t card_free[NCARD] = {}, card_base_need[NCARD] = {};
+        for (int c = 0; c < NCARD; ++c) {
+            const ExpertCache& ec = m.cards[c].ec;
+            if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
+            ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
+            size_t tot = 0;
+            ck(cudaMemGetInfo(&card_free[c], &tot), "cudaMemGetInfo");
+            card_base_need[c] = add_expert_bytes(reserve, (size_t) (extra_pages + 1) * cb_[c]->pg.page * sizeof(uint16_t));
+        }
+        m.place_experts_single_pass(card_free, card_base_need, [&](int c) { return 2 * pf_stage_bytes(c); });
+    }
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
     // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
