@@ -114,4 +114,6 @@
 
 - `OmniTP-v0.2.0-win64-sm75-cuda13.5.zip` 共 523,761,947 字节。压缩包和包内 301/301 个文件均通过 SHA-256 校验。压缩包的 SHA-256 为 `1b11833e90dc9f2dfc6202497ae2efaba2caafbbff2aa23464822d200713c1a8`。
 - 在全新解压目录清空 `CUDA_PATH` 后，无需克隆仓库即可导出 Qwen4 分词器。试运行时，Qwen4 UD-IQ4_XS 和 Flash-Next Q2_0 分别选中对应的双卡 NVLink 模块。`dflash2_pack.py --help` 和 `serve_omnitp.py --help` 均返回 0。
-- 两张卡各剩 2,890 MiB 显存，低于每卡 20,000 MiB 的测试门槛，本次跳过实时 HTTP 请求。上文的 HTTP 200 仅对应 M1 测试包。
+- 2026-12-12，最终版 v0.2.0 绿色包通过离线实时 HTTP 补测。在解压目录清空 `CUDA_PATH`，用包内 `scripts/serve_omnitp.py` 和 `omnitp.exe` 启动本机服务。基于 `configs/omnitp-win.json` 加载本地 Qwen4-35B-A3B-UD-IQ4_XS 和已导出的分词器，使用 `--batch 2 --spec 0 --kv-expand-reserve-mib 1024`，实际运行双卡 NVLink 模块。
+- 向 `/v1/chat/completions` 发送 `2+2`（`temperature=0`，`max_tokens=32`），返回 **HTTP 200**，回答正文为 `4`。输入 25 个词元，生成 32 个词元（含 31 个推理词元），结束原因为 `length`。
+- 服务以状态码 0 退出，监听端口关闭，无残留引擎进程。两张 RTX 2080 Ti 启动前和退出后每卡均有 22,143 MiB 空闲显存。原始记录见 `v020_pkg_smoke.json`。
