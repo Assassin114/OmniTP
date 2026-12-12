@@ -529,6 +529,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         // Account for the raw-key ring separately from the measured prompt buffers.
         const size_t ring_bytes = (size_t) 8192 * QSA_KEY * sizeof(uint16_t);
         size_t budget = SIZE_MAX;
+        size_t evict_budget = m.arena ? SIZE_MAX : 0;
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set for Flash-Next prompt budget");
             size_t free = 0, total = 0;
@@ -537,20 +538,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const size_t margin = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes;
             const size_t after_experts = pf_free_after_arena(free, pf_arena_unallocated(m.cards[c].ec, m.arena));
             budget = std::min(budget, pf_free_after_arena(after_experts, margin));
+            if (m.arena) {
+                const ExpertCache& ec = m.cards[c].ec;
+                if (ec.arena_pool < 0 || ec.n_slots <= 0) {
+                    evict_budget = 0;
+                    continue;
+                }
+                // Only allocated pools are missing from free. Keep a working set plus transient space.
+                size_t alloc_experts = 0;
+                for (int q = 0; q < ec.n_pools; ++q)
+                    if (q != ec.arena_pool && ec.pool[q]) alloc_experts += (size_t) ec.n[q] * ec.slot_bytes[q];
+                const size_t min_experts = (size_t) std::max(2 * MAXT * TOPK, 512) * ec.slot_bytes[ec.arena_pool]
+                                         + (256ull << 20);
+                const size_t avail = free > SIZE_MAX - alloc_experts ? SIZE_MAX : free + alloc_experts;
+                const size_t floor_margin = margin > SIZE_MAX - min_experts ? SIZE_MAX : margin + min_experts;
+                evict_budget = std::min(evict_budget, pf_free_after_arena(avail, floor_margin));
+            }
         }
-        const PfPick pick = pf_pick_fnx(budget, 0);
+        const PfPick pick = m.arena ? pf_pick_fnx_arena(budget, evict_budget) : pf_pick_fnx(budget, 0);
         pf_c_ = pick.rows;
         pf_pass_pick_ = pick.pass;
         pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;
         set_prompt_rows(pf_c_);
-        std::fprintf(stderr, "fnx: Flash-Next prompt budget: %d rows x %d, buffers <= %zu MiB; budget %zu MiB\n",
+        std::fprintf(stderr, "fnx: Flash-Next prompt budget: %d rows x %d, buffers <= %zu MiB; budget %zu MiB",
                      pick.rows, pick.pass, pick.mib, budget >> 20);
+        if (m.arena && (pick.mib << 20) > budget)
+            std::fprintf(stderr, " (arena floor, evictable %zu MiB)", evict_budget >> 20);
+        std::fputc('\n', stderr);
     }
 #endif
     // With many formats the one deferred arena pool can be small. The
     // already allocated pools can then crowd out the prompt buffers before
     // the normal arena-sizing loop gets a chance to move cold experts.
-    if (!FNX_Q4_35B && m.arena && m.cards[0].ec.n_pools > 4) {
+    if (!FNX_Q4_35B && m.arena && m.cards[0].ec.n_slots > 0) {
         size_t prompt_mib = kPfPicks[0].mib;
         const int pass = (int) env_int("FNX_PF_PASS", pf_pass_pick_ ? pf_pass_pick_ : 4);
         if (fnx_sm75_tp2 && pf_c_ <= 4096 && pass <= 4) {

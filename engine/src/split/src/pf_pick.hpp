@@ -62,6 +62,15 @@ inline PfPick pf_pick_fnx(size_t free_min, size_t margin) {
     return kFnxPfPicks[sizeof kFnxPfPicks / sizeof kFnxPfPicks[0] - 1];
 }
 
+// Allow cold expert eviction only to reach a single 4096-token pass.
+inline PfPick pf_pick_fnx_arena(size_t budget, size_t evict_budget) {
+    const PfPick base = pf_pick_fnx(budget, 0);
+    if (base.rows * base.pass >= 4096 || evict_budget == 0) return base;
+    for (const PfPick& p : kFnxPfPicks)
+        if (p.rows * p.pass == 4096 && (p.mib << 20) <= evict_budget) return p;
+    return base;
+}
+
 // the bytes the arena's pool will still take on a card: 0 without the arena or without an arena pool
 template <class EC>
 size_t pf_arena_unallocated(const EC& ec, bool arena) {

@@ -1453,9 +1453,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         df2_seg_end_ = h0 + (int) nt;
     }
 #endif
-    // a pass takes K chunks; with the hyper-connection split a short last chunk (shorter than chunk_cap) is a pass of its own, so it does not keep the whole chunks
-    // before it from being split
-    const bool lone_tail = pf_[0]->hcs;
+    // A separate tail would stage every layer's cold experts a second time.
+    const bool lone_tail = pf_[0]->hcs && !staging;
     const int lone_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);   // fewer whole chunks than this: the tail stays with them (one pass, the chunks hide each other's sums)
     auto chunks_of = [&](size_t i0, int half) {
         std::vector<PfChunk> ch;
@@ -1618,6 +1617,22 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 int n_ram = 0;
                 for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 ? 1 : 0;
                 const int fit = std::min(n_ram, (int) (p.stage_bytes / (gs + ds)));
+                // Select by heat only on overflow. Keep the original index order
+                // below so adjacent transfers still coalesce.
+                const bool ranked = n_ram > fit && m_.score.size() == (size_t) NL * NEXP;
+                bool stage_pick[NEXP];
+                if (ranked) {
+                    int ids[NEXP], count = 0;
+                    const size_t base = (size_t) l * NEXP;
+                    for (int e = 0; e < NEXP; ++e)
+                        if (p.slot_h[base + e] < 0) ids[count++] = e;
+                    std::partial_sort(ids, ids + fit, ids + count, [&](int a, int b) {
+                        const auto sa = m_.score[base + a], sb = m_.score[base + b];
+                        return sa == sb ? a < b : sa > sb;
+                    });
+                    std::fill_n(stage_pick, NEXP, false);
+                    for (int i = 0; i < fit; ++i) stage_pick[ids[i]] = true;
+                }
                 char* gu_at = p.stage[l & 1];
                 char* dn_at = gu_at + (size_t) fit * gs;
                 std::vector<Pf::Copy>& cp = p.copies[l];
@@ -1634,7 +1649,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         const int q = ec.pool_of[l];
                         const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
                         p.ep_hgu[i] = at, p.ep_hdn[i] = at + ec.dn_off[q];
-                    } else if (k < fit) {
+                    } else if (ranked ? stage_pick[e] : k < fit) {
                         p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
                         add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
                         add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);

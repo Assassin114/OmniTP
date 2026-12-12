@@ -68,6 +68,20 @@ int main() {
     const auto fallback = fnx::pf_pick_fnx(0, margin);
     check(fallback.rows == 512 && fallback.pass == 2, "Flash-Next: margin exceeds free memory");
 
+    const auto large = fnx::pf_pick_fnx_arena(874 * MiB, 1024 * MiB);
+    check(large.rows == 2048 && large.pass == 4, "arena: keep 2048 x 4");
+    for (size_t budget : {256 * MiB, 0 * MiB}) {
+        const auto base = fnx::pf_pick_fnx(budget, 0);
+        const auto exact = fnx::pf_pick_fnx_arena(budget, 594 * MiB);
+        const auto tight = fnx::pf_pick_fnx_arena(budget, 594 * MiB - 1);
+        check(exact.rows == 2048 && exact.pass == 2, "arena: prefer 2048 x 2");
+        check(tight.rows == 1024 && tight.pass == 4, "arena: one byte short, use 1024 x 4");
+        for (size_t available : {454 * MiB - 1, 0 * MiB}) {
+            const auto pick = fnx::pf_pick_fnx_arena(budget, available);
+            check(pick.rows == base.rows && pick.pass == base.pass && pick.mib == base.mib, "arena: keep base");
+        }
+    }
+
     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }
