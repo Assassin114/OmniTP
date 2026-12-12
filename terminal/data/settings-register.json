@@ -71478,6 +71478,126 @@
    "where": {
     "engine/src/split/src/gguf.cpp": "\"FNX_CONVERT_THREADS\""
    }
+  },
+  {
+   "name": "FNX_PF_STAGE_BORROW",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_BORROW\""
+   }
+  },
+  {
+   "name": "FNX_PF_STAGE_TRIM_LAST",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_TRIM_LAST\""
+   }
+  },
+  {
+   "name": "FNX_PF_SHORT_STAGE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_SHORT_STAGE\""
+   }
+  },
+  {
+   "name": "FNX_PF_STAGE_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "借用 512，独立 384",
+   "values": "非负整数（MiB）",
+   "note": "每张卡每份专家暂存区的容量上限，共两份。设为 0 关闭暂存。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_MIB\""
+   }
+  },
+  {
+   "name": "FNX_PF_STAGE_SLICE_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4",
+   "values": "0–4096（MiB）",
+   "note": "每次向显卡搬运专家数据的分片上限。设为 0 不限制分片大小。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_SLICE_MIB\""
+   }
+  },
+  {
+   "name": "FNX_PF_STREAM_PRIO",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "在 CUDA 上提高通信流优先级。设为 0 使用普通优先级。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_STREAM_PRIO\""
+   }
+  },
+  {
+   "name": "FNX_PF_STAGE_STAGGER",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "HostRing 且启用流优先级时为 1，否则为 0",
+   "values": "0 / 1",
+   "note": "将下一层的专家搬运分成两批错开提交。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_STAGGER\""
+   }
+  },
+  {
+   "name": "FNX_Q4_PF_ARENA",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Qwen4 自动选择预填充参数时，允许动态池移出冷专家以容纳一轮 4096 词。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_Q4_PF_ARENA\""
+   }
+  },
+  {
+   "name": "FNX_ARENA_STEP_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "64",
+   "values": "0–65536（MiB）",
+   "note": "显存不足时，在缺口之外额外腾出的空间。单次上传规划首轮至少留 64 MiB。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_ARENA_STEP_MIB\""
+   }
+  },
+  {
+   "name": "FNX_ARENA_RESERVE_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "512，部分 Flash-Next 配置为 320 或 384",
+   "values": "非负整数（MiB）",
+   "note": "为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_ARENA_RESERVE_MIB\""
+   }
   }
  ]
 }

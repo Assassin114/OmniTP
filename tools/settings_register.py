@@ -611,7 +611,7 @@ def render_page(entries):
     omnitp = [e for e in launch_settings() if e.get("family") == "omnitp"]
     if omnitp:
         out += [
-            f"## OmniTP 模型加载设置（{len(omnitp)}）",
+            f"## OmniTP 模型加载、预填充与显存设置（{len(omnitp)}）",
             "",
             "| 环境变量 | 默认值 | 可选值 | 作用 |",
             "|---|---|---|---|",

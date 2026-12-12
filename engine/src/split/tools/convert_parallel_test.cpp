@@ -479,8 +479,8 @@ void test_single_pass_eviction_planner() {
         check(threw, "unsatisfiable VRAM deficit throws an error");
     }
 
-    // Each eviction frees 1 MiB. A 100 MiB deficit first moves 356 experts;
-    // two growing stages consume 380 MiB more, leaving a new 124 MiB deficit.
+    // Each eviction frees 1 MiB. A 100 MiB deficit first moves 164 experts;
+    // two growing stages consume 380 MiB more, leaving a new 316 MiB deficit.
     {
         constexpr size_t mib = 1ull << 20;
         constexpr int count = 1024;
@@ -498,8 +498,8 @@ void test_single_pass_eviction_planner() {
             [&](const std::vector<size_t>& deficit, size_t margin) {
                 deficits.push_back(deficit[0]);
                 return fnx::plan_single_pass_eviction(2, 1, count, floor, pool, 1, {{mib}, {mib}}, res, heat, deficit, margin);
-            });
-        check(rounds == 3 && deficits == std::vector<size_t>{100 * mib, 124 * mib, 0},
+            }, 64 * mib);
+        check(rounds == 3 && deficits == std::vector<size_t>{100 * mib, 316 * mib, 0},
               "stage growth is re-budgeted until both cards fit");
         check(extra == 100 + 380 + 64 && res[0][extra] && !res[0][extra - 1],
               "only the new deficit plus 64 MiB is evicted after stage growth");

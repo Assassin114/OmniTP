@@ -38,6 +38,25 @@ inline void cud(CUresult e, const char* what) {
     }
 }
 
+// Create a non-blocking owned stream; with prio_on (NVIDIA), high_prio picks greatest priority (hi)
+// for cross-card communication streams and !high_prio picks least priority (lo) for background H2D staging.
+inline void pf_create_stream(cudaStream_t* s, bool prio_on, bool high_prio, const char* what) {
+#if !FNX_HIP
+    if (prio_on) {
+        int lo = 0, hi = 0;
+        ckc(cudaDeviceGetStreamPriorityRange(&lo, &hi), "stream priority range");
+        ckc(cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, high_prio ? hi : lo), what);
+        own_stream(*s);
+        return;
+    }
+#else
+    (void) prio_on;
+    (void) high_prio;
+#endif
+    ckc(cudaStreamCreateWithFlags(s, cudaStreamNonBlocking), what);
+    own_stream(*s);
+}
+
 // the prompt path's allocations on the card being set up: reset per card as it is built; Flash-Next's later stages
 // save and restore it around their own, and the 27B allocates nothing after prefill_alloc
 inline size_t pf_card_bytes = 0;

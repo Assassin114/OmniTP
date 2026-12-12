@@ -2230,7 +2230,7 @@ void Model::plan_experts() {
     }
 }
 
-void Model::place_experts_single_pass(const size_t* card_free, const size_t* card_base_need,
+void Model::place_experts_single_pass(const size_t* card_free, const size_t* card_base_need, size_t step_bytes,
                                       const std::function<size_t(int)>& stage_bytes_fn) {
     // Pool geometry is fixed by the layers; only the slot counts change.
     const int n_pools = cards[0].ec.n_pools;
@@ -2253,7 +2253,7 @@ void Model::place_experts_single_pass(const size_t* card_free, const size_t* car
         [&](const std::vector<size_t>& deficit, size_t margin) {
             return plan_single_pass_eviction(NCARD, n_pools, NEXP, EXPERT_WINDOW_SLOTS, cards[0].ec.pool_of,
                                              NL, slot_bytes, resident, score, deficit, margin);
-        });
+        }, step_bytes);
     std::fprintf(stderr, "fnx: single-pass plan: %d rounds, %d extra, %d of %d routed experts in RAM\n",
                  rounds, ram_extra - before, NL * NEXP - cards[0].ec.n_slots, NL * NEXP);
     place_experts();

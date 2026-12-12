@@ -9,6 +9,7 @@
 // card has no arena pool (arena_pool -1) and nothing is taken off.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 
 namespace fnx {
@@ -47,6 +48,20 @@ inline PfPick pf_pick_q4(size_t free_min, size_t margin, size_t saved_bytes_per_
     return last;
 }
 
+// Allow cold expert eviction on Qwen4 only to reach a single 4096-token pass (2048 x 2 or 1024 x 4).
+inline PfPick pf_pick_q4_arena(size_t free_min, size_t evict_budget, size_t saved_bytes_per_row = 0) {
+    const PfPick base = pf_pick_q4(free_min, 0, saved_bytes_per_row);
+    if (base.rows * base.pass >= 4096 || evict_budget == 0) return base;
+    for (PfPick p : kQ4PfPicks) {
+        if (p.rows * p.pass != 4096) continue;
+        const size_t original = p.mib << 20, saved = saved_bytes_per_row * (size_t) p.rows;
+        const size_t bytes = original > saved ? original - saved : 0;
+        p.mib = (bytes + ((1ull << 20) - 1)) >> 20;
+        if (bytes <= evict_budget) return p;
+    }
+    return base;
+}
+
 // Flash-Next Q2_0 TP2, sm_75 NVLink, int8 KV, 64K, Arena and MTP.
 // Round each FNX_PF_TIMING reading up by one MiB. The raw-key ring and
 // the two expert transfer stages are budgeted separately by Engine.
@@ -81,5 +96,163 @@ size_t pf_arena_unallocated(const EC& ec, bool arena) {
 
 // a card's free VRAM as the pick sees it: what is free now less what the arena will take (0 when it takes more)
 inline size_t pf_free_after_arena(size_t free_now, size_t arena_bytes) { return free_now > arena_bytes ? free_now - arena_bytes : 0; }
+
+// Tightened default FNX_ARENA_RESERVE_MIB when unset: sm_75 22 GB keeps 512 MiB on Qwen4,
+// 320 MiB on single-lane Flash-Next, and 384 MiB on multi-lane Flash-Next; other cards keep 512 MiB.
+inline long long pf_default_arena_reserve_mib(int arch, size_t min_total_bytes, bool is_q4, int lanes) {
+    const size_t tot_mib = min_total_bytes >> 20;
+    if (arch == 75 && tot_mib >= 20480 && tot_mib <= 23552 && !is_q4)
+        return lanes <= 1 ? 320 : 384;
+    return 512;
+}
+
+struct PfCopySlice {
+    const char* src;
+    char* dst;
+    size_t n;
+};
+
+// Coalesce adjacent H2D stage copies while capping each slice at max_slice_bytes (0 = unlimited).
+template <class CopyVec>
+inline void pf_add_sliced_copy(CopyVec& cp, const char* src, char* dst, size_t n, size_t max_slice_bytes) {
+    if (n == 0) return;
+    if (max_slice_bytes == 0) {
+        if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst)
+            cp.back().n += n;
+        else
+            cp.push_back({src, dst, n});
+        return;
+    }
+    if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst &&
+        cp.back().n < max_slice_bytes) {
+        const size_t take = std::min(n, max_slice_bytes - cp.back().n);
+        cp.back().n += take;
+        src += take;
+        dst += take;
+        n -= take;
+    }
+    while (n > 0) {
+        const size_t chunk = std::min(n, max_slice_bytes);
+        cp.push_back({src, dst, chunk});
+        src += chunk;
+        dst += chunk;
+        n -= chunk;
+    }
+}
+
+// Byte-balanced midpoint for splitting stage_in copies into two staggered halves [0, mid) and [mid, size).
+template <class CopyVec>
+inline size_t pf_split_copies_half(const CopyVec& cp) {
+    if (cp.size() <= 1) return cp.size();
+    size_t total = 0;
+    for (const auto& c : cp) total += c.n;
+    const size_t half = total / 2;
+    size_t acc = 0;
+    for (size_t i = 0; i < cp.size(); ++i) {
+        acc += cp[i].n;
+        if (acc >= half) return std::min(i + 1, cp.size() - 1);
+    }
+    return cp.size() / 2;
+}
+
+struct PfStageBorrowPlan {
+    int from = 0;
+    int to = 0;
+    size_t stage_bytes = 0;
+    size_t max_cold_bytes = 0;
+};
+
+// Fixed-point contiguous cold-slot borrow plan from ec.pool[arena_pool] starting right above K/V's lent slots [0, kv_lent_slots).
+inline PfStageBorrowPlan pf_plan_stage_borrow(int n_layers, int n_exp, const int* slot_of, const int* pool_of,
+                                              const size_t* layer_expert_bytes, int arena_pool, int arena_s0,
+                                              int arena_n, size_t arena_slot_bytes, int kv_lent_slots,
+                                              size_t stage_cap_bytes) {
+    PfStageBorrowPlan plan{kv_lent_slots, kv_lent_slots, 0, 0};
+    if (n_layers <= 0 || n_exp <= 0 || !slot_of || !pool_of || !layer_expert_bytes || arena_pool < 0 ||
+        arena_slot_bytes == 0 || stage_cap_bytes == 0 || kv_lent_slots < 0 || kv_lent_slots >= arena_n)
+        return plan;
+    auto cold_max_at = [&](int cand_to) -> size_t {
+        size_t most = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            const bool in_arena = pool_of[l] == arena_pool;
+            size_t n_cold = 0;
+            for (int e = 0; e < n_exp; ++e) {
+                const int s = slot_of[(size_t) l * (size_t) n_exp + (size_t) e];
+                if (s < 0 || (in_arena && s >= arena_s0 + kv_lent_slots && s < arena_s0 + cand_to)) ++n_cold;
+            }
+            most = std::max(most, n_cold * layer_expert_bytes[l]);
+        }
+        return most;
+    };
+    size_t max_cold = cold_max_at(kv_lent_slots);
+    if (max_cold == 0) return plan;
+    int to = kv_lent_slots;
+    for (int iter = 0; iter < 16; ++iter) {
+        const size_t want_one = (std::min(max_cold, stage_cap_bytes) + 255) & ~(size_t) 255;
+        const size_t want_two = want_one * 2;
+        const size_t need_slots = (want_two + arena_slot_bytes - 1) / arena_slot_bytes;
+        const size_t avail_slots = (size_t) (arena_n - kv_lent_slots);
+        const int next_to = kv_lent_slots + (int) std::min(need_slots, avail_slots);
+        const size_t next_cold = cold_max_at(next_to);
+        if (next_to <= to) {
+            max_cold = next_cold;
+            break;
+        }
+        to = next_to;
+        max_cold = next_cold;
+    }
+    const size_t borrowed_bytes = (size_t) (to - kv_lent_slots) * arena_slot_bytes;
+    const size_t half_aligned = (borrowed_bytes / 2) & ~(size_t) 255;
+    const size_t want_aligned = (std::min(max_cold, stage_cap_bytes) + 255) & ~(size_t) 255;
+    plan.to = to;
+    plan.stage_bytes = std::min(want_aligned, half_aligned);
+    plan.max_cold_bytes = max_cold;
+    if (plan.stage_bytes == 0) plan.to = kv_lent_slots;
+    return plan;
+}
+
+// Clear slot_of entries falling in global slot range [s_begin, s_end) so borrowed slots are treated as RAM-resident.
+inline void pf_invalidate_borrowed_slots(int* slot_of, int total_experts, int s_begin, int s_end) {
+    if (!slot_of || s_end <= s_begin) return;
+    for (int i = 0; i < total_experts; ++i)
+        if (slot_of[i] >= s_begin && slot_of[i] < s_end) slot_of[i] = -1;
+}
+
+// Host-side mirror of ExpertCache contiguous cold-slot borrow [from, to) and return [from, to) -> from.
+template <class EC>
+inline void pf_borrow_slots_host(EC& ec, int from, int to) {
+    if (ec.arena_pool < 0 || to <= from) return;
+    const int p = ec.arena_pool, s0 = ec.s0[p];
+    for (int i = from; i < to; ++i) {
+        const int s = s0 + i;
+        if (const int o = ec.owner[s]; o >= 0) {
+            ec.slot_of[o] = -1;
+            ec.ep_gu[o] = ec.host_gu[o];
+            ec.ep_dn[o] = ec.host_dn[o];
+        }
+        ec.owner[s] = -1;
+        ec.ref[s] = 3;
+    }
+    ec.lent[p] = to;
+    if (ec.hand[p] < s0 + to) ec.hand[p] = s0 + to;
+}
+
+template <class EC>
+inline void pf_return_slots_host(EC& ec, int from, int to) {
+    if (ec.arena_pool < 0 || to <= from) return;
+    const int p = ec.arena_pool, s0 = ec.s0[p];
+    for (int i = from; i < to; ++i) {
+        const int s = s0 + i;
+        if (const int o = ec.owner[s]; o >= 0) {
+            ec.slot_of[o] = -1;
+            ec.ep_gu[o] = ec.host_gu[o];
+            ec.ep_dn[o] = ec.host_dn[o];
+        }
+        ec.owner[s] = -1;
+        ec.ref[s] = 0;
+    }
+    ec.lent[p] = from;
+    ec.hand[p] = s0 + from;
+}
 
 }  // namespace fnx

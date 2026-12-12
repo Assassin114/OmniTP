@@ -361,7 +361,7 @@ inline size_t add_expert_bytes(size_t a, size_t b) {
 // until the current placement fits the original free-memory snapshot.
 template<class Replan, class Pending, class Evict>
 int settle_expert_budget(int& ram_extra, int ncard, const size_t* card_free, const size_t* card_base_need,
-                         const std::function<size_t(int)>& stage_bytes_fn, Replan replan, Pending pending, Evict evict) {
+                         const std::function<size_t(int)>& stage_bytes_fn, Replan replan, Pending pending, Evict evict, size_t step_bytes) {
     std::vector<size_t> deficit((size_t) ncard);
     for (int iter = 0; iter < 8; ++iter) {
         replan();
@@ -369,7 +369,7 @@ int settle_expert_budget(int& ram_extra, int ncard, const size_t* card_free, con
             const size_t need = add_expert_bytes(pending(c), add_expert_bytes(card_base_need[c], stage_bytes_fn(c)));
             deficit[c] = need > card_free[c] ? need - card_free[c] : 0;
         }
-        const EvictPlan ev = evict(deficit, (iter ? 64ull : 256ull) << 20);
+        const EvictPlan ev = evict(deficit, iter ? step_bytes : std::max<size_t>(step_bytes, 64ull << 20));
         if (!ev.extra) return iter + 1;
         ram_extra += ev.extra;
     }
@@ -418,7 +418,7 @@ struct Model {
     bool experts_placed() const { return experts_placed_; }
     size_t unplaced_non_arena_bytes(int card) const;
     void plan_experts();
-    void place_experts_single_pass(const size_t* card_free, const size_t* card_base_need,
+    void place_experts_single_pass(const size_t* card_free, const size_t* card_base_need, size_t step_bytes,
                                    const std::function<size_t(int)>& stage_bytes_fn);
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its
     // largest pool left to the engine). free_experts gives that back, so new settings can place them again

@@ -6,6 +6,7 @@
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "../src/model.hpp"
 #include "../src/pf_pick.hpp"
@@ -80,6 +81,205 @@ int main() {
             const auto pick = fnx::pf_pick_fnx_arena(budget, available);
             check(pick.rows == base.rows && pick.pass == base.pass && pick.mib == base.mib, "arena: keep base");
         }
+    }
+
+    // 4. Qwen4 pf_pick_q4 & pf_pick_q4_arena boundary conditions (O-10)
+    {
+        constexpr auto q4_count = sizeof fnx::kQ4PfPicks / sizeof fnx::kQ4PfPicks[0];
+        for (size_t i = 0; i < q4_count; ++i) {
+            const auto& p = fnx::kQ4PfPicks[i];
+            const auto& next = i + 1 < q4_count ? fnx::kQ4PfPicks[i + 1] : p;
+            const auto exact = fnx::pf_pick_q4(margin + p.mib * MiB, margin, 0);
+            const auto below = fnx::pf_pick_q4(margin + p.mib * MiB - 1, margin, 0);
+            check(exact.rows == p.rows && exact.pass == p.pass, "Qwen4: exact fit");
+            check(below.rows == next.rows && below.pass == next.pass, "Qwen4: one byte short");
+        }
+        // When base already reaches >= 4096 rows/pass, evict_budget is never used (even for 1024 x 4 = 4096).
+        for (size_t ok_budget : {1750 * MiB, 1302 * MiB, 747 * MiB, 523 * MiB, 390 * MiB}) {
+            const auto base = fnx::pf_pick_q4(ok_budget, 0, 0);
+            const auto p0 = fnx::pf_pick_q4_arena(ok_budget, 0);
+            const auto p1 = fnx::pf_pick_q4_arena(ok_budget, 2 * GiB);
+            check(p0.rows == base.rows && p0.pass == base.pass && p0.mib == base.mib, "Qwen4 arena: >=4096 base with 0 evict");
+            check(p1.rows == base.rows && p1.pass == base.pass && p1.mib == base.mib, "Qwen4 arena: >=4096 base does not over-evict");
+        }
+        // Below 4096 rows/pass (e.g. 1024 x 2, 512 x 2, 256 x 2): evict_budget lifts to 2048 x 2 or 1024 x 4.
+        for (size_t low_budget : {390 * MiB - 1, 278 * MiB, 155 * MiB, 0 * MiB}) {
+            const auto base = fnx::pf_pick_q4(low_budget, 0, 0);
+            check(base.rows * base.pass < 4096, "Qwen4 arena: base below 4096");
+            const auto p_2048 = fnx::pf_pick_q4_arena(low_budget, 523 * MiB);
+            const auto p_1024_hi = fnx::pf_pick_q4_arena(low_budget, 523 * MiB - 1);
+            const auto p_1024_lo = fnx::pf_pick_q4_arena(low_budget, 390 * MiB);
+            const auto p_short = fnx::pf_pick_q4_arena(low_budget, 390 * MiB - 1);
+            const auto p_zero = fnx::pf_pick_q4_arena(low_budget, 0);
+            check(p_2048.rows == 2048 && p_2048.pass == 2 && p_2048.mib == 523, "Qwen4 arena: exact 2048 x 2");
+            check(p_1024_hi.rows == 1024 && p_1024_hi.pass == 4 && p_1024_hi.mib == 390, "Qwen4 arena: 1B short of 2048 x 2 -> 1024 x 4");
+            check(p_1024_lo.rows == 1024 && p_1024_lo.pass == 4 && p_1024_lo.mib == 390, "Qwen4 arena: exact 1024 x 4");
+            check(p_short.rows == base.rows && p_short.pass == base.pass && p_short.mib == base.mib, "Qwen4 arena: 1B short of 1024 x 4 -> base");
+            check(p_zero.rows == base.rows && p_zero.pass == base.pass && p_zero.mib == base.mib, "Qwen4 arena: zero evict -> base");
+        }
+        // HostRing / disabled-DMA per-row savings: 64 KiB/row saves 128 MiB at 2048 rows (523->395) and 64 MiB at 1024 rows (390->326).
+        const size_t saved_64k = 64ull * 1024ull;
+        const auto hr_2048 = fnx::pf_pick_q4_arena(100 * MiB, 395 * MiB, saved_64k);
+        const auto hr_1024 = fnx::pf_pick_q4_arena(100 * MiB, 395 * MiB - 1, saved_64k);
+        const auto hr_expect = fnx::pf_pick_q4(100 * MiB, 0, saved_64k);
+        const auto hr_base = fnx::pf_pick_q4_arena(100 * MiB, 326 * MiB - 1, saved_64k);
+        check(hr_2048.rows == 2048 && hr_2048.pass == 2 && hr_2048.mib == 395, "Qwen4 arena saved: exact 2048 x 2");
+        check(hr_1024.rows == 1024 && hr_1024.pass == 4 && hr_1024.mib == 326, "Qwen4 arena saved: fallback 1024 x 4");
+        check(hr_expect.rows == 256 && hr_expect.pass == 2 &&
+              hr_base.rows == hr_expect.rows && hr_base.pass == hr_expect.pass && hr_base.mib == hr_expect.mib,
+              "Qwen4 arena saved: keep base when evict short");
+        const auto hr_clamp = fnx::pf_pick_q4_arena(0, 0, 10 * MiB);
+        check(hr_clamp.rows == 4096 && hr_clamp.pass == 4 && hr_clamp.mib == 0, "Qwen4 arena saved: clamp to 0 without wrap");
+
+        // sm_75 22 GB default arena reserve rules
+        check(fnx::pf_default_arena_reserve_mib(75, 22143 * MiB, true, 1) == 512, "reserve: Qwen4 sm75 22GB 1-lane -> 512");
+        check(fnx::pf_default_arena_reserve_mib(75, 22528 * MiB, true, 4) == 512, "reserve: Qwen4 sm75 22GB 4-lane -> 512");
+        check(fnx::pf_default_arena_reserve_mib(75, 22143 * MiB, false, 1) == 320, "reserve: FNX sm75 22GB 1-lane -> 320");
+        check(fnx::pf_default_arena_reserve_mib(75, 22528 * MiB, false, 4) == 384, "reserve: FNX sm75 22GB multi-lane -> 384");
+        check(fnx::pf_default_arena_reserve_mib(75, 24576 * MiB, false, 1) == 512, "reserve: sm75 24GB -> 512");
+        check(fnx::pf_default_arena_reserve_mib(75, 16384 * MiB, false, 1) == 512, "reserve: sm75 16GB -> 512");
+        check(fnx::pf_default_arena_reserve_mib(86, 22528 * MiB, false, 1) == 512, "reserve: sm86 -> 512");
+    }
+
+    // 5. stage_slice upper bound & staggered half split (O-09)
+    {
+        char fake_src[1] = {}, fake_dst[1] = {};
+        const char* s0 = fake_src;
+        char* d0 = fake_dst;
+        const size_t cap = 4 * MiB, chunk = 1536 * 1024; // 1.5 MiB each
+
+        // Unlimited (0) coalesces all contiguous pieces into one copy.
+        std::vector<fnx::PfCopySlice> unlim;
+        for (int i = 0; i < 6; ++i)
+            fnx::pf_add_sliced_copy(unlim, s0 + i * chunk, d0 + i * chunk, chunk, 0);
+        check(unlim.size() == 1 && unlim[0].n == 6 * chunk, "stage_slice=0: unlimited coalescing");
+
+        // Capped at 4 MiB: 6 x 1.5 MiB = 9 MiB contiguous -> 4 MiB + 4 MiB + 1 MiB.
+        std::vector<fnx::PfCopySlice> sliced;
+        fnx::pf_add_sliced_copy(sliced, s0, d0, 0, cap);
+        check(sliced.empty(), "stage_slice: 0-byte copy ignored");
+        for (int i = 0; i < 6; ++i)
+            fnx::pf_add_sliced_copy(sliced, s0 + i * chunk, d0 + i * chunk, chunk, cap);
+        check(sliced.size() == 3, "stage_slice=4MiB: 9 MiB splits into 3 slices");
+        check(sliced[0].n == 4 * MiB && sliced[1].n == 4 * MiB && sliced[2].n == 1 * MiB, "stage_slice=4MiB: slice sizes 4, 4, 1 MiB");
+        size_t byte_off = 0;
+        for (const auto& c : sliced) {
+            check(c.n > 0 && c.n <= cap, "stage_slice=4MiB: every slice respects upper bound");
+            check(c.src == s0 + byte_off && c.dst == d0 + byte_off, "stage_slice=4MiB: contiguous byte offsets preserved");
+            byte_off += c.n;
+        }
+        check(byte_off == 6 * chunk, "stage_slice=4MiB: total bytes preserved");
+
+        // Disjoint src breaks coalescing, and a single oversized copy is also sliced to cap.
+        fnx::pf_add_sliced_copy(sliced, s0 + 16 * MiB, d0 + byte_off, 9 * MiB + 512 * 1024, cap);
+        check(sliced.size() == 6, "stage_slice=4MiB: disjoint + oversized single copy splits cleanly");
+        for (const auto& c : sliced) check(c.n > 0 && c.n <= cap, "stage_slice=4MiB: oversized copy slices <= cap");
+
+        // Staggered half split
+        std::vector<fnx::PfCopySlice> empty_cp, one_cp{{s0, d0, 4 * MiB}};
+        check(fnx::pf_split_copies_half(empty_cp) == 0, "split_half: empty -> 0");
+        check(fnx::pf_split_copies_half(one_cp) == 1, "split_half: single -> 1");
+        std::vector<fnx::PfCopySlice> even_cp;
+        for (int i = 0; i < 10; ++i) even_cp.push_back({s0 + i * cap, d0 + i * cap, cap});
+        check(fnx::pf_split_copies_half(even_cp) == 5, "split_half: 10 x 4 MiB -> midpoint 5");
+    }
+
+    // 6. Arena contiguous cold-slot borrow, last-layer trim & return cleanup (O-08)
+    {
+        constexpr int L = 4, E = 8, TOT = L * E;
+        const size_t sb = 2 * MiB;
+        int pool_of[L] = {1, 0, 1, 1}; // pool 1 is arena_pool (layers 0, 2, 3), pool 0 is non-arena (layer 1)
+        size_t layer_eb[L] = {sb, 3 * MiB, sb, sb};
+        std::vector<int> slot_of(TOT, -1), owner(28, -1);
+        std::vector<unsigned char> ref(28, 1);
+        std::vector<char> dummy_host(TOT * 2), dummy_pool(24 * sb);
+        std::vector<const char*> host_gu(TOT), host_dn(TOT), ep_gu(TOT), ep_dn(TOT);
+        for (int i = 0; i < TOT; ++i) {
+            host_gu[i] = &dummy_host[i * 2];
+            host_dn[i] = &dummy_host[i * 2 + 1];
+            ep_gu[i] = host_gu[i];
+            ep_dn[i] = host_dn[i];
+        }
+        // Pool 0: s0 = 0, n = 4 (4 warm experts of layer 1, 4 cold experts in RAM = 12 MiB)
+        for (int e = 0; e < 4; ++e) {
+            const int id = 1 * E + e;
+            slot_of[id] = e;
+            owner[e] = id;
+        }
+        // Pool 1 (arena_pool): s0 = 4, n = 24 (all 24 experts of layers 0, 2, 3 initially warm, coldest first)
+        int as = 0;
+        for (int l : {0, 2, 3})
+            for (int e = 0; e < E; ++e, ++as) {
+                const int id = l * E + e, gs = 4 + as;
+                slot_of[id] = gs;
+                owner[gs] = id;
+                char* at = dummy_pool.data() + (size_t) as * sb;
+                ep_gu[id] = at;
+                ep_dn[id] = at + sb / 2;
+            }
+        int hand[fnx::EC_POOLS] = {}, lent[fnx::EC_POOLS] = {};
+        hand[1] = 4;
+
+        fnx::ExpertCache ec;
+        ec.n_pools = 2;
+        ec.n_slots = 28;
+        ec.arena_pool = 1;
+        ec.s0[0] = 0; ec.n[0] = 4; ec.slot_bytes[0] = 3 * MiB;
+        ec.s0[1] = 4; ec.n[1] = 24; ec.slot_bytes[1] = sb; ec.dn_off[1] = sb / 2;
+        ec.pool[1] = dummy_pool.data();
+        for (int l = 0; l < L; ++l) ec.pool_of[l] = pool_of[l];
+        ec.slot_of = slot_of.data();
+        ec.owner = owner.data();
+        ec.ref = ref.data();
+        ec.hand = hand;
+        ec.lent = lent;
+        ec.host_gu = host_gu.data();
+        ec.host_dn = host_dn.data();
+        ec.ep_gu = ep_gu.data();
+        ec.ep_dn = ep_dn.data();
+
+        // Simulate K/V already borrowing the coldest 2 slots [0, 2) of arena_pool.
+        fnx::pf_borrow_slots_host(ec, 0, 2);
+        check(ec.lent[1] == 2 && ec.hand[1] == 6, "borrow setup: K/V holds [0, 2)");
+        const int kv_evicted0 = 0 * E + 0, kv_evicted1 = 0 * E + 1;
+        check(slot_of[kv_evicted0] == -1 && slot_of[kv_evicted1] == -1, "borrow setup: K/V slots invalidated");
+
+        // Plan borrow excluding last layer (L - 1 = 3): layer 1 needs 12 MiB -> 12 slots [2, 14), which makes all 8 experts
+        // of layer 0 cold (16 MiB) -> converges at 2 x 16 MiB = 32 MiB = 16 slots [2, 18).
+        const auto plan = fnx::pf_plan_stage_borrow(L - 1, E, slot_of.data(), pool_of, layer_eb, 1, 4, 24, sb, 2, 512 * MiB);
+        check(plan.from == 2 && plan.to == 18 && plan.stage_bytes == 16 * MiB,
+              "borrow plan: fixed-point accounts for newly evicted layer-0/2 slots (8 cold * 2 MiB = 16 MiB -> 16 slots)");
+        check((size_t) (plan.to - plan.from) * sb >= 2 * plan.stage_bytes, "borrow plan: contiguous span covers 2x stage_bytes");
+
+        // Apply borrow [plan.from, plan.to) and verify isolation from K/V [0, 2) and hot tail [plan.to, 24).
+        std::vector<int> slot_snap = slot_of;
+        fnx::pf_borrow_slots_host(ec, plan.from, plan.to);
+        fnx::pf_invalidate_borrowed_slots(slot_snap.data(), TOT, ec.s0[1] + plan.from, ec.s0[1] + plan.to);
+        check(slot_snap == slot_of, "borrow apply: host slot_of invalidation matches ExpertCache");
+        check(ec.lent[1] == plan.to && ec.hand[1] == 4 + plan.to, "borrow apply: lent & hand moved past borrowed range");
+        for (int i = plan.from; i < plan.to; ++i)
+            check(owner[4 + i] == -1 && ref[4 + i] == 3, "borrow apply: borrowed slots marked empty & lent (ref=3)");
+        for (int i = plan.to; i < 24; ++i) {
+            const int hot_id = owner[4 + i];
+            check(hot_id >= 0 && slot_of[hot_id] == 4 + i && ep_gu[hot_id] != host_gu[hot_id], "borrow apply: hot slots untouched");
+        }
+
+        // Return borrowed slots [plan.from, plan.to) -> plan.from: K/V [0, 2) stays lent, returned slots become free (ref=0), no dangling slot_of.
+        fnx::pf_return_slots_host(ec, plan.from, plan.to);
+        check(ec.lent[1] == plan.from && ec.hand[1] == 4 + plan.from, "return apply: lent & hand restored to K/V boundary");
+        for (int i = 0; i < plan.from; ++i)
+            check(owner[4 + i] == -1 && ref[4 + i] == 3, "return apply: K/V lent slots stay protected (ref=3)");
+        for (int i = plan.from; i < plan.to; ++i)
+            check(owner[4 + i] == -1 && ref[4 + i] == 0, "return apply: returned slots empty & claimable (ref=0)");
+        for (int id = 0; id < TOT; ++id)
+            check(!(slot_of[id] >= 4 + plan.from && slot_of[id] < 4 + plan.to), "return apply: zero stale slot_of into returned stage memory");
+
+        // All-warm active layers (only last layer L - 1 has cold experts, trimmed by L - 1): borrows 0 slots.
+        std::vector<int> warm_slots(TOT, 4);
+        for (int e = 0; e < E; ++e) warm_slots[(L - 1) * E + e] = -1;
+        const auto zero_plan = fnx::pf_plan_stage_borrow(L - 1, E, warm_slots.data(), pool_of, layer_eb, 1, 4, 24, sb, 0, 512 * MiB);
+        check(zero_plan.from == 0 && zero_plan.to == 0 && zero_plan.stage_bytes == 0,
+              "borrow plan: last-layer cold experts excluded -> 0 slots borrowed");
     }
 
     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);

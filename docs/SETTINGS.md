@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载设置（5）
+## OmniTP 模型加载、预填充与显存设置（15）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -771,4 +771,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_HOST_Q8S_CONVERT` | `1` | 0 / 1 | 在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。 |
 | `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB） | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
 | `FNX_CONVERT_THREADS` | `auto` | auto / 0 / 1–256 | 并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。 |
+| `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
+| `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
+| `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |
+| `FNX_PF_STAGE_MIB` | `借用 512，独立 384` | 非负整数（MiB） | 每张卡每份专家暂存区的容量上限，共两份。设为 0 关闭暂存。 |
+| `FNX_PF_STAGE_SLICE_MIB` | `4` | 0–4096（MiB） | 每次向显卡搬运专家数据的分片上限。设为 0 不限制分片大小。 |
+| `FNX_PF_STREAM_PRIO` | `1` | 0 / 1 | 在 CUDA 上提高通信流优先级。设为 0 使用普通优先级。 |
+| `FNX_PF_STAGE_STAGGER` | `HostRing 且启用流优先级时为 1，否则为 0` | 0 / 1 | 将下一层的专家搬运分成两批错开提交。 |
+| `FNX_Q4_PF_ARENA` | `1` | 0 / 1 | Qwen4 自动选择预填充参数时，允许动态池移出冷专家以容纳一轮 4096 词。 |
+| `FNX_ARENA_STEP_MIB` | `64` | 0–65536（MiB） | 显存不足时，在缺口之外额外腾出的空间。单次上传规划首轮至少留 64 MiB。 |
+| `FNX_ARENA_RESERVE_MIB` | `512，部分 Flash-Next 配置为 320 或 384` | 非负整数（MiB） | 为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。 |
 
