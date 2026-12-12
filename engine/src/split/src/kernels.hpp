@@ -293,9 +293,11 @@ int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
 // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
 // indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
-// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
+// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated.
+// For one-hop decode, a non-null fused_q8 replaces the FP32 output and separate quantization.
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
-          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
+          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr,
+          void* fused_q8 = nullptr);
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
@@ -471,5 +473,118 @@ void topk_exchange(bool publish, int T, float* v, int* i, unsigned* err, float* 
 #endif
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
                 const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st, const unsigned* forward_err = nullptr);   // pen_par: per row repeat, freq, present
+
+// The standalone golden test and kernels.cu instantiate these same kernels.
+// Include the CUDA/HIP block_q8_1 layout before opting in.
+#ifdef FNX_ATT_MERGE_KERNELS
+namespace {
+__device__ __forceinline__ float wsum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float wmax(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+
+constexpr int ATT_OWN = NQH / NCARD;
+constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
+
+__device__ __forceinline__ void quantize_lane(float xi, size_t index, block_q8_1* q, int8_t* tq, float* td) {
+    const int lane = threadIdx.x & 31;
+    const float amax = wmax(fabsf(xi)), sum = wsum(xi);
+    const float d = amax / 127.0f;
+    const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+    block_q8_1& y = q[index / 32];
+    y.qs[lane] = qv;
+    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sum));
+    if (tq) {
+        tq[index] = qv;
+        if (lane == 0) td[index / 32] = __half2float(__float2half(d));
+    }
+}
+
+__global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td) {
+    const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= n / 32) return;
+    const float xi = x[(size_t) row * n + b * 32 + lane];
+    quantize_lane(xi, (size_t) row * n + b * 32 + lane, q, tq, td);
+}
+
+// (m, z, a) merged with (m2, z2, a2): the softmax of the union of their positions
+__device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2, float z2, float a2) {
+    const float mn = fmaxf(m, m2);
+    const float w1 = m == -INFINITY ? 0.f : __expf(m - mn), w2 = m2 == -INFINITY ? 0.f : __expf(m2 - mn);
+    z = w1 * z + w2 * z2;
+    a = w1 * a + w2 * a2;
+    m = mn;
+}
+
+// The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
+// sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
+// A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
+template <bool FuseQ8 = false>
+__global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg, const float* part, float* out, int T,
+                                                      const unsigned* tagp, int call, block_q8_1* q = nullptr,
+                                                      int8_t* tq = nullptr, float* td = nullptr) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
+    constexpr int W = HD + 2;
+    const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
+    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
+    auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
+    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    auto put = [&](unsigned long long* p, float v) {
+        // As in the sum ring, an aligned 64-bit store publishes the tag with its payload.
+        *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
+    };
+    auto take = [&](const unsigned long long* p) {
+        const long long t0 = clock64();
+        unsigned long long w;
+        for (;;) {
+            w = *(const volatile unsigned long long*) p;
+            if ((unsigned) (w >> 32) == tag) break;
+            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+#if !FNX_HIP && FNX_ARCH >= 70
+            // Only a one-hop device mailbox leaves next_in null.
+            if (FNX_ARCH != 75 || r.next_in != nullptr) __nanosleep(64);
+#endif
+        }
+        return __uint_as_float((unsigned) w);
+    };
+    for (int c = 0; c < NCARD; ++c) {   // push my partial of every other card's chunk to its owner
+        if (c == g) continue;
+        unsigned long long* in_c = (unsigned long long*) r.peer_in[c] + (tag & 1) * set_sz;
+        const int sl = slot_of(g, c);
+        put(word(in_c, sl, i), mine(c, i));
+        if (i == 0) {
+            put(word(in_c, sl, HD), mine(c, HD));
+            put(word(in_c, sl, HD + 1), mine(c, HD + 1));
+        }
+    }
+    unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
+    float m = 0.f, z = 0.f, a = 0.f;
+    for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
+        float m2, z2, a2;
+        if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
+        else {
+            const int sl = slot_of(src, g);
+            m2 = take(word(in, sl, HD)), z2 = take(word(in, sl, HD + 1)), a2 = take(word(in, sl, i));
+        }
+        if (src == 0) m = m2, z = z2, a = a2;
+        else att_merge(m, z, a, m2, z2, a2);
+    }
+    const int hg = g * ATT_OWN + hl;
+    static_assert(HD % 32 == 0);
+    const size_t index = ((size_t) t * ATT_OWN + hl) * HD + i;
+    const float xi = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    if constexpr (FuseQ8) quantize_lane(xi, index, q, tq, td);
+    else out[index] = xi;
+}
+}  // namespace
+#endif
 
 }  // namespace fnx

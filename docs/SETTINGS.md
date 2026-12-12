@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充与显存设置（15）
+## OmniTP 模型加载、预填充、解码与显存设置（20）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -781,4 +781,9 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_Q4_PF_ARENA` | `1` | 0 / 1 | Qwen4 自动选择预填充参数时，允许动态池移出冷专家以容纳一轮 4096 词。 |
 | `FNX_ARENA_STEP_MIB` | `64` | 0–65536（MiB） | 显存不足时，在缺口之外额外腾出的空间。单次上传规划首轮至少留 64 MiB。 |
 | `FNX_ARENA_RESERVE_MIB` | `512，部分 Flash-Next 配置为 320 或 384` | 非负整数（MiB） | 为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。 |
+| `FNX_IQ4_GU_GROUP` | `auto` | auto / 16 / 32 | 指定 Qwen4 IQ4_XS 门控和上投影的归约线程数。sm_75 双卡、上下文上限至少 512K、每次解码不超过 12 行时，自动模式对 NVLink 和 HostRing 单路使用 32，对启用对等通信的无草稿多路也使用 32。其他情况默认 16。改变归约宽度可能改变输出。 |
+| `FNX_QSA_PAR_SELECT` | `0` | 0 / 1 | 启用 QSA 并行选择。适合长上下文解码，短输入可能变慢。 |
+| `FNX_QSA_COALESCED_SCORE` | `1` | 0 / 1 | 解码时对 QSA 评分使用合并访存。设为 0 恢复原访存方式。 |
+| `FNX_QSA_PF_TILE` | `8` | 8 / 16 | 指定 QSA 预填充评分每块处理的行数。设为 16 恢复原分块。 |
+| `FNX_FUSE_ATT_Q8` | `0` | 0 / 1 | 单跳通信且注意力头均分时，将注意力归并与 Q8_1 量化合并执行。 |
 

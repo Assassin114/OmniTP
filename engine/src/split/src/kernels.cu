@@ -1,7 +1,6 @@
 #include <type_traits>
 // fnx kernels. Quantized dot products are ggml's (vecdotq.cuh) arithmetic in qdot.cuh, the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
-#include "kernels.hpp"
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -18,6 +17,8 @@
 #include <vector>
 
 #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
+#define FNX_ATT_MERGE_KERNELS
+#include "kernels.hpp"
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
 
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
@@ -35,17 +36,6 @@ void ck_launch(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ float wsum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float wmax(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float bf(uint16_t h) { return __uint_as_float((unsigned) h << 16); }
 __device__ __forceinline__ float f16(uint16_t h) { return __half2float(__ushort_as_half(h)); }
@@ -96,22 +86,6 @@ void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
             td = w.td + r * (n / 32);
             return;
         }
-}
-
-__global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td) {
-    const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (b >= n / 32) return;
-    const float xi = x[(size_t) row * n + b * 32 + lane];
-    const float amax = wmax(fabsf(xi)), sum = wsum(xi);
-    const float d = amax / 127.0f;
-    const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-    block_q8_1& y = q[(size_t) row * (n / 32) + b];
-    y.qs[lane] = qv;
-    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sum));
-    if (tq) {
-        tq[(size_t) row * n + b * 32 + lane] = qv;
-        if (lane == 0) td[(size_t) row * (n / 32) + b] = __half2float(__float2half(d));
-    }
 }
 
 // ---------------------------------------------------------------- jobs of quantized matrix x vectors
@@ -576,8 +550,7 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
-constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
+constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK;
 struct AttPart {
     float m, z;
 };
@@ -700,15 +673,6 @@ __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const At
     }
 }
 
-// (m, z, a) merged with (m2, z2, a2): the softmax of the union of their positions
-__device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2, float z2, float a2) {
-    const float mn = fmaxf(m, m2);
-    const float w1 = m == -INFINITY ? 0.f : __expf(m - mn), w2 = m2 == -INFINITY ? 0.f : __expf(m2 - mn);
-    z = w1 * z + w2 * z2;
-    a = w1 * a + w2 * a2;
-    m = mn;
-}
-
 // the cards' partials reduced onto each head's card (chunk c: heads [ATT_OWN c, ATT_OWN (c + 1))) in NCARD - 1 hops on
 // the ring: card g sends its partial of chunk g - 1 to g + 1; each card after merges its own into it and sends it on,
 // until the chunk's card, which merges its own last and applies the gate: out[t][h - ATT_OWN g] for its heads. fp32 LL
@@ -764,62 +728,6 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         const int hg = g * ATT_OWN + hl;
         out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
-}
-
-// The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
-// sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
-// A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
-__global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg, const float* part, float* out, int T,
-                                                      const unsigned* tagp, int call) {
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
-    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
-    constexpr int W = HD + 2;
-    const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
-    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
-    auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
-    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
-    auto put = [&](unsigned long long* p, float v) {
-        // As in the sum ring, an aligned 64-bit store publishes the tag with its payload.
-        *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
-    };
-    auto take = [&](const unsigned long long* p) {
-        const long long t0 = clock64();
-        unsigned long long w;
-        for (;;) {
-            w = *(const volatile unsigned long long*) p;
-            if ((unsigned) (w >> 32) == tag) break;
-            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
-#if !FNX_HIP && FNX_ARCH >= 70
-            // Only a one-hop device mailbox leaves next_in null.
-            if (FNX_ARCH != 75 || r.next_in != nullptr) __nanosleep(64);
-#endif
-        }
-        return __uint_as_float((unsigned) w);
-    };
-    for (int c = 0; c < NCARD; ++c) {   // push my partial of every other card's chunk to its owner
-        if (c == g) continue;
-        unsigned long long* in_c = (unsigned long long*) r.peer_in[c] + (tag & 1) * set_sz;
-        const int sl = slot_of(g, c);
-        put(word(in_c, sl, i), mine(c, i));
-        if (i == 0) {
-            put(word(in_c, sl, HD), mine(c, HD));
-            put(word(in_c, sl, HD + 1), mine(c, HD + 1));
-        }
-    }
-    unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
-    float m = 0.f, z = 0.f, a = 0.f;
-    for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
-        float m2, z2, a2;
-        if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
-        else {
-            const int sl = slot_of(src, g);
-            m2 = take(word(in, sl, HD)), z2 = take(word(in, sl, HD + 1)), a2 = take(word(in, sl, i));
-        }
-        if (src == 0) m = m2, z = z2, a = a2;
-        else att_merge(m, z, a, m2, z2, a2);
-    }
-    const int hg = g * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
 __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
@@ -1565,11 +1473,18 @@ void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t*
 }
 
 namespace {
+#if !FNX_HIP
+bool idx_parallel_select() {
+    static const bool enabled = env_flag("FNX_QSA_PAR_SELECT");
+    return enabled;
+}
+#endif
+
 void idx_select(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, LaneRows lr, unsigned* workspace, cudaStream_t s) {
 #if !FNX_HIP
-    if (workspace) {
-        idx_select_split(scores, cells, n_cells, max_pools, pos0, T, card, lr, workspace, s);
+    if (workspace && T <= MAXT && max_pools >= QSA_PAR_MIN) {
+        idx_select_split(scores, cells, n_cells, max_pools, pos0, T, card, lr, workspace, s, idx_parallel_select());
         return;
     }
 #endif
@@ -1578,24 +1493,34 @@ void idx_select(const float* scores, int* cells, int* n_cells, int max_pools, co
     else k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, lr);
 }
 
-void idx_score(const float* q, const __half* pooled, KvPages g, float* scores, int max_pools,
+template <bool Coalesced>
+void idx_score_impl(const float* q, const __half* pooled, KvPages g, float* scores, int max_pools,
                const int* pos0, LaneRows lr, int T, bool grouped, cudaStream_t s) {
 #if !FNX_HIP && FNX_ARCH >= 70
     static const bool tc_decode = env_int("FNX_QSA_TC_DECODE", 1) != 0;
     if (T >= 12 && tc_decode) {
-        k_idx_score_decode<<<(max_pools + QSC_KEYS - 1) / QSC_KEYS, 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+        k_idx_score_decode<Coalesced><<<(max_pools + QSC_KEYS - 1) / QSC_KEYS, 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
         return;
     }
     if (!tc_decode) {
-        k_idx_score_shared<<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+        k_idx_score_shared<Coalesced><<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
         return;
     }
 #endif
     static const bool shared = FNX_ARCH == 75 && env_int("FNX_QSA_SHARED", 1) != 0;
     if (shared && grouped && T > 1)
-        k_idx_score_shared<<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
+        k_idx_score_shared<Coalesced><<<dim3((max_pools + 255) / 256, (T + 3) / 4), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr, T);
     else
-        k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr);
+        k_idx_score<Coalesced><<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pooled, g, scores, max_pools, pos0, lr);
+}
+
+void idx_score(const float* q, const __half* pooled, KvPages g, float* scores, int max_pools,
+               const int* pos0, LaneRows lr, int T, bool grouped, cudaStream_t s) {
+#if !FNX_HIP
+    static const bool coalesced = env_int("FNX_QSA_COALESCED_SCORE", 1) != 0;
+    if (coalesced) return idx_score_impl<true>(q, pooled, g, scores, max_pools, pos0, lr, T, grouped, s);
+#endif
+    idx_score_impl<false>(q, pooled, g, scores, max_pools, pos0, lr, T, grouped, s);
 }
 }  // namespace
 
@@ -1603,8 +1528,14 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
                 int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
-                                                                                                         pos0, T);
+    const int blocks = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
+#if !FNX_HIP
+    static const auto rows = env_int("FNX_QSA_PF_TILE", 8);
+    if (rows != 8 && rows != 16) throw std::runtime_error("FNX_QSA_PF_TILE must be 8 or 16");
+    if (rows == 8) k_idx_score_tc<8><<<dim3(blocks, (T + 7) / 8), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    else
+#endif
+        k_idx_score_tc<16><<<dim3(blocks, (T + 15) / 16), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
@@ -1628,6 +1559,7 @@ int qsa_rows() { return QSA_ROWS; }
 
 size_t qsa_workspace_words(int max_pools) {
 #if !FNX_HIP
+    if (idx_parallel_select() && max_pools >= QSA_PAR_MIN) return idx_workspace_words();
     static const bool enabled = FNX_ARCH == 75 && env_flag("FNX_QSA_SPLIT_HIST");
     if (enabled && max_pools >= 65536) return idx_workspace_words();
 #endif
@@ -1688,8 +1620,9 @@ int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
-          int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
+          int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells, void* fused_q8) {
     ring_call_check(call, "attn");
+    if (fused_q8 && !ar.onehop) throw std::runtime_error("attn: fused Q8 requires one-hop merge");
     float* acc = scratch;
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
@@ -1699,7 +1632,13 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    if (fused_q8) {
+        int8_t* tq;
+        float* td;
+        twin_of(fused_q8, ATT_OWN * HD, tq, td);
+        k_att_merge_a2a<true><<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, nullptr, T, tag, call,
+                                                             (block_q8_1*)fused_q8, tq, td);
+    } else if (ar.onehop) k_att_merge_a2a<false><<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
 }
@@ -1721,7 +1660,7 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    if (ar.onehop) k_att_merge_a2a<false><<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
 }

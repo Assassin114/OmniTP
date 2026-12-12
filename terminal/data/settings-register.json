@@ -71598,6 +71598,66 @@
    "where": {
     "engine/src/split/src/engine.cu": "\"FNX_ARENA_RESERVE_MIB\""
    }
+  },
+  {
+   "name": "FNX_IQ4_GU_GROUP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "auto",
+   "values": "auto / 16 / 32",
+   "note": "指定 Qwen4 IQ4_XS 门控和上投影的归约线程数。sm_75 双卡、上下文上限至少 512K、每次解码不超过 12 行时，自动模式对 NVLink 和 HostRing 单路使用 32，对启用对等通信的无草稿多路也使用 32。其他情况默认 16。改变归约宽度可能改变输出。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_IQ4_GU_GROUP\""
+   }
+  },
+  {
+   "name": "FNX_QSA_PAR_SELECT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "启用 QSA 并行选择。适合长上下文解码，短输入可能变慢。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_QSA_PAR_SELECT\""
+   }
+  },
+  {
+   "name": "FNX_QSA_COALESCED_SCORE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "解码时对 QSA 评分使用合并访存。设为 0 恢复原访存方式。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_QSA_COALESCED_SCORE\""
+   }
+  },
+  {
+   "name": "FNX_QSA_PF_TILE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "8",
+   "values": "8 / 16",
+   "note": "指定 QSA 预填充评分每块处理的行数。设为 16 恢复原分块。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_QSA_PF_TILE\""
+   }
+  },
+  {
+   "name": "FNX_FUSE_ATT_Q8",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "单跳通信且注意力头均分时，将注意力归并与 Q8_1 量化合并执行。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_FUSE_ATT_Q8\""
+   }
   }
  ]
 }

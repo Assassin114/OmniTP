@@ -1355,8 +1355,11 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, b.qsa_hist);
     project_qkv(L, b, T);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
-    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+    static const bool fuse_q8 = env_flag("FNX_FUSE_ATT_Q8");
+    const bool fused = fuse_q8 && b.att_ring.onehop && w.nq == NQH / NCARD;
+    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st,
+         b.qsa_cells, b.qsa_ncells, fused ? b.xq : nullptr);
+    if (!fused) quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.xq, b.bo_a, b, T);
 }
 
@@ -1423,11 +1426,18 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (live && !cold) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st,
                             plan_in_router || b.ec_stats ? nullptr : b.jobs_gu, b.njobs);
     }
-    // At 512K on sm75 TP2, the wider IQ4_XS reduction restores the
-    // draft's acceptance with the long prompt and saves a decode round.
-    // Target-only lanes need the same reduction as a single target-only lane.
-    const bool wide_iq4 = FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && b.ring.peer &&
-                         max_ctx_ >= 512 * 1024 && (lanes_.size() == 1 || (!mtp_ && !df2_on()));
+    // Keep single-lane draft and target reductions identical across transports.
+    // Multi-lane target-only runs retain the existing peer policy.
+    static const int iq4_group = [] {
+        const char* v = std::getenv("FNX_IQ4_GU_GROUP");
+        if (!v || !std::strcmp(v, "auto")) return 0;
+        if (!std::strcmp(v, "16")) return 16;
+        if (!std::strcmp(v, "32")) return 32;
+        throw std::runtime_error("FNX_IQ4_GU_GROUP must be auto, 16 or 32");
+    }();
+    const bool wide_iq4 = iq4_group ? iq4_group == 32 :
+        FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && T <= 12 && max_ctx_ >= 512 * 1024 &&
+        (lanes_.size() == 1 || (b.ring.peer && !mtp_ && !df2_on()));
     moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st,
                 sh_in ? &L.sh_down.s : nullptr, ffs, b.sh_gu, b.part + (size_t) P * N, wide_iq4);
     if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);

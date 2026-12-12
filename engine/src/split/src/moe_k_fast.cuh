@@ -48,8 +48,9 @@ void gu_k_launch_lanes(int T, const MoeW& w, const Job* jobs, const int* njobs, 
 template <GgmlType TA>
 void gu_k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out,
                  cudaStream_t stream, const ShexpDown& sd = {}, bool wide_iq4 = false) {
-    if constexpr (TA == T_IQ4_XS && FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HOSTRING) {
-        if (wide_iq4 && T <= 12) {
+    if constexpr (TA == T_IQ4_XS && FNX_Q4_35B && FNX_ARCH == 75) {
+        static_assert((N / qtraits<TA>::qk) % (32 / moe_k_groups<TA>) == 0);
+        if (wide_iq4) {
             gu_k_launch_lanes<TA, 32>(T, w, jobs, njobs, njobs_max, y, out, stream, sd);
             return;
         }
