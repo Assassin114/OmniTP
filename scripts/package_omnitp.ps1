@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^v\d+\.\d+\.\d+([.-][A-Za-z0-9.-]+)?$')]
-    [string]$Version = 'v0.1.0',
+    [string]$Version = 'v0.2.0',
     [ValidateSet('75', '80', '86', '89', '90', '120')]
     [string]$Arch = '75',
     [ValidateRange(2, 8)]
@@ -101,7 +101,19 @@ try {
     foreach ($name in @('serve_omnitp.py', 'export_tokenizer.py')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $staging 'scripts')
     }
-    Copy-Item -LiteralPath (Join-Path $repo 'terminal/tools/dflash2_pack.py') -Destination (Join-Path $staging 'scripts')
+    # Reuse the bundled converter. Its CLI treats --help as a missing argument.
+    $packEntry = @'
+from pathlib import Path
+import runpy
+import sys
+
+converter = runpy.run_path(str(Path(__file__).resolve().parents[1] / "terminal/tools/dflash2_pack.py"))
+if sys.argv[1:] in (["-h"], ["--help"]):
+    print(converter["__doc__"].replace("tools/dflash2_pack.py", "scripts/dflash2_pack.py"))
+else:
+    converter["main"]()
+'@
+    [IO.File]::WriteAllText((Join-Path $staging 'scripts/dflash2_pack.py'), $packEntry, $utf8)
 
     # Python modules reachable from the service and tokenizer, including lazy imports.
     $terminal = Join-Path $repo 'terminal'

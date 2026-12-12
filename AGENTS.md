@@ -8,9 +8,10 @@
   Linux 用 [scripts/build_omnitp.sh](scripts/build_omnitp.sh)。
 - 构建在 `../OmniTP-build/` 生成统一入口 `omnitp.exe`（Linux 为 `omnitp`）和 `engines/` 模块目录。入口根据 GGUF 几何和显卡 P2P 自动选择模型和传输。
 - 部署服务时，从 [configs/](configs/) 选 `omnitp-win.json` 或 `omnitp-linux.json`，用 [scripts/export_tokenizer.py](scripts/export_tokenizer.py) 导出分词器，再运行 [scripts/serve_omnitp.py](scripts/serve_omnitp.py)。显式传输模板仍可用。
-- 用 [scripts/package_omnitp.ps1](scripts/package_omnitp.ps1) 生成 v0.1.0 Windows 绿色包。包内的 `runtime/` 由启动器加入引擎的运行路径。
+- 用 [scripts/package_omnitp.ps1](scripts/package_omnitp.ps1) 生成 v0.2.0 Windows 绿色包，指定 `-OutDir ..\OmniTP-release-packages\v0.2.0` 隔离旧版校验清单。解压后无需克隆仓库。包内的 `runtime/` 由启动器加入引擎的运行路径。
 - 读 [README.md](README.md) 或 [README_EN.md](README_EN.md) 查看使用步骤与平台验证状态，
   读 [OMNITP.md](OMNITP.md) 查看引擎设计与维护流程。
+- 引用 Qwen4 / HostRing DFlash2、`--batch 4 --spec 0`、`--kv-expand-reserve-mib` 和 Flash-Next 预填充时，核对 [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)。绿色包用 `scripts/dflash2_pack.py` 转换草稿，Qwen4 词表为 `data/draft_vocab_qwen_64k.bin`。
 - 引用 v0.1.0 实测时，核对 [实测报告](docs/BENCHMARKS_V010_2080TI.md)
   与 [60 项并发实测 CSV](docs/benchmarks/v010-conc-matrix.csv)。首页图表用 `python tools/render_readme_charts.py` 重绘。
 - 同步 Strata 时，在单独分支运行 `git fetch upstream --no-tags`。自 `v0.1.0` 起的本仓标签专用于 OmniTP 发布。

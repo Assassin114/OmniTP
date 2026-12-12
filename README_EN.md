@@ -2,16 +2,29 @@
 
 **A local inference engine that runs 512K-context models with native Windows two-GPU tensor parallelism on a pair of RTX 2080 Ti 22GB cards.**
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20Verified%20%7C%20Linux%20Source-informational)](#hardware-and-platform-validation)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20Verified%20%28sm__80%E2%80%93sm__120%20Source%29-76b900)](#hardware-and-platform-validation)
 
-[简体中文](README.md) · **English** · [Benchmarks](#benchmarks-dual-rtx-2080-ti-22gb) · [Quick start](#quick-start) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
+[简体中文](README.md) · **English** · [Benchmarks](#benchmarks-dual-rtx-2080-ti-22gb) · [Quick start](#quick-start) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
 
 > Measured so far on: Windows 11 · dual RTX 2080 Ti 22GB (VRAM-modded). Other platforms: see [hardware and platform validation](#hardware-and-platform-validation).
 
-OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL. The `v0.1.0` results below come from one Windows 11 PC and cover the [concurrency matrix with 60/60 passing runs](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix), long prompts, and a same-PC comparison. The `4 × 256K` run uses `--max-new 640` and expands the KV pool with `FNX_KV_EXPAND_RESERVE_MIB=1024`. All other speed runs generate 256 tokens per request.
+OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL.
+
+## What's new in v0.2.0
+
+Measured on the same two RTX 2080 Ti 22GB cards. Pairs show NVLink / HostRing. See [v0.2.0 results and limits](docs/BENCHMARKS_V020_2080TI.md).
+
+- **Qwen4 DFlash2** runs on both transports. One 480K prompt decoded at 151.13 tok/s on NVLink. Four 256K prompts reached 260.19 / 242.49 tok/s, below the previous MTP results of 319.6 / 289.2.
+- **Concurrent decoding without a draft** reached 369.96 / 335.27 tok/s in total with four 8K Qwen4 prompts (`--batch 4 --spec 0`).
+- **Flash-Next prefill** improved by 64.76% / 98.40% for Q2_0 at 16 × 4K and 232.36% / 206.64% for UD-Q4_K_XL at 1 × 4K, compared with the previous defaults using MTP.
+- **The portable Windows package** includes the service scripts. No Git checkout is required.
+
+## v0.1.0 baseline
+
+The `v0.1.0` results below come from one Windows 11 PC and cover the [concurrency matrix with 60/60 passing runs](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix), long prompts, and a same-PC comparison. The `4 × 256K` run uses `--max-new 640` and expands the KV pool with `FNX_KV_EXPAND_RESERVE_MIB=1024`. All other speed runs generate 256 tokens per request.
 
 <table>
 <tr>
@@ -119,7 +132,7 @@ Against llama.cpp's faster `layer` mode, OmniTP NVLink decodes after 8K at 1.84�
 
 ### Qwen3.8-Flash-Next concurrency (128K pool · 4K → 256 per request)
 
-Two-GPU concurrency is working in `v0.1.0` for the three quantizations below, all with external MTP (`--spec 4`). The 16 × 8K probe produced no full-overlap window, so the formal matrix uses 4K per request. `v0.2.0` focuses on optimizing this model. Throughput is listed as NVLink / HostRing.
+Two-GPU concurrency is working in `v0.1.0` for the three quantizations below, all with external MTP (`--spec 4`). The 16 × 8K probe produced no full-overlap window, so the formal matrix uses 4K per request. Throughput is listed as NVLink / HostRing.
 
 **Qwen3.8-Flash-Next · Q2_0** — Total decode reaches 348.4 / 305.5 tok/s at 16 requests.
 
@@ -147,16 +160,14 @@ NVLink, 64K pool, one 8K prompt, and 256 generated tokens.
 
 ### Path A · Download the portable Windows package (dual-GPU sm_75)
 
-Install an NVIDIA driver compatible with CUDA 13.5, Python 3.10+ and Git. The package includes the CUDA and Visual C++ runtimes, so neither CUDA Toolkit nor Visual Studio is required. Run these commands in PowerShell to download and extract the package from the [v0.1.0 release](https://github.com/Assassin114/OmniTP/releases/tag/v0.1.0):
+Install Python 3.10+ and an NVIDIA driver compatible with CUDA 13.5. The archive includes the CUDA and Visual C++ runtimes. No Git checkout, CUDA Toolkit or Visual Studio is needed. From the folder containing the v0.2.0 archive, run in PowerShell:
 
 ```powershell
-git clone --branch main https://github.com/Assassin114/OmniTP.git
-Set-Location OmniTP
-curl.exe -fL https://github.com/Assassin114/OmniTP/releases/download/v0.1.0/OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -o ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip
-Expand-Archive -LiteralPath ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -DestinationPath ../OmniTP-build
+Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
+Set-Location .\OmniTP-v0.2.0
 ```
 
-Continue with “Download the model and start the server” from the repository root. To use the bundled configuration directly, follow `QUICKSTART.txt` from the extracted folder. Its `./omnitp.exe`, `./models` and `./tokenizer` paths are relative to the working directory.
+Skip Path B and continue below from this extracted folder. See `QUICKSTART.txt` for an offline copy of the instructions.
 
 ### Path B · Build from source (Windows or Linux)
 
@@ -174,7 +185,7 @@ Change `Arch` / `ARCH` and `Cards` / `CARDS` to target other compute capabilitie
 
 ### Download the model and start the server
 
-Run these commands from the repository root for either path. The two Qwen4 Q4 shards are about 32 GB in total.
+Use the extracted folder for Path A and the repository root for Path B. The two Qwen4 Q4 shards are about 32 GB in total.
 
 ```sh
 python -m pip install -r terminal/requirements.txt huggingface_hub
@@ -182,10 +193,10 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir ./mod
 python scripts/export_tokenizer.py --gguf models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out .
 ```
 
-On Windows:
+Windows (Path A). For Path B, replace `.\omnitp.exe` with `../OmniTP-build/omnitp.exe`.
 
 ```powershell
-../OmniTP-build/omnitp.exe --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+.\omnitp.exe --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 python scripts/serve_omnitp.py --config configs/omnitp-win.json --port 8080
 ```
 
@@ -210,7 +221,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 ### Select a transport, enable MTP or run Flash-Next
 
 - **Transport.** Auto uses the NVLink module when every GPU pair supports P2P in both directions and the module is installed. Otherwise it uses HostRing. To force HostRing, use the [Windows template](configs/omnitp-q4-win-hostring.json) or [Linux template](configs/omnitp-q4-linux-hostring.json), set `OMNITP_TRANSPORT=hostring` (PowerShell uses `$env:OMNITP_TRANSPORT = 'hostring'`), or add `"--omnitp-transport", "hostring"` to the config's `args`. Set `OMNITP_CARDS` to select a card count. The default is all visible cards.
-- **MTP and four concurrent requests.** Download the MTP file below. Add `"--mtp", "./models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"` to `args`, change `"--spec", "0"` to `"--spec", "4"` and `"--batch", "1"` to `"--batch", "4"`. `--spec 0` supports one request at a time.
+- **MTP and four concurrent requests.** Download the MTP file below. Add `"--mtp", "./models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"` to `args`, change `"--spec", "0"` to `"--spec", "4"` and `"--batch", "1"` to `"--batch", "4"`.
+- **No draft.** Set `--batch 4 --spec 0` in the config's `args`. To reserve free memory during KV expansion, add `"--kv-expand-reserve-mib", "1024"`. Remove `FNX_KV_EXPAND_RESERVE_MIB` or set it to the same value.
+- **Qwen4 DFlash2.** Supply matching draft weights and configuration. In the portable folder run `python scripts/dflash2_pack.py model.safetensors config.json out.pack --q4_0 --q4_0-selector`. Replace `"--spec", "0"` with `"--spec", "6", "--draft", "dflash2", "--draft-model", "./out.pack", "--draft-vocab", "./data/draft_vocab_qwen_64k.bin", "--draft-conf", "0.35"`. Omit `--mtp`. Use the HostRing template to force HostRing. In a source checkout use `terminal/tools/dflash2_pack.py` and `engine/src/split/data/draft_vocab_qwen_64k.bin`.
 - **Flash-Next.** Download and export its tokenizer using the last two commands below. Set `--native` to the shown GGUF, `tokenizer` to `./flash-next/tokenizer` and `model_name` to `Qwen3.8-Flash-Next-Q2_0`. Start with `--max-context 65536 --batch 1 --spec 0`. The launcher selects the `fnx` module automatically. If you built from source, run Path B with `fnx` to add the module.
 
 ```sh
@@ -293,6 +306,6 @@ Please include six items in a community report:
 
 ## Roadmap and acknowledgments
 
-`v0.2.0` focuses on speeding up `Qwen3.8-Flash-Next`, starting with longer active inputs and higher-precision quantizations. OmniTP uses the [MIT license](LICENSE) and builds on [Niko1221/Strata](https://github.com/Niko1221/Strata) and [johnfink8/sfnx](https://github.com/johnfink8/sfnx).
+OmniTP uses the [MIT license](LICENSE) and builds on [Niko1221/Strata](https://github.com/Niko1221/Strata) and [johnfink8/sfnx](https://github.com/johnfink8/sfnx).
 
-[Engineering and maintenance](OMNITP.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)
+[Engineering and maintenance](OMNITP.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)

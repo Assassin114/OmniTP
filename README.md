@@ -2,16 +2,29 @@
 
 **在两张 RTX 2080 Ti 22GB 上，用原生 Windows 双卡张量并行跑 512K 长上下文的本地推理引擎。**
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%20%7C%20Linux%20%E6%BA%90%E7%A0%81%E9%80%82%E9%85%8D-informational)](#硬件和平台验证)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%EF%BC%88sm__80%E2%80%93sm__120%20%E6%BA%90%E7%A0%81%EF%BC%89-76b900)](#硬件和平台验证)
 
-**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
+**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
 
 > 当前实测覆盖：Windows 11 · 双 RTX 2080 Ti 22GB（扩容版）。其他平台的状态见[硬件和平台验证](#硬件和平台验证)。
 
-OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。下面是同一台 Windows 11 机器上的 `v0.1.0` 实测，包含 [60/60 条通过的并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)和原有长文、同机对照。其中 `4 × 256K` 使用 `--max-new 640` 与 `FNX_KV_EXPAND_RESERVE_MIB=1024` 扩池，其余速度测试每路输出 256 词元。
+OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。
+
+## v0.2.0 核心升级与实测亮点
+
+同一台双 RTX 2080 Ti 22GB 上的新增实测，双列数字依次为 NVLink / HostRing。详见 [v0.2.0 实测与限制](docs/BENCHMARKS_V020_2080TI.md)。
+
+- **Qwen4 DFlash2** 支持两种传输。单路 480K 在 NVLink 上解码 151.13 tok/s。四路各 256K 为 260.19 / 242.49 tok/s，低于旧版 MTP 的 319.6 / 289.2。
+- **无草稿并发** 支持 `--batch 4 --spec 0`。Qwen4 四路各 8K 合计解码 369.96 / 335.27 tok/s。
+- **Flash-Next 预填充** 在 Q2_0 的 16 × 4K 上提高 64.76% / 98.40%，在 UD-Q4_K_XL 的单路 4K 上提高 232.36% / 206.64%（MTP，同配置旧默认值对照）。
+- **Windows 绿色包** 自带启动与服务脚本，无需克隆仓库。
+
+## v0.1.0 历史基线
+
+下面是同一台 Windows 11 机器上的 `v0.1.0` 实测，包含 [60/60 条通过的并发矩阵](docs/BENCHMARKS_V010_2080TI.md#concurrency-matrix)和原有长文、同机对照。其中 `4 × 256K` 使用 `--max-new 640` 与 `FNX_KV_EXPAND_RESERVE_MIB=1024` 扩池，其余速度测试每路输出 256 词元。
 
 <table>
 <tr>
@@ -119,7 +132,7 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 
 ### Qwen3.8-Flash-Next 并发实测（128K 池 · 每路 4K → 256）
 
-`v0.1.0` 已跑通以下三种量化的双卡并发，统一加载外置 MTP（`--spec 4`）。16 × 8K 探测未获得全重叠窗口，正式矩阵统一为每路 4K。`v0.2.0` 将重点优化该模型。下列吞吐依次为 NVLink / HostRing。
+`v0.1.0` 已跑通以下三种量化的双卡并发，统一加载外置 MTP（`--spec 4`）。16 × 8K 探测未获得全重叠窗口，正式矩阵统一为每路 4K。下列吞吐依次为 NVLink / HostRing。
 
 **Qwen3.8-Flash-Next · Q2_0** — 16 路聚合解码为 348.4 / 305.5 tok/s。
 
@@ -147,16 +160,14 @@ NVLink、64K 池、单路输入 8K、生成 256 词元。
 
 ### 路径 A · 下载 Windows 绿色包（双卡 sm_75）
 
-安装支持 CUDA 13.5 的 NVIDIA 驱动、Python 3.10+ 和 Git。绿色包内附 CUDA 和 Visual C++ 运行库，无需安装 CUDA Toolkit 或 Visual Studio。在 PowerShell 执行以下命令，直接下载并解压 [v0.1.0 发布页](https://github.com/Assassin114/OmniTP/releases/tag/v0.1.0) 中的绿色包：
+安装 Python 3.10+ 和支持 CUDA 13.5 的 NVIDIA 驱动。包内已附 CUDA 与 Visual C++ 运行库，无需克隆仓库，也无需安装 CUDA Toolkit 或 Visual Studio。在 v0.2.0 压缩包所在目录打开 PowerShell。
 
 ```powershell
-git clone --branch main https://github.com/Assassin114/OmniTP.git
-Set-Location OmniTP
-curl.exe -fL https://github.com/Assassin114/OmniTP/releases/download/v0.1.0/OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -o ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip
-Expand-Archive -LiteralPath ../OmniTP-v0.1.0-win64-sm75-cuda13.5.zip -DestinationPath ../OmniTP-build
+Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
+Set-Location .\OmniTP-v0.2.0
 ```
 
-接着在当前仓库目录执行下方「下载模型并启动」。若要独立使用包内配置，在解压目录运行包内的 `QUICKSTART.txt` 所列命令。包内配置的 `./omnitp.exe`、`./models` 和 `./tokenizer` 都从当前工作目录解析。
+跳过路径 B，在解压目录继续执行下方“下载模型并启动”。包内 `QUICKSTART.txt` 也列出了操作步骤。
 
 ### 路径 B · 从源码编译（Windows / Linux）
 
@@ -174,7 +185,7 @@ MODEL=q4_35b ARCH=75 TRANSPORT=both CARDS=2 RUN_TESTS=1 bash scripts/build_omnit
 
 ### 下载模型并启动
 
-在仓库根目录执行。两条路径共用这些步骤，Qwen4 Q4 两个分卷约 32 GB。
+路径 A 在解压目录执行，路径 B 在仓库根目录执行。Qwen4 Q4 两个分卷约 32 GB。
 
 ```sh
 python -m pip install -r terminal/requirements.txt huggingface_hub
@@ -182,10 +193,10 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir ./mod
 python scripts/export_tokenizer.py --gguf models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out .
 ```
 
-Windows：
+Windows 路径 A 使用以下命令。路径 B 请把 `.\omnitp.exe` 换成 `../OmniTP-build/omnitp.exe`。
 
 ```powershell
-../OmniTP-build/omnitp.exe --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+.\omnitp.exe --omnitp-dry-run --native models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 python scripts/serve_omnitp.py --config configs/omnitp-win.json --port 8080
 ```
 
@@ -210,7 +221,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 ### 切换传输、开启 MTP 或运行 Flash-Next
 
 - **传输**：默认检测参与显卡间的双向 P2P。连通且有 NVLink 模块时选 NVLink，其余情况选 HostRing。强制 HostRing 可用 [Windows 模板](configs/omnitp-q4-win-hostring.json) 或 [Linux 模板](configs/omnitp-q4-linux-hostring.json)。也可以设置 `OMNITP_TRANSPORT=hostring`（PowerShell 用 `$env:OMNITP_TRANSPORT = 'hostring'`），或在配置 `args` 里加入 `"--omnitp-transport", "hostring"`。需要指定卡数时用 `OMNITP_CARDS`，默认使用全部可见卡。
-- **MTP 和 4 路并发**：先执行下方下载命令。然后在配置 `args` 中加入 `"--mtp", "./models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"`，将 `"--spec", "0"` 改为 `"--spec", "4"`，将 `"--batch", "1"` 改为 `"--batch", "4"`。`--spec 0` 只支持单路。
+- **MTP 和 4 路并发**：先执行下方下载命令。然后在配置 `args` 中加入 `"--mtp", "./models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"`，将 `"--spec", "0"` 改为 `"--spec", "4"`，将 `"--batch", "1"` 改为 `"--batch", "4"`。
+- **无草稿并发** 在配置的 `args` 中把 `--batch` 改为 `4`，保留 `--spec 0`。扩池时如需预留显存，加入 `"--kv-expand-reserve-mib", "1024"`。环境变量 `FNX_KV_EXPAND_RESERVE_MIB` 请取消或设为相同值。
+- **Qwen4 DFlash2** 自备匹配的草稿权重和配置。在绿色包目录执行 `python scripts/dflash2_pack.py model.safetensors config.json out.pack --q4_0 --q4_0-selector`。将 `"--spec", "0"` 替换成 `"--spec", "6", "--draft", "dflash2", "--draft-model", "./out.pack", "--draft-vocab", "./data/draft_vocab_qwen_64k.bin", "--draft-conf", "0.35"`，不要同时添加 `--mtp`。指定 HostRing 可用上面的传输模板。源码路径分别为 `terminal/tools/dflash2_pack.py` 和 `engine/src/split/data/draft_vocab_qwen_64k.bin`。
 - **Flash-Next**：执行下方两条 Flash-Next 命令，再把配置的 `--native` 值换成下方 GGUF、`tokenizer` 改为 `./flash-next/tokenizer`、`model_name` 改为 `Qwen3.8-Flash-Next-Q2_0`，用 `--max-context 65536 --batch 1 --spec 0` 启动。启动器会自动选择 `fnx` 模块；若源码编译时没有构建它，先重复路径 B 的编译并指定 `fnx`。
 
 ```sh
@@ -293,6 +306,6 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 
 ## 路线图与致谢
 
-`v0.2.0` 将重点深度优化 `Qwen3.8-Flash-Next`，优先覆盖更长的活跃输入和更高精度的量化。OmniTP 使用 [MIT 协议](LICENSE)，感谢 [Niko1221/Strata](https://github.com/Niko1221/Strata) 和 [johnfink8/sfnx](https://github.com/johnfink8/sfnx)。
+OmniTP 使用 [MIT 协议](LICENSE)，感谢 [Niko1221/Strata](https://github.com/Niko1221/Strata) 和 [johnfink8/sfnx](https://github.com/johnfink8/sfnx)。
 
-[工程与维护说明](OMNITP.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)
+[工程与维护说明](OMNITP.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)
