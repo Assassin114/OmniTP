@@ -135,7 +135,7 @@ public:
     // graphs then carry the tap kernels). Lane i's drafter is Bridge lane i. Windows (verify, verify_rows) tap their rows on the drafter's card; after
     // the commit, df2_draft gives the drafts for the next window from the kept rows. Prompt reads (prefill) tap the last 2048 positions of each
     // segment into a host ring per lane that the drafter takes at its first round
-    void df2_attach(df2::Bridge& br);
+    void df2_attach(df2::Bridge& br, bool tap_block = false);
     bool df2_on() const { return df2_ != nullptr; }
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
@@ -396,6 +396,7 @@ private:
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
     // DFlash2 state
+    bool df2_tap_block_ = false;
     df2::Bridge* df2_ = nullptr;
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
@@ -408,6 +409,7 @@ private:
     void df2_tap_window(int l, int T);
     void df2_catch_up(int lane, int pos0);
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
+    void df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed);
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
     void mtp_enqueue(int T);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);

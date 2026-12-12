@@ -110,6 +110,7 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
+    is_causal = bool(dc.get("is_causal", cfg.get("is_causal", False)))
     f = SafeTensors(st_path)
     tensors = []
     blobs = []
@@ -159,6 +160,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
     }
+    if is_causal:
+        meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

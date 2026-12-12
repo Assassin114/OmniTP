@@ -1447,7 +1447,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (df2_) {   // DFlash2: this read's last kRing positions are tapped into the lane's host ring (the drafter takes them at its first round)
         Df2Lane& L = df2_lane_[(size_t) cur_];
         if (!L.ring) {
-            ckc(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
+            ckc(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * N * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
             own_pinned(L.ring);
         }
         df2_seg_end_ = h0 + (int) nt;
@@ -1495,10 +1495,20 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 // the lane's host ring slots (position % kRing; a run that wraps is two launches)
 void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj) {
     Df2Lane& L = df2_lane_[(size_t) cur_];
-    constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+    constexpr int64_t rowf = (int64_t) df2::kTaps * N;
     for (int done = 0; done < n;) {
         const int pos = pos_first + done, at = pos % df2::kRing, k = std::min(n - done, df2::kRing - at);
-        df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, k, slot, L.ring + (size_t) at * rowf, rowf, b.st);
+        df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, N, k, slot, L.ring + (size_t) at * rowf, rowf, b.st);
+        done += k;
+    }
+}
+
+void Engine::df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed) {
+    Df2Lane& L = df2_lane_[(size_t) cur_];
+    constexpr int64_t rowf = (int64_t) df2::kTaps * N;
+    for (int done = 0; done < n;) {
+        const int pos = pos_first + done, at = pos % df2::kRing, k = std::min(n - done, df2::kRing - at);
+        df2::Bridge::tap_rows(mixed + (size_t) (row + done) * N, N, k, slot, L.ring + (size_t) at * rowf, rowf, b.st);
         done += k;
     }
 }
@@ -1749,7 +1759,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
         // this read. Before this layer's reads fold the sum into R; in the split read (HCSPLIT) a card holds the sums of its own rows only and taps those
-        if (df2_ && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
+        if (df2_ && !df2_tap_block_ && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
             const int slot = df2_slot_[(size_t) (l - 1)];
             for (int j2 = 0; j2 < nk; ++j2) {
                 use(j2);
@@ -1802,6 +1812,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!sa)
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L, 0, eps, p.mixed,
                                p.inj_a, C, s, nullptr, hc_peer(c, l));
+#if FNX_DF2
+                if (c == 0 && df2_ && df2_tap_block_ && df2_slot_[(size_t) l] >= 0) {
+                    const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
+                    if (lo < C) df2_prompt_tap_rows(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed);
+                }
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     if (L.qkvz.s.q || L.qkvz.p) pf_dense_xh(p, L.qkvz, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);

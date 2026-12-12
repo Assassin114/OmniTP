@@ -2138,7 +2138,7 @@ void Engine::df2_catch_up(int lane, int pos0) {
     long from = std::max({L.lo, have, (long) pos0 - df2::kRing + 1});
     const long to = std::min<long>(L.hi, pos0);
     if (from >= to) return;
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     std::string err;
     while (from < to) {   // (the ring wraps at kRing positions: at most two runs)
         const long slot = from % df2::kRing, n = std::min<long>(to - from, df2::kRing - slot);
@@ -2153,10 +2153,10 @@ void Engine::df2_defer(const Df2Req& r) {
     Df2Lane& L = df2_lane_[(size_t) r.lane];
     if (!L.ring) {
         ck(cudaSetDevice(cb_[0]->dev), "set");
-        ck(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
+        ck(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * N * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
         own_pinned(L.ring);
     }
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     auto& card = *cb_[df2_->lane_card(r.lane)];
     ck(cudaSetDevice(card.dev), "df2 defer device");
     long pos = r.pos0;
@@ -2177,7 +2177,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     const auto t0 = std::chrono::steady_clock::now();
     df2::Bridge& B = *df2_;
     ck(cudaSetDevice(cb_[0]->dev), "set");
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     std::string err;
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");

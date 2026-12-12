@@ -183,6 +183,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.d.emplace_back(new Dflash2Drafter);
     Dflash2Drafter& parent = *I.d[0];
     if (!parent.load(pack, device, err)) return false;
+    // The embedding callback writes one target-model row into a drafter-sized staging row.
+    if (head_type == 8 && row_bytes != size_t(parent.n_embd() / 32) * 34) {
+        err = "dflash2: draft and target hidden widths differ";
+        return false;
+    }
     for (int i = 1; i < lanes; ++i) {
         I.d.emplace_back(new Dflash2Drafter);
         if (!I.d.back()->clone_alloc(parent, err)) return false;
@@ -240,6 +245,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     return true;
 }
 
+int Bridge::n_embd() const { return p_->groups[0] ? p_->groups[0]->n_embd() : p_->d[0]->n_embd(); }
 int Bridge::device() const { return p_->device; }
 int Bridge::lane_card(int lane) const { return p_->groups[0] ? lane % 2 : 0; }
 int Bridge::lanes() const {
@@ -260,8 +266,12 @@ uint64_t Bridge::vram_bytes(int device) const {
     return device == p_->device + 1 ? remote : 0;
 }
 
-void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream) {
-    strata::kernels::df2_tap_gr(R, 4 * kNEmbd, bo, kNEmbd, inj, 4, out + (size_t) slot * kNEmbd, out_stride, rows, kNEmbd, 4, stream);
+void Bridge::tap(const float* R, const float* bo, const float* inj, int n_embd, int rows, int slot, float* out, int64_t out_stride, void* stream) {
+    strata::kernels::df2_tap_gr(R, 4 * n_embd, bo, n_embd, inj, 4, out + (size_t) slot * n_embd, out_stride, rows, n_embd, 4, stream);
+}
+
+void Bridge::tap_rows(const float* src, int n_embd, int rows, int slot, float* out, int64_t out_stride, void* stream) {
+    strata::kernels::df2_tap_rows(src, out + (size_t) slot * n_embd, out_stride, n_embd, 1, rows, stream);
 }
 
 float* Bridge::landing(int lane) const { return p_->drafter(lane).landing(); }

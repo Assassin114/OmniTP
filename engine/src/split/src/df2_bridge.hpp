@@ -18,7 +18,6 @@ namespace df2 {
 constexpr int kRows = 8;      // block rows: the anchor + 7 masks; also the most context rows a draft() takes
 constexpr int kDrafts = 7;
 constexpr int kTaps = 5;      // tapped layers
-constexpr int kNEmbd = 2560;
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 
 struct HeadSlice {
@@ -42,12 +41,13 @@ public:
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
               int head_type, std::function<void(int, float*)> embed, std::string& err, bool peer_pair =
-#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_HIP && !FNX_Q4_35B
+#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_HIP
               true
 #else
               false
 #endif
               );
+    int n_embd() const;
     int lane_card(int lane) const;
     int device() const;
     int lanes() const;
@@ -56,11 +56,13 @@ public:
 
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
-    static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream);
+    static void tap(const float* R, const float* bo, const float* inj, int n_embd, int rows, int slot, float* out, int64_t out_stride, void* stream);
 
-    float* landing(int lane) const;   // [kRows][kTaps][kNEmbd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
+    static void tap_rows(const float* src, int n_embd, int rows, int slot, float* out, int64_t out_stride, void* stream);
+
+    float* landing(int lane) const;   // [kRows][kTaps][n_embd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;
-    // the committed rows' taps (device, [n][kTaps * kNEmbd]) for positions pos0 ... into lane's ring; waits
+    // the committed rows' taps (device, [n][kTaps * n_embd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err);

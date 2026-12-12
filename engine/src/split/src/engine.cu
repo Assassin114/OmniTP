@@ -1364,6 +1364,10 @@ void Engine::enqueue(int T, bool dumps) {
             }
             layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (df2_ && df2_tap_block_ && b.df2_window && df2_slot_[(size_t) l] >= 0)
+                df2::Bridge::tap_rows(b.mixed, N, T, df2_slot_[(size_t) l], b.df2_window, (int64_t) df2::kTaps * N, b.st);
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch, avoiding the auxiliary stream's fork and join.
@@ -1436,6 +1440,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             }
             layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (df2_ && df2_tap_block_ && b.df2_window && df2_slot_[(size_t) l] >= 0)
+                df2::Bridge::tap_rows(b.mixed, N, T, df2_slot_[(size_t) l], b.df2_window, (int64_t) df2::kTaps * N, b.st);
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 project_batch_gdn(L, b, nv, T);
@@ -1509,6 +1517,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             }
             layer_hc(b.hc_peer, 2*l, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (df2_ && df2_tap_block_ && b.df2_window && df2_slot_[(size_t) l] >= 0)
+                df2::Bridge::tap_rows(b.mixed, N, T, df2_slot_[(size_t) l], b.df2_window, (int64_t) df2::kTaps * N, b.st);
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 project_batch_gdn(L, b, nv, T);
@@ -1569,18 +1581,19 @@ namespace fnx {
 #if FNX_DF2
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
 void Engine::df2_tap_window(int l, int T) {
-    if (!df2_ || df2_slot_[(size_t) l] < 0) return;
+    if (!df2_ || df2_tap_block_ || df2_slot_[(size_t) l] < 0) return;
     for (auto& card : cb_) {
         CardBuf& b = *card;
         if (!b.df2_window) continue;
         ck(cudaSetDevice(b.dev), "set");
-        df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], b.df2_window,
-                         (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+        df2::Bridge::tap(b.R, b.bo_f, b.inj_f, N, T, df2_slot_[(size_t) l], b.df2_window,
+                         (int64_t) df2::kTaps * N, b.st);
     }
     if (cb_.size() > 1 && cb_[1]->df2_window) ck(cudaSetDevice(cb_[0]->dev), "df2 restore device");
 }
 
-void Engine::df2_attach(df2::Bridge& br) {
+void Engine::df2_attach(df2::Bridge& br, bool tap_block) {
+    if (br.n_embd() != N) throw std::runtime_error("df2_attach: hidden width mismatch");
     if (br.device() != cb_[0]->dev) throw std::runtime_error("df2_attach: the drafter is not on the first card");
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
@@ -1588,22 +1601,23 @@ void Engine::df2_attach(df2::Bridge& br) {
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
         const int l = br.tap_layers()[i];
         if (l < 0 || l >= NL - 1) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(l) + " is outside the model");
-        df2_slot_[(size_t) l] = (int) i;
+        df2_slot_[(size_t) (l + int(tap_block))] = (int) i;
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
-    df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * N);
     cb_[0]->df2_window = df2_tapw_;
     if (br.lanes() > 1 && br.lane_card(1)) {
         ck(cudaSetDevice(cb_[1]->dev), "df2 tap device");
-        cb_[1]->df2_window = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+        cb_[1]->df2_window = dalloc<float>((size_t) MAXT * df2::kTaps * N);
         ck(cudaSetDevice(cb_[0]->dev), "df2 primary device");
     }
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
+    df2_tap_block_ = tap_block;
     df2_ = &br;
 }
 #else
 void Engine::df2_tap_window(int, int) {}
-void Engine::df2_attach(df2::Bridge&) { throw std::runtime_error("this engine was built without DFlash2"); }
+void Engine::df2_attach(df2::Bridge&, bool) { throw std::runtime_error("this engine was built without DFlash2"); }
 #endif
 
 void Engine::mtp_attach(const Mtp& mtp) {

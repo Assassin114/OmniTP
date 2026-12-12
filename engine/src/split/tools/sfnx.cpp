@@ -1,3 +1,4 @@
+#include <numeric>
 // sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
@@ -85,11 +86,13 @@ struct Args {
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     std::vector<int> eos{248044, 248046};
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    std::string draft_tap = FNX_Q4_35B ? "block-input" : "output";
     bool draft_timing = false;
 };
 
 Args parse_args(int argc, char** argv) {
     Args a;
+    if (const char* t = std::getenv("FNX_DRAFT_TAP"); t && *t) a.draft_tap = t;
     bool serve = false, spec_cli = false, spec_min_p_cli = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
@@ -102,6 +105,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--draft") a.draft = val();
+        else if (k == "--draft-tap") a.draft_tap = val();
         else if (k == "--draft-model") a.draft_model = val();
         else if (k == "--draft-timing") a.draft_timing = true;
         else if (k == "--prefill-rows" || k == "--arena-reserve-mib" || k == "--expert-profile") {
@@ -170,8 +174,10 @@ Args parse_args(int argc, char** argv) {
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
-        if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
-            throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
+        if (a.draft_tap == "block") a.draft_tap = "block-input";
+        if (a.draft_tap != "block-input" && a.draft_tap != "output") throw std::runtime_error("--draft-tap takes output or block-input");
+        if (a.gguf.empty() || a.draft_model.empty())
+            throw std::runtime_error("--draft dflash2 needs --native and --draft-model PACK");
         // An explicit MTP limit still allows adaptive chains. DFlash2 fixes its
         // requested length unless the user has chosen an adaptation mode.
         if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT")) {
@@ -181,7 +187,7 @@ Args parse_args(int argc, char** argv) {
             ::setenv("FNX_DRAFT_ADAPT", "0", 0);
 #endif
         }
-        if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+        if (a.draft_vocab.empty() && !a.mtp_dir.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
         if (!a.draft_conf.empty()) {
 #ifdef _WIN32
             _putenv_s("FNX_DF2_CONF", a.draft_conf.c_str());
@@ -1202,7 +1208,11 @@ float half_bits_to_float(uint16_t h) {
 // Engine::embed_token does) handed to the bridge, which puts them on the first card
 void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::vector<int32_t> vocab;
-    {
+    if (a.draft_vocab.empty()) {
+        if (m.vocab <= 0 || (int64_t(m.vocab) + 63) / 64 > 4096) throw std::runtime_error("dflash2: invalid full vocabulary size");
+        vocab.resize(m.vocab);
+        std::iota(vocab.begin(), vocab.end(), 0);
+    } else {
         std::FILE* f = std::fopen(a.draft_vocab.c_str(), "rb");
         if (!f) throw std::runtime_error("dflash2: cannot open the draft vocabulary " + a.draft_vocab);
         int32_t id;
@@ -1229,7 +1239,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     };
     std::string err;
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2: %zu draft tokens, %d drafter(s)\n", vocab.size(), br.lanes());
+    std::fprintf(stderr, "sfnx: DFlash2: %zu draft tokens, %d drafter(s), tap=%s, vocab=%s\n", vocab.size(), br.lanes(), a.draft_tap.c_str(), a.draft_vocab.empty() ? "full" : "file");
     for (const auto& card : m.cards) {
         const auto bytes = br.vram_bytes(card.dev);
         if (bytes) std::fprintf(stderr, "sfnx: DFlash2 card %d: %.2f MiB allocated\n", card.dev, bytes / 1048576.);
@@ -1291,7 +1301,7 @@ int main(int argc, char** argv) {
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
 #if FNX_DF2
-        else if (df2) e->df2_attach(*df2);
+        else if (df2) e->df2_attach(*df2, a.draft_tap == "block-input");
 #endif
     } catch (const std::exception& ex) {
         fail(ex);
