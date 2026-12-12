@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
@@ -108,12 +109,22 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--draft-tap") a.draft_tap = val();
         else if (k == "--draft-model") a.draft_model = val();
         else if (k == "--draft-timing") a.draft_timing = true;
-        else if (k == "--prefill-rows" || k == "--arena-reserve-mib" || k == "--expert-profile") {
+        else if (k == "--prefill-rows" || k == "--arena-reserve-mib" || k == "--kv-expand-reserve-mib" || k == "--expert-profile") {
             // Use the same validation and placement as the engine's existing settings.
             const char* option = k == "--prefill-rows" ? "FNX_PF_ROWS" :
-                                 k == "--arena-reserve-mib" ? "FNX_ARENA_RESERVE_MIB" : "FNX_EXPERT_PROFILE";
+                                 k == "--arena-reserve-mib" ? "FNX_ARENA_RESERVE_MIB" :
+                                 k == "--kv-expand-reserve-mib" ? "FNX_KV_EXPAND_RESERVE_MIB" : "FNX_EXPERT_PROFILE";
             const std::string value = val();
             if (value.empty()) throw std::runtime_error(k + " needs a nonempty value");
+            if (k == "--kv-expand-reserve-mib") {
+                size_t mib = 0;
+                const char* end = value.data() + value.size();
+                const auto result = std::from_chars(value.data(), end, mib);
+                if (result.ec != std::errc{} || result.ptr != end || mib > (SIZE_MAX >> 20))
+                    throw std::runtime_error(k + " needs a nonnegative integer MiB value that fits in memory size");
+                if (const char* env = std::getenv(option); env && value != env)
+                    throw std::runtime_error(k + " " + value + " and " + option + "=" + env + " disagree");
+            }
 #ifdef _WIN32
             if (_putenv_s(option, value.c_str()) != 0) throw std::runtime_error("cannot set " + k);
 #else
@@ -174,6 +185,7 @@ Args parse_args(int argc, char** argv) {
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
+        if (a.K == 0) throw std::runtime_error("--spec 0 cannot be combined with --draft dflash2");
         if (a.draft_tap == "block") a.draft_tap = "block-input";
         if (a.draft_tap != "block-input" && a.draft_tap != "output") throw std::runtime_error("--draft-tap takes output or block-input");
         if (a.gguf.empty() || a.draft_model.empty())
@@ -196,7 +208,6 @@ Args parse_args(int argc, char** argv) {
 #endif
         }
     } else if (a.gguf.empty() || (a.K != 0 && a.mtp_dir.empty())) throw std::runtime_error("--native is required; use --mtp or --spec 0");
-    if (a.K == 0 && (a.batch != 1 || a.draft == "dflash2")) throw std::runtime_error("--spec 0 needs single-request target-only decoding");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -546,7 +557,7 @@ struct Server {
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, a.eos, 248045, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
-        if (a.batch > 1 && draft_max_slots_ > 0 && fnx::batch_drafts() != fnx::BatchDrafts::off)
+        if (a.batch > 1 && a.K > 0 && draft_max_slots_ > 0 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, a.eos, fnx::batch_drafts(), cache->suffix);
         e.warm_graphs(dec ? std::min(draft_max_slots_, fnx::MAXT - 1) : 0);
     }

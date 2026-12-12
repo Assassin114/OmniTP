@@ -1317,8 +1317,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     }
     // At 512K on sm75 TP2, the wider IQ4_XS reduction restores the
     // draft's acceptance with the long prompt and saves a decode round.
+    // Target-only lanes need the same reduction as a single target-only lane.
     const bool wide_iq4 = FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && b.ring.peer &&
-                         max_ctx_ >= 512 * 1024 && lanes_.size() == 1;
+                         max_ctx_ >= 512 * 1024 && (lanes_.size() == 1 || (!mtp_ && !df2_on()));
     moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st,
                 sh_in ? &L.sh_down.s : nullptr, ffs, b.sh_gu, b.part + (size_t) P * N, wide_iq4);
     if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);

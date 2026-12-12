@@ -29,7 +29,12 @@ def main() -> int:
         ]
         os.environ["PATH"] = os.pathsep.join(cuda_dirs + path)
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal"))
+    root = Path(__file__).resolve().parents[1]
+    runtime = root / "runtime"
+    if os.name == "nt" and runtime.is_dir():
+        os.environ["PATH"] = os.pathsep.join((str(runtime), os.environ.get("PATH", "")))
+
+    sys.path.insert(0, str(root / "terminal"))
     from serve.server import main as serve
 
     forwarded = ["--engine", "strata", "--config", args.config]
