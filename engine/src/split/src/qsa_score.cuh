@@ -318,7 +318,24 @@ __device__ __forceinline__ void idx_pick_bin(const unsigned* hist, int shift, un
 
 #if !FNX_HIP
 constexpr int QSA_HIST_SHARDS = 32;
-constexpr int QSA_PAR_MIN = 8192;
+constexpr int QSA_PAR_MIN = 8192;   // per-row minimum inside a mixed or forced parallel window
+constexpr int QSA_AUTO_MIN = 32768; // 128K tokens: smaller windows lose to launch overhead on SM75
+static_assert(QSA_AUTO_MIN >= QSA_PAR_MIN);
+enum class ParSelect { Off, Auto, On };
+
+ParSelect parse_par_select(const char* value) {
+    if (!value || !std::strcmp(value, "auto"))
+        return FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 ? ParSelect::Auto : ParSelect::Off;
+    if (!std::strcmp(value, "0")) return ParSelect::Off;
+    if (!std::strcmp(value, "1")) return ParSelect::On;
+    throw std::runtime_error("FNX_QSA_PAR_SELECT must be auto, 0 or 1");
+}
+
+// One bit per window. Mixed windows still use the serial fallback for each short row.
+constexpr bool par_select_live(ParSelect mode, int max_live_pos) {
+    return mode == ParSelect::On || (mode == ParSelect::Auto && (max_live_pos + 1) / QSA_POOL >= QSA_AUTO_MIN);
+}
+
 using IdxHist = unsigned[QSA_HIST_SHARDS][256];
 
 __global__ void __launch_bounds__(QSA_HIST_THREADS)

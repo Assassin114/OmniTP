@@ -71615,10 +71615,10 @@
    "name": "FNX_QSA_PAR_SELECT",
    "kind": "env",
    "family": "omnitp",
-   "status": "opt-in",
-   "default": "0",
-   "values": "0 / 1",
-   "note": "启用 QSA 并行选择。适合长上下文解码，短输入可能变慢。",
+   "status": "default",
+   "default": "auto",
+   "values": "auto / 0 / 1",
+   "note": "Qwen4 sm_75 双卡解码时，auto 在本步最长活跃序列达到 131072 个词元时启用 QSA 并行选择。其他配置默认关闭。0 强制关闭，1 全程启用。",
    "where": {
     "engine/src/split/src/kernels.cu": "\"FNX_QSA_PAR_SELECT\""
    }

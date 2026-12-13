@@ -1474,17 +1474,22 @@ void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t*
 
 namespace {
 #if !FNX_HIP
-bool idx_parallel_select() {
-    static const bool enabled = env_flag("FNX_QSA_PAR_SELECT");
-    return enabled;
+ParSelect idx_parallel_select() {
+    static const auto mode = parse_par_select(std::getenv("FNX_QSA_PAR_SELECT"));
+    return mode;
+}
+
+bool idx_split_hist(int max_pools) {
+    static const bool enabled = FNX_ARCH == 75 && env_flag("FNX_QSA_SPLIT_HIST");
+    return enabled && max_pools >= 65536;
 }
 #endif
 
 void idx_select(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, LaneRows lr, unsigned* workspace, cudaStream_t s) {
+                int card, LaneRows lr, unsigned* workspace, bool par_select, cudaStream_t s) {
 #if !FNX_HIP
-    if (workspace && T <= MAXT && max_pools >= QSA_PAR_MIN) {
-        idx_select_split(scores, cells, n_cells, max_pools, pos0, T, card, lr, workspace, s, idx_parallel_select());
+    if (workspace && T <= MAXT && (par_select || idx_split_hist(max_pools))) {
+        idx_select_split(scores, cells, n_cells, max_pools, pos0, T, card, lr, workspace, s, par_select);
         return;
     }
 #endif
@@ -1541,7 +1546,7 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
 }
 
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped) {
+                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped, bool par_select) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
     static const bool dense_only = env_flag("FNX_QSA_DENSE");
@@ -1552,16 +1557,22 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     idx_score(q, pl, g, scores, max_pools, nullptr, lr, T, grouped, s);
-    idx_select(scores, cells, n_cells, max_pools, nullptr, T, card, lr, workspace, s);
+    idx_select(scores, cells, n_cells, max_pools, nullptr, T, card, lr, workspace, par_select, s);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
 
+bool qsa_parallel_select(int max_live_pos) {
+#if !FNX_HIP
+    return par_select_live(idx_parallel_select(), max_live_pos);
+#else
+    return false;
+#endif
+}
+
 size_t qsa_workspace_words(int max_pools) {
 #if !FNX_HIP
-    if (idx_parallel_select() && max_pools >= QSA_PAR_MIN) return idx_workspace_words();
-    static const bool enabled = FNX_ARCH == 75 && env_flag("FNX_QSA_SPLIT_HIST");
-    if (enabled && max_pools >= 65536) return idx_workspace_words();
+    if (qsa_parallel_select(max_pools * QSA_POOL - 1) || idx_split_hist(max_pools)) return idx_workspace_words();
 #endif
     return 0;
 }
@@ -1595,7 +1606,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st, unsigned* workspace) {
+         Rope base, int card, void* st, unsigned* workspace, bool par_select) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
     __half* r = reinterpret_cast<__half*>(ring);
@@ -1610,7 +1621,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         return;
     }
     idx_score(q, pl, g, scores, max_pools, pos0, LaneRows{}, T, true, s);
-    idx_select(scores, cells, n_cells, max_pools, pos0, T, card, LaneRows{}, workspace, s);
+    idx_select(scores, cells, n_cells, max_pools, pos0, T, card, LaneRows{}, workspace, par_select, s);
     ck_launch("qsa");
 }
 

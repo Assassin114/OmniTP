@@ -259,6 +259,7 @@ __device__ __forceinline__ KvPages row_pages(KvPages g, const LaneRows& lr, int 
 // (-1: dense)
 int qsa_maxsel();
 int qsa_rows();
+bool qsa_parallel_select(int max_live_pos);
 size_t qsa_workspace_words(int max_pools);
 int qsa_ring_rows();
 constexpr int QSA_RAW_TAIL = 4, QSA_DECODE_ROWS = MAXT + QSA_RAW_TAIL;
@@ -274,10 +275,10 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
                 int card, void* st);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped);
+                      const LaneRows& lr, int T, int card, void* st, unsigned* workspace, bool grouped, bool par_select);
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st, unsigned* workspace);
+         Rope base, int card, void* st, unsigned* workspace, bool par_select);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {

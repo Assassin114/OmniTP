@@ -1077,38 +1077,47 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
     std::optional<CardBuf::ColdWindow> window;
     if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
 #endif
-    auto slot = [&](CardBuf& b) -> CardBuf::GraphSlot& {
+    const bool par_select = qsa_parallel_select(pos_ + T - 1);
+    auto slot = [&](CardBuf& b, bool parallel) -> CardBuf::GraphSlot& {
         if constexpr (Sample) return b.sample_graphs[T];
-        else return b.win_graphs[T];
+        else return b.win_graphs[T + (parallel ? MAXT : 0)];
     };
     if (dump) {
         each(upload);
         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
-        enqueue(T, true);
+        enqueue(T, true, par_select);
         if constexpr (Sample) each([&](int c, CardBuf&, const CardW&) { sample_tail(c, T, PEN_CAP, true); });
         each(download);
     } else {
-        const std::vector<int> key = graph_key({cur_});
-        if (slot(*cb_[0]).key != key || !slot(*cb_[0]).exec) {   // capturing queues no work
+        auto capture = [&](bool parallel) {
+            const std::vector<int> key = graph_key({cur_}, parallel);
+            const auto& held = slot(*cb_[0], parallel);
+            if (held.exec && held.key == key) return;
             const auto tc = std::chrono::steady_clock::now();
             each([&](int, CardBuf& b, const CardW&) {
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             });
-            enqueue(T, false);
+            enqueue(T, false, parallel);
             if constexpr (Sample) each([&](int c, CardBuf&, const CardW&) { sample_tail(c, T, PEN_CAP, true); });
             each([&](int, CardBuf& b, const CardW&) {
                 cudaGraph_t g;
                 ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                install_graph(slot(b), g, key);
+                install_graph(slot(b, parallel), g, key);
             });
             ++cap_stat[2].n;
             cap_stat[2].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
-        }
+        };
+        // Warm both DFlash2 shapes without launching the long one on short inputs. Limit
+        // the extra graphs to the single-lane draft widths and leave batch KV headroom alone.
+        if (!Sample && warming_ && df2_on() && lanes_.size() == 1 && T <= df2::kDrafts + 1 &&
+            !par_select && qsa_parallel_select(max_ctx_ - 1))
+            capture(true);
+        capture(par_select);
         const auto l0 = std::chrono::steady_clock::now();
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
             upload(c, b, m_.cards[c]);
-            ck(cudaGraphLaunch(slot(b).exec, b.st), "graph launch");
+            ck(cudaGraphLaunch(slot(b, par_select).exec, b.st), "graph launch");
             download(c, b, m_.cards[c]);
         });
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
@@ -1211,7 +1220,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     std::optional<CardBuf::ColdWindow> window;
     if (cold_batch && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
 #endif
-    const std::vector<int> bkey = graph_key(lanes);
+    const bool par_select = parallel_rows(lanes, {});
+    const std::vector<int> bkey = graph_key(lanes, par_select);
     if (!batch_graph_ready(T, bkey)) {
         batch_graph_stash(T);
         const auto tc = std::chrono::steady_clock::now();
@@ -1252,7 +1262,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             ck(cudaStreamSynchronize(nullptr), "lane tables");
             ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
         });
-        enqueue_batch(lanes);
+        enqueue_batch(lanes, par_select);
         each([&](int, CardBuf& b, const CardW&) {
             cudaGraph_t g;
             ck(cudaStreamEndCapture(b.st, &g), "end capture");
@@ -1455,7 +1465,8 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
 #endif
     // the graph slot step() uses for T rows; the layout (each lane's count) is part of the key, and -1 tells it from step()'s
-    std::vector<int> key = graph_key(lanes);
+    const bool par_select = parallel_rows(lanes, counts);
+    std::vector<int> key = graph_key(lanes, par_select);
     key.push_back(-1);
     key.insert(key.end(), counts.begin(), counts.end());
     last_capture_ms = 0.0;
@@ -1510,7 +1521,7 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
             ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
             if (!eager) ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
         });
-        enqueue_rows(lanes, counts);
+        enqueue_rows(lanes, counts, par_select);
         if constexpr (Sample) each([&](int c, CardBuf&, const CardW&) { sample_tail(c, T, PEN_CAP, true); });
         if (eager) {
             swap_eager();
@@ -1637,15 +1648,29 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     return out;
 }
 
+// step has one row per lane. verify_rows (including held layout probes) has counts[i].
+bool Engine::parallel_rows(const std::vector<int>& lanes, const std::vector<int>& counts) const {
+    int max_live_pos = -1;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const int lane = lanes[i];
+        const int pos = lane == cur_ ? pos_ : lanes_[(size_t) lane].pos;
+        max_live_pos = std::max(max_live_pos, pos + (counts.empty() ? 1 : counts[i]) - 1);
+    }
+    return qsa_parallel_select(max_live_pos);
+}
+
 std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>& lanes) const {
-    std::vector<int> pre = graph_key(lanes);
+    std::vector<int> pre = graph_key(lanes, false);
+    const size_t selection = pre.size() - 1;
     pre.push_back(-1);
     std::vector<std::vector<int>> out;
     auto collect = [&](const BatchGraphBank& bank) {
         auto add = [&](const auto& entry) {
             if (entry.exec && entry.key.size() == pre.size() + lanes.size() &&
-                std::equal(pre.begin(), pre.end(), entry.key.begin())) {
+                entry.key[pre.size() - 1] == -1) {
                 std::vector<int> layout(entry.key.begin() + (long) pre.size(), entry.key.end());
+                pre[selection] = parallel_rows(lanes, layout);
+                if (!std::equal(pre.begin(), pre.end(), entry.key.begin())) return;
                 if (std::find(out.begin(), out.end(), layout) == out.end()) out.emplace_back(std::move(layout));
             }
         };
@@ -1782,14 +1807,15 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     } else {
         for (int c = 0; c < NCARD; ++c) h_.mtp_pen[(size_t) c * (1 + 2 * PEN_CAP)] = 0;
     }
-    const std::vector<int> key = graph_key({cur_});
+    const bool par_select = qsa_parallel_select(pos0 + T - 1);
+    const std::vector<int> key = graph_key({cur_}, par_select);
     if (cb_[0]->mtp_graphs[T].key != key || !cb_[0]->mtp_graphs[T].exec) {   // capturing queues no work
         const auto tc = std::chrono::steady_clock::now();
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin capture");
         }
-        mtp_enqueue(T);
+        mtp_enqueue(T, par_select);
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             cudaGraph_t g;
@@ -2092,7 +2118,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         static const bool chain_on = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
         static const size_t chain_max_vocab = (size_t) std::max<long long>(1024, env_int("FNX_MTP_GRAPH_CHAIN_MAX_VOCAB", 131072));
         bool can_chain = chain_on && tls.armed && (int) tls.lane_steps.size() == nl;
-        int total_steps = 0;
+        int total_steps = 0, chain_end = 0;
         if (can_chain) {
             for (int i = 0; i < nl; ++i) {
                 const DraftReq& q = reqs[(size_t) i];
@@ -2100,6 +2126,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                 if (q.pen != nullptr || q.cands || st_i < 1 || st_i >= MAXT) { can_chain = false; break; }
                 const int end_pos = q.pos0 + q.T + (st_i - 1);
                 if (end_pos > max_ctx_ || end_pos > lane_pages(q.lane) * KVP_POS) { can_chain = false; break; }
+                chain_end = std::max(chain_end, end_pos);
                 total_steps = std::max(total_steps, st_i);
             }
             if (total_steps < 2 || total_steps >= MAXT) can_chain = false;
@@ -2218,7 +2245,8 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                 std::vector<int> lanes;
                 lanes.reserve((size_t) nl);
                 for (const DraftReq& q : reqs) lanes.push_back(q.lane);
-                std::vector<int> key = graph_key(lanes);
+                const bool par_select = qsa_parallel_select(chain_end - 1);
+                std::vector<int> key = graph_key(lanes, par_select);
                 key.insert(key.begin(), {T, nl});
                 key.push_back(-999);
                 key.push_back(total_steps);
@@ -2283,7 +2311,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                         }
                         for (int s = 0; s < total_steps; ++s) {
                             for (int c = 0; c < NCARD; ++c) cb_[c]->mtp_lane_rows = cs->slot_rows[cslot][c][(size_t) s];
-                            mtp_enqueue_lanes(step_reqs[(size_t) s], step_T[(size_t) s]);
+                            mtp_enqueue_lanes(step_reqs[(size_t) s], step_T[(size_t) s], par_select);
                             for (int c = 0; c < NCARD; ++c) {
                                 CardBuf& b = *cb_[c];
                                 const MtpCard& mc = mtp_->cards[c];
@@ -2445,11 +2473,12 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
             }
         ck(cudaMemcpy(dst, rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "draft lane rows");
     };
+    const bool par_select = qsa_parallel_select(*std::max_element(h_.mtp_row_pos, h_.mtp_row_pos + T));
     size_t slot = 0;
     if (capture) {
         std::vector<int> lanes;
         for (const DraftReq& q : reqs) lanes.push_back(q.lane);
-        std::vector<int> key = graph_key(lanes);
+        std::vector<int> key = graph_key(lanes, par_select);
         key.insert(key.begin(), {T, nl});
         for (const DraftReq& q : reqs) key.insert(key.end(), {q.T, q.pen != nullptr, q.cands});
         auto& cache = cb_[0]->mtp_lane_graphs;
@@ -2493,7 +2522,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                     eager_rows[c] = b.mtp_lane_rows;
                     b.mtp_lane_rows = b.mtp_lane_graphs[slot].rows;
                 }
-                mtp_enqueue_lanes(reqs, T);
+                mtp_enqueue_lanes(reqs, T, par_select);
                 while (started) {
                     const int c = started - 1;
                     CardBuf& b = *cb_[c];
@@ -2581,7 +2610,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
             upload(c);
         }
-        mtp_enqueue_lanes(reqs, T);
+        mtp_enqueue_lanes(reqs, T, par_select);
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
             download(c);

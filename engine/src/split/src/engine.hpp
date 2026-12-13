@@ -371,7 +371,8 @@ private:
     // token embedding (one stream, rows of N) and the PLE rows (rows of N)
     void embed_rows(int p0, int T, const std::function<int(int)>& tok_at, float* emb, float* ple) const;
     void embed_token(int tok, int cell, float* out) const;   // one token's embedding (N); an image cell's row
-    std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
+    bool parallel_rows(const std::vector<int>& lanes, const std::vector<int>& counts) const;
+    std::vector<int> graph_key(const std::vector<int>& lanes, bool par_select) const;   // a window graph's: the lanes, their tables, cache_live(), QSA selection
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
     // the windows skip the plan and copy)
     bool cache_live() const {
@@ -391,9 +392,9 @@ private:
     bool warming_ = false;
     std::map<std::vector<int>, int> seen_;
     int last_kind_ = 0;
-    void enqueue(int T, bool dumps);
-    void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
-    void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
+    void enqueue(int T, bool dumps, bool par_select);
+    void enqueue_batch(const std::vector<int>& lanes, bool par_select);   // step()'s window: one row per lane
+    void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts, bool par_select);   // verify_rows()'s
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
@@ -413,8 +414,8 @@ private:
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
     void df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed);
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
-    void mtp_enqueue(int T);
-    void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
+    void mtp_enqueue(int T, bool par_select);
+    void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T, bool par_select);
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)
@@ -456,7 +457,7 @@ private:
     void project_qkv(const LayerW& L, CardBuf& b, int T);
     void project_batch_gdn(const LayerW& L, CardBuf& b, int nv, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool par_select);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),

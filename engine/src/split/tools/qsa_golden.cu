@@ -177,6 +177,21 @@ void ties_golden() {
     }
 }
 
+void gating_golden() {
+    const auto mode = parse_par_select(nullptr);
+    if (mode != parse_par_select("auto") || parse_par_select("0") != ParSelect::Off || parse_par_select("1") != ParSelect::On ||
+        mode != (FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 ? ParSelect::Auto : ParSelect::Off))
+        throw std::runtime_error("QSA parallel selection mode");
+    for (int n : {8192, 32767, 32768, 65536, 131071, 131072, 262144, 491520}) {
+        if (par_select_live(ParSelect::Auto, n - 1) != (n >= 131072) ||
+            par_select_live(ParSelect::Off, n - 1) || !par_select_live(ParSelect::On, n - 1))
+            throw std::runtime_error("QSA parallel selection boundary");
+    }
+    try { parse_par_select("2"); }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("invalid QSA selection mode accepted");
+}
+
 void run(int nv, int T, bool bench) {
     constexpr int thread_count = 256;
     const int stride = nv + 8, pages = (stride + KVP_BLOCKS - 1) / KVP_BLOCKS;
@@ -310,6 +325,7 @@ int main(int argc, char** argv) {
         int count = 0;
         if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return 77;
         const bool bench = argc == 2 && std::string(argv[1]) == "--bench";
+        fnx::gating_golden();
         fnx::attention_golden();
         fnx::ties_golden();
         const auto sizes = bench ? std::vector<int>{16384, 32768, 122880} : std::vector<int>{512, 1001, 8192, 16384, 122880};

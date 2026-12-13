@@ -1147,10 +1147,11 @@ std::vector<unsigned> Engine::route_trace(size_t from) const {
     return v;
 }
 
-std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes, bool par_select) const {
     std::vector<int> k(lanes);
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
+    k.push_back(par_select);
     return k;
 }
 
@@ -1366,11 +1367,11 @@ void Engine::project_batch_gdn(const LayerW& L, CardBuf& b, int nv, int T) {
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool par_select) {
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, b.qsa_hist);
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, b.qsa_hist, par_select);
     project_qkv(L, b, T);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     static const bool fuse_q8 = env_flag("FNX_FUSE_ATT_Q8");
@@ -1523,7 +1524,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
-void Engine::enqueue(int T, bool dumps) {
+void Engine::enqueue(int T, bool dumps, bool par_select) {
     const float eps = m_.eps;
     int call = 0;
     auto each = [&](auto&& f) {
@@ -1574,7 +1575,7 @@ void Engine::enqueue(int T, bool dumps) {
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, state);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, par_select);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
@@ -1602,7 +1603,7 @@ void Engine::enqueue(int T, bool dumps) {
 // enqueue()'s layers for a window of one row per lane (row r: lanes[r]): the shared work over all rows, the
 // sequence's own work (the PLE block, the recurrent core, QSA, the rotation, the K/V append, the attention partials)
 // per row with its lane's state and ctl
-void Engine::enqueue_batch(const std::vector<int>& lanes) {
+void Engine::enqueue_batch(const std::vector<int>& lanes, bool par_select) {
     const int T = (int) lanes.size();
     const float eps = m_.eps;
     int call = 0;
@@ -1652,7 +1653,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                                 rope_of(nullptr), mropes, b.st);
                 attn_prep_append_lanes(b.qg, b.k, b.v, L.q_norm, L.k_norm, b.kc[l], b.vc[l], b.pg,
                                        b.att_ring.card, T, lr, eps, rope_of(nullptr), mropes, b.st);
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st, b.qsa_hist, false);
+                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st, b.qsa_hist, false, par_select);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1676,7 +1677,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
 // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
 // each at its own position (row_pos) on its lane's pages
-void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts) {
+void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts, bool par_select) {
     const RowSegs sg = row_segs(counts);
     const int T = sg.T, nl = (int) lanes.size();
     const float eps = m_.eps;
@@ -1743,7 +1744,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 bool grouped = true;
                 for (int i = 1; i < nl; ++i) grouped &= sg.r0[(size_t) i] % 4 == 0;
                 qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T,
-                                 b.att_ring.card, b.st, b.qsa_hist, grouped);
+                                 b.att_ring.card, b.st, b.qsa_hist, grouped, par_select);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1879,7 +1880,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
 // mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
 // layer, then the final mixer and this card's draft head rows
-void Engine::mtp_enqueue(int T) {
+void Engine::mtp_enqueue(int T, bool par_select) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1898,7 +1899,7 @@ void Engine::mtp_enqueue(int T) {
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
-        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
+        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128, par_select);
         ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
     }
     for (int c = 0; c < NCARD; ++c) {
@@ -1920,7 +1921,7 @@ void Engine::mtp_enqueue(int T) {
 
 // The draft layer for several lanes in ONE window (Engine::draft_lanes): mtp_enqueue's layer, with the attention of enqueue_rows' batched windows for the draft
 // layer's own K/V slot (each lane's rows at its cells on its pages). Greedy: no penalties, argmax of every row.
-void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
+void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T, bool par_select) {
     const float eps = m_.eps;
     const int nl = (int) reqs.size(), mp = max_ctx_ / 4;
     std::vector<int> off((size_t) nl);
@@ -1961,7 +1962,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
         bool grouped = true;
         for (int i = 1; i < nl; ++i) grouped &= off[(size_t) i] % 4 == 0;
         qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st,
-                         b.qsa_hist, grouped);
+                         b.qsa_hist, grouped, par_select);
         attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
         attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.mtp_ctl + 1), 128, T, b.att_part, b.st);
         quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);

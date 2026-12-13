@@ -782,7 +782,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_ARENA_STEP_MIB` | `64` | 0–65536（MiB） | 显存不足时，在缺口之外额外腾出的空间。单次上传规划首轮至少留 64 MiB。 |
 | `FNX_ARENA_RESERVE_MIB` | `512，部分 Flash-Next 配置为 320 或 384` | 非负整数（MiB） | 为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。 |
 | `FNX_IQ4_GU_GROUP` | `auto` | auto / 16 / 32 | 指定 Qwen4 IQ4_XS 门控和上投影的归约线程数。sm_75 双卡、上下文上限至少 512K、每次解码不超过 12 行时，自动模式对 NVLink 和 HostRing 单路使用 32，对启用对等通信的无草稿多路也使用 32。其他情况默认 16。改变归约宽度可能改变输出。 |
-| `FNX_QSA_PAR_SELECT` | `0` | 0 / 1 | 启用 QSA 并行选择。适合长上下文解码，短输入可能变慢。 |
+| `FNX_QSA_PAR_SELECT` | `auto` | auto / 0 / 1 | Qwen4 sm_75 双卡解码时，auto 在本步最长活跃序列达到 131072 个词元时启用 QSA 并行选择。其他配置默认关闭。0 强制关闭，1 全程启用。 |
 | `FNX_QSA_COALESCED_SCORE` | `1` | 0 / 1 | 解码时对 QSA 评分使用合并访存。设为 0 恢复原访存方式。 |
 | `FNX_QSA_PF_TILE` | `8` | 8 / 16 | 指定 QSA 预填充评分每块处理的行数。设为 16 恢复原分块。 |
 | `FNX_FUSE_ATT_Q8` | `0` | 0 / 1 | 单跳通信且注意力头均分时，将注意力归并与 Q8_1 量化合并执行。 |

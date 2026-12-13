@@ -161,7 +161,8 @@ struct CardBuf : BatchGraphBank {
     unsigned *tk_peer_err = nullptr, *tk_peer_flag = nullptr;
     int* batch_ctl = nullptr;        // [MAXT][2]: the active lanes' position and tag
     int* row_pos = nullptr;
-    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // A second slot per size for parallel QSA. Only captured graphs consume device memory.
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(2 * MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1);
     std::unique_ptr<BatchGraphBank> sample_batch;
     CopyJob* rows_commit_jobs = nullptr;   // commit_rows()'s copies
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
