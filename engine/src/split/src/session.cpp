@@ -1,8 +1,10 @@
 #include "session.hpp"
 #include "batch_plan.hpp"
+#include "batch.hpp"
 #include "env.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <random>
 #include <chrono>
@@ -456,6 +458,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
     int mtp_chains = 0;
     // one draft from the draft layer for the token after pen_seq (the penalty window before it)
+    bool chain_enabled = speculate && K_ > 1 && LK_ == 0 && !sample && !penalize && env_int("FNX_MTP_GRAPH_CHAIN", 0);
     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
                          Dist& q) {
         Engine::Penalties::Row pen;
@@ -471,9 +474,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         return d;
     };
     // DFlash2 in place of the draft layer: one drafter round after each window gives up to 7 fixed drafts with the selector's probabilities; the window
-    // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
+    // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K, or
+    // with FNX_DRAFT_MARGINAL=1 (only when --draft-conf / FNX_DF2_CONF is unset) picks the marginal throughput optimal k via calibrated probabilities.
     const bool df2 = e_.df2_on();
+    const bool df2_conf_explicit = std::getenv("FNX_DF2_CONF") != nullptr;
     const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+    const bool df2_marginal = !df2_conf_explicit && env_int("FNX_DRAFT_MARGINAL", 0) != 0;
+    std::array<double, df2::kDrafts> df2_pred{}, df2_obs{};
+    df2_pred.fill(1.0);
+    df2_obs.fill(1.0);
+    std::array<float, df2::kDrafts> df2_last_probs{};
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -560,6 +570,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
                 tried[(size_t) j] = tried[(size_t) j] * DECAY + 1.0;
                 stood[(size_t) j] = stood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
+                if (df2 && j < df2::kDrafts) {
+                    const double pred = std::clamp((double) df2_last_probs[(size_t) j], 0.01, 1.0);
+                    df2_pred[(size_t) j] = df2_pred[(size_t) j] * DECAY + pred;
+                    df2_obs[(size_t) j] = df2_obs[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
+                }
             }
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
@@ -611,22 +626,56 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 qs.assign(drafts.size(), Dist{});
                 continue;
             }
-            int kmax = 0;
-            double cum = 1.0;
-            for (; kmax < std::min(K_, rq[0].valid); ++kmax) {
-                cum *= (double) rq[0].probs[kmax];
-                if (cum < df2_conf) break;
+            const int limit = std::min(K_, rq[0].valid);
+            int k = 0;
+            if (adapt && df2_marginal) {
+                k = choose_df2_marginal(rq[0].probs, limit, df2_pred.data(), df2_obs.data(), cost, ROUND_MS, DRAFT_ROW_MS);
+                if (k < limit && (++mtp_chains % 8 == 0)) {
+                    const double cal_next = std::clamp(df2_obs[(size_t) k] / std::max(1e-6, df2_pred[(size_t) k]), 0.25, 2.0);
+                    if ((double) rq[0].probs[k] * cal_next > 0.05) ++k;
+                }
+            } else {
+                int kmax = 0;
+                double cum = 1.0;
+                for (; kmax < limit; ++kmax) {
+                    cum *= (double) rq[0].probs[kmax];
+                    if (cum < df2_conf) break;
+                }
+                // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
+                // every 4th round one draft longer so the position past the chosen length stays measured
+                k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
             }
-            // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
-            // every 4th round one draft longer so the position past the chosen length stays measured
-            const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
+            for (int j = 0; j < k && j < df2::kDrafts; ++j) df2_last_probs[(size_t) j] = rq[0].probs[j];
             mtp_round = k > 0;
             drafts.assign(rq[0].tokens, rq[0].tokens + k);
             qs.assign(drafts.size(), Dist{});
             continue;
         }
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        int d1 = -1;
+        int planned = 0;
+        if (chain_enabled) {
+            planned = !adapt ? K_ : std::min(K_, chain_len(cost.chain_ms) + (++mtp_chains % 4 ? 0 : 1));
+            if (planned > 1) {
+                Engine::DraftReq req;
+                req.lane = lane_, req.T = used, req.from_main = true, req.src_row = 0, req.pos0 = p;
+                req.tokens.assign(o.begin(), o.begin() + used);
+                MtpChainGuard guard(&planned, 1);
+                d1 = e_.draft_lanes({req})[0];
+                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+                std::vector<std::vector<int>> out;
+                if (mtp_chain_take(out)) {
+                    cost.observe(cost.call_ms, e_.last_draft_ms / planned, .01, 100.);
+                    cost.observe(cost.chain_ms, e_.last_draft_ms / planned, .01, 100.);
+                    drafts = std::move(out[0]);
+                    qs.assign(drafts.size(), Dist{});
+                    mtp_round = true;
+                    continue;
+                }
+                chain_enabled = false;
+            }
+        }
+        if (d1 < 0) d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
         if (!speculate) {
             drafts.clear(), qs.clear();
             continue;
@@ -641,7 +690,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(cost.chain_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        const int k = planned ? planned : !adapt ? K_ : std::min(K_, chain_len(cost.chain_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {

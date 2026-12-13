@@ -303,6 +303,73 @@ COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
 
 
+# O-14.3: Batch scheduling remains opt-in after the mixed-request latency tests.
+# (explicit env / config env values including 0 always take precedence for A/B ablation).
+BATCH_COALESCE_PREFILL_DEFAULT = 0
+BATCH_COALESCE_WAIT_MS_DEFAULT = 0
+BATCH_ADMIT_SHORT_FIRST_DEFAULT = 0
+
+# O-14.3: Optional binary prompt framing for long prompts (>= 8192 tokens) when engine advertises INFO bin_prompt=1.
+IPC_BINARY_PROMPT = os.environ.get("STRATA_IPC_BINARY_PROMPT", "1").strip().lower() not in ("0", "false", "no", "off")
+try:
+    IPC_BINARY_PROMPT_MIN_TOKENS = max(1, int(os.environ.get("STRATA_IPC_BINARY_PROMPT_MIN") or 8192))
+except ValueError:
+    IPC_BINARY_PROMPT_MIN_TOKENS = 8192
+
+
+def _parse_nonneg_int(value, fallback: int) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _parse_bool_flag(value, fallback: bool) -> bool:
+    if value is None:
+        return fallback
+    text = str(value).strip().lower()
+    if not text:
+        return fallback
+    return text not in ("0", "false", "no", "off")
+
+
+def batch_concurrency_asked(args) -> int:
+    """Return requested batch slot count from engine CLI flags (--batch / --slots / --parallel), or 0."""
+    for flag in ("--batch", "--slots", "--parallel"):
+        if flag in args:
+            idx = args.index(flag)
+            if idx + 1 < len(args):
+                try:
+                    return max(0, int(args[idx + 1]))
+                except ValueError:
+                    return 0
+    return 0
+
+
+def resolve_batch_defaults(batch_slots: int, env: dict | None = None,
+                           base_coalesce_prefill: int = 0,
+                           base_coalesce_wait_ms: int = 0,
+                           base_admit_short_first: int = 0) -> dict[str, int]:
+    """Resolve effective batch scheduling defaults for an engine with `batch_slots`."""
+    src = env if env is not None else {}
+    active = batch_slots > 1
+
+    def pick(name: str, base_val: int, batch_default: int) -> int:
+        if name in src and str(src[name]).strip() != "":
+            return _parse_nonneg_int(src[name], 0)
+        if name in os.environ and os.environ[name].strip() != "":
+            return _parse_nonneg_int(os.environ[name], 0)
+        if base_val > 0:
+            return base_val
+        return batch_default if active else 0
+
+    return {
+        "coalesce_prefill": pick("STRATA_COALESCE_PREFILL", base_coalesce_prefill, BATCH_COALESCE_PREFILL_DEFAULT),
+        "coalesce_wait_ms": pick("STRATA_COALESCE_WAIT_MS", base_coalesce_wait_ms, BATCH_COALESCE_WAIT_MS_DEFAULT),
+        "admit_short_first": pick("STRATA_ADMIT_SHORT_FIRST", base_admit_short_first, BATCH_ADMIT_SHORT_FIRST_DEFAULT),
+    }
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 
 

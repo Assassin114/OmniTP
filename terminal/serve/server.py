@@ -32,6 +32,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import array
 import contextlib
 import collections
 import base64
@@ -92,6 +93,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     HOLD_KEY,
     IMAGE_PAD,
     IM_END,
+    IPC_BINARY_PROMPT,
+    IPC_BINARY_PROMPT_MIN_TOKENS,
     KEEPALIVE_S,
     KEEP_CKPT_KEY,
     LEFTOVER_SETTLE_S,
@@ -117,12 +120,16 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
+    _parse_bool_flag,
+    _parse_nonneg_int,
     _timeout_env,
+    batch_concurrency_asked,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    resolve_batch_defaults,
     rttime_limit_note,
     write_temporary,
 )
@@ -878,6 +885,8 @@ class StrataEngine:
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self._engine_env = dict(env) if env is not None else None
+        self._refresh_batch_policy(batch_concurrency_asked(args))
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith(("omnitp", "strata-split"))
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
@@ -1094,6 +1103,7 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        self._refresh_batch_policy(self.batch)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1689,6 +1699,107 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
+    def _refresh_batch_policy(self, slots: int) -> None:
+        env = getattr(self, "_engine_env", None)
+        d = resolve_batch_defaults(
+            slots,
+            env=env,
+            base_coalesce_prefill=COALESCE_PREFILL,
+            base_coalesce_wait_ms=COALESCE_WAIT_MS,
+            base_admit_short_first=ADMIT_SHORT_FIRST,
+        )
+        self._batch_explicit_keys = {
+            k for k in ("STRATA_COALESCE_PREFILL", "STRATA_COALESCE_WAIT_MS", "STRATA_ADMIT_SHORT_FIRST")
+            if env is not None and k in env and str(env[k]).strip() != ""
+        }
+        self._batch_coalesce_prefill = d["coalesce_prefill"]
+        self._batch_coalesce_wait_ms = d["coalesce_wait_ms"]
+        self._batch_admit_short_first = d["admit_short_first"]
+        src = env if env is not None else os.environ
+        if "STRATA_IPC_BINARY_PROMPT" in src and str(src["STRATA_IPC_BINARY_PROMPT"]).strip() != "":
+            self._ipc_binary_prompt = _parse_bool_flag(src["STRATA_IPC_BINARY_PROMPT"], IPC_BINARY_PROMPT)
+        else:
+            self._ipc_binary_prompt = IPC_BINARY_PROMPT
+        if "STRATA_IPC_BINARY_PROMPT_MIN" in src and str(src["STRATA_IPC_BINARY_PROMPT_MIN"]).strip() != "":
+            self._ipc_binary_prompt_min = max(1, _parse_nonneg_int(src["STRATA_IPC_BINARY_PROMPT_MIN"], IPC_BINARY_PROMPT_MIN_TOKENS))
+        else:
+            self._ipc_binary_prompt_min = IPC_BINARY_PROMPT_MIN_TOKENS
+
+    def _admit_short_first(self) -> int:
+        explicit = getattr(self, "_batch_explicit_keys", ())
+        if "STRATA_ADMIT_SHORT_FIRST" in explicit:
+            return int(getattr(self, "_batch_admit_short_first", 0) or 0)
+        if ADMIT_SHORT_FIRST > 0:
+            return ADMIT_SHORT_FIRST
+        return int(getattr(self, "_batch_admit_short_first", 0) or 0)
+
+    def _coalesce_prefill(self) -> int:
+        explicit = getattr(self, "_batch_explicit_keys", ())
+        if "STRATA_COALESCE_PREFILL" in explicit:
+            return int(getattr(self, "_batch_coalesce_prefill", 0) or 0)
+        if COALESCE_PREFILL > 0:
+            return COALESCE_PREFILL
+        return int(getattr(self, "_batch_coalesce_prefill", 0) or 0)
+
+    def _coalesce_wait_ms(self) -> int:
+        explicit = getattr(self, "_batch_explicit_keys", ())
+        if "STRATA_COALESCE_WAIT_MS" in explicit:
+            return int(getattr(self, "_batch_coalesce_wait_ms", 0) or 0)
+        if COALESCE_WAIT_MS > 0:
+            return COALESCE_WAIT_MS
+        return int(getattr(self, "_batch_coalesce_wait_ms", 0) or 0)
+
+    def _use_binary_prompt(self, plen: int) -> bool:
+        if str((getattr(self, "info", None) or {}).get("bin_prompt", "")) != "1":
+            return False
+        if not getattr(self, "_ipc_binary_prompt", IPC_BINARY_PROMPT):
+            return False
+        min_tok = int(getattr(self, "_ipc_binary_prompt_min", IPC_BINARY_PROMPT_MIN_TOKENS) or IPC_BINARY_PROMPT_MIN_TOKENS)
+        return plen >= min_tok
+
+    @staticmethod
+    def _encode_bin_prompt(head: str, prompt: list[int]) -> tuple[bytes, bytes]:
+        arr = array.array("i", prompt)
+        if arr.itemsize == 4:
+            if sys.byteorder != "little":
+                arr.byteswap()
+            raw = arr.tobytes()
+        else:
+            raw = struct.pack(f"<{len(prompt)}i", *(int(t) for t in prompt))
+        return f"{head} @bin:{len(prompt)}\n".encode("utf-8"), raw
+
+    def _send_prompt(self, head: str, prompt: list[int], proc0=None) -> None:
+        if StrataEngine._use_binary_prompt(self, len(prompt)):
+            header, raw = self._encode_bin_prompt(head, prompt)
+            btrace("send>", f"{head} @bin:{len(prompt)}"[:60])
+            lock = getattr(self, "wlock", None)
+            try:
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    buf = getattr(self.proc.stdin, "buffer", None)
+                    if buf is not None:
+                        self.proc.stdin.flush()
+                        buf.write(header)
+                        buf.write(raw)
+                        buf.flush()
+                        return
+            except (OSError, AttributeError, ValueError):
+                if getattr(self, "closing", False):
+                    raise EngineClosing("this instance is draining; retry against the next instance") from None
+                raise (self._engine_died(proc0) if proc0 is not None else self._engine_died()) from None
+        line = f"{head} {','.join(str(int(t)) for t in prompt)}"
+        if proc0 is not None:
+            lock = getattr(self, "wlock", None)
+            try:
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    self.proc.stdin.write(line + "\n")
+                    self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError, EngineDied):
+                if getattr(self, "closing", False):
+                    raise EngineClosing("this instance is draining; retry against the next instance") from None
+                raise self._engine_died(proc0) from None
+            return
+        self._send(line)
+
     def _send(self, text: str):
         btrace("send>", text[:60])
         try:
@@ -2068,12 +2179,13 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
+                    short_first = StrataEngine._admit_short_first(self)
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    if turn and new and short_first > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
+                    if new and StrataEngine._admit_short_first(self) > 0:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
@@ -2094,7 +2206,7 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        if eligible and new and StrataEngine._admit_short_first(self) > 0:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -2109,7 +2221,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and StrataEngine._admit_short_first(self) > 0):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2128,10 +2240,22 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
+    def _bco_supported(self) -> bool:
+        info = getattr(self, "info", None) or {}
+        return str(info.get("bco", "")) == "1"
+
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
-        same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        same admission as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        co_prefill = StrataEngine._coalesce_prefill(self)
+        co_wait_ms = StrataEngine._coalesce_wait_ms(self)
+        if co_prefill <= 1:
+            return
+        explicit = getattr(self, "_batch_explicit_keys", ())
+        if "STRATA_COALESCE_PREFILL" not in explicit and COALESCE_PREFILL <= 0 and not StrataEngine._bco_supported(self):
+            return
+        short_first = StrataEngine._admit_short_first(self)
         picked = []
         total = len(lead_prompt)
         def seen() -> int:
@@ -2139,22 +2263,25 @@ class StrataEngine:
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
         recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        if recent < COALESCE_MIN_REQS and co_wait_ms > 0:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         if recent < COALESCE_MIN_REQS:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        if co_wait_ms > 0:
+            time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
             for e in list(self.wait_lens):
-                if len(picked) >= COALESCE_PREFILL - 1:
+                if len(picked) >= co_prefill - 1:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                    continue
+                # A long pre-read blocks the short leader's first token on sequential readers.
+                if len(lead_prompt) <= short_first < len(prompt):
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
@@ -2167,7 +2294,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._send_prompt(f"BCO {slot}", prompt)
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2177,11 +2304,12 @@ class StrataEngine:
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
         each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
+        short_first = StrataEngine._admit_short_first(self)
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+        return min(ordered, key=lambda e: (0 if e[0] <= short_first or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
                                            e[1]))
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
@@ -2333,7 +2461,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (StrataEngine._coalesce_prefill(self) > 1 and not embeddings) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2383,7 +2511,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_prompt(head, prompt)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2525,9 +2653,9 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings:
+                    if StrataEngine._coalesce_prefill(self) > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_prompt(head, prompt)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2929,14 +3057,7 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
-        try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
-        except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
-            if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
-                raise EngineClosing("this instance is draining; retry against the next instance") from None
-            raise self._engine_died(proc0) from None
+        self._send_prompt(head, list(ids), proc0=proc0)   # (a bad id stays the request's own ValueError)
         done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.

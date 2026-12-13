@@ -71689,10 +71689,10 @@
    "family": "omnitp",
    "status": "default",
    "default": "7",
-   "values": "1～7",
-   "note": "限制每轮计算的草稿数，超出范围回退到 7。实际送验数量还受 --spec 和置信度限制。",
+   "values": "0～7",
+   "note": "限制草稿数量。0 按并发数和 --spec 计算。实际送验不超过有效词数。",
    "where": {
-    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_MAX_DRAFTS\""
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DF2_MAX_DRAFTS\""
    }
   },
   {
@@ -71789,6 +71789,222 @@
    "note": "关闭草稿图和跨槽合批，退出时打印各阶段平均耗时，仅供测量。",
    "where": {
     "engine/src/core/dflash2.cpp": "\"STRATA_DF2_PROFILE\""
+   }
+  },
+  {
+   "name": "FNX_DF2_COST_V2",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按固定开销和新增路数估算多路草稿成本。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_COST_V2\""
+   }
+  },
+  {
+   "name": "FNX_DF2_PER_LANE_MS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0.5",
+   "values": "毫秒",
+   "note": "初始估计每增加一路的草稿成本。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_PER_LANE_MS\""
+   }
+  },
+  {
+   "name": "FNX_DF2_LAYOUT_CUTOFF",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按验证行布局提前截断低收益草稿。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_LAYOUT_CUTOFF\""
+   }
+  },
+  {
+   "name": "FNX_DRAFT_MARGINAL",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按单路草稿的预期增益决定长度。显式置信度或禁用自适应时无效。",
+   "where": {
+    "engine/src/split/src/session.cpp": "\"FNX_DRAFT_MARGINAL\""
+   }
+  },
+  {
+   "name": "FNX_MTP_AUTO_VOCAB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Qwen4 外置 GGUF 草稿优先使用可用的 64000 词表，显式指定词表优先。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_MTP_AUTO_VOCAB\""
+   }
+  },
+  {
+   "name": "FNX_MTP_GRAPH_CHAIN",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "贪心多步草稿共用一次图启动。需词表和显存满足条件。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_MTP_GRAPH_CHAIN\""
+   }
+  },
+  {
+   "name": "FNX_MTP_GRAPH_CHAIN_MAX_VOCAB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "131072",
+   "values": "至少 1024",
+   "note": "大于此词数的草稿跳过链式图。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_MTP_GRAPH_CHAIN_MAX_VOCAB\""
+   }
+  },
+  {
+   "name": "FNX_MTP_RESYNC",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "并发解码时重新同步失步的草稿状态。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_MTP_RESYNC\""
+   }
+  },
+  {
+   "name": "FNX_CONC_ADAPT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "根据提示长度和专家驻留调整预填充期间插入解码的间隔，保持计算块大小。显式 FNX_CONC_PASS_ROWS 优先。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_CONC_ADAPT\""
+   }
+  },
+  {
+   "name": "FNX_PRECAP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "NVIDIA 为 0，AMD 为 1",
+   "values": "0 / 1",
+   "note": "预捕获常用多路验证图。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_PRECAP\""
+   }
+  },
+  {
+   "name": "FNX_CAPTURE_AFTER",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "NVIDIA 为 0，AMD 为 2",
+   "values": "非负整数",
+   "note": "延迟捕获新布局，减少一次性图。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_CAPTURE_AFTER\""
+   }
+  },
+  {
+   "name": "FNX_PRECAP_GRAPHS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "64",
+   "values": "正整数",
+   "note": "多路预捕获图缓存上限。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_PRECAP_GRAPHS\""
+   }
+  },
+  {
+   "name": "FNX_BATCH_DRAFT_MAX_SLOTS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4",
+   "values": "非负整数",
+   "note": "允许并发草稿的最大槽数。0 禁用。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_BATCH_DRAFT_MAX_SLOTS\""
+   }
+  },
+  {
+   "name": "STRATA_IPC_BINARY_PROMPT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "引擎支持时，以小端 32 位整数发送长提示。",
+   "where": {
+    "terminal/serve/server_parts/base.py": "\"STRATA_IPC_BINARY_PROMPT\""
+   }
+  },
+  {
+   "name": "STRATA_IPC_BINARY_PROMPT_MIN",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "8192",
+   "values": "正整数",
+   "note": "启用二进制传输的最短提示词数。",
+   "where": {
+    "terminal/serve/server_parts/base.py": "\"STRATA_IPC_BINARY_PROMPT_MIN\""
+   }
+  },
+  {
+   "name": "STRATA_COALESCE_PREFILL",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "非负整数",
+   "note": "控制同时预读的请求数。可设为 4，0 关闭。",
+   "where": {
+    "terminal/serve/server_parts/base.py": "\"STRATA_COALESCE_PREFILL\""
+   }
+  },
+  {
+   "name": "STRATA_COALESCE_WAIT_MS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "非负整数",
+   "note": "等待突发请求的毫秒数。可设为 15，0 关闭。",
+   "where": {
+    "terminal/serve/server_parts/base.py": "\"STRATA_COALESCE_WAIT_MS\""
+   }
+  },
+  {
+   "name": "STRATA_ADMIT_SHORT_FIRST",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "非负整数",
+   "note": "优先接纳不超过此词数的短请求。可设为 512，0 关闭。",
+   "where": {
+    "terminal/serve/server_parts/base.py": "\"STRATA_ADMIT_SHORT_FIRST\""
    }
   }
  ]

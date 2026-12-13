@@ -1849,6 +1849,201 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
 }
 
 
+namespace {
+
+struct MtpChainTLS {
+    std::vector<int> lane_steps;
+    std::vector<std::vector<int>> out;
+    bool armed = false;
+    bool executed = false;
+};
+
+MtpChainTLS& mtp_chain_tls() {
+    thread_local MtpChainTLS tls;
+    return tls;
+}
+
+struct MtpChainMailbox {
+    float bv[2][NCARD][MAXT];
+    int bi[2][NCARD][MAXT];
+    unsigned flag[2][NCARD];
+};
+
+struct MtpStepMap {
+    int nl_cur = 0;
+    int nl_next = 0;
+    signed char last_row[MAXT] = {};
+    signed char next_from[MAXT] = {};
+};
+
+__device__ __forceinline__ float mtp_h2f_dev(uint16_t h) {
+    const unsigned s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    unsigned u;
+    if (e == 0u) {
+        if (m == 0u) u = s << 31;
+        else {
+            int ee = 0;
+            unsigned mm = m;
+            while (!(mm & 1024u)) { mm <<= 1; --ee; }
+            u = (s << 31) | ((unsigned) (ee + 127 - 14) << 23) | ((mm & 1023u) << 13);
+        }
+    } else if (e == 31u) u = (s << 31) | 0x7f800000u | (m << 13);
+    else u = (s << 31) | ((e + 112u) << 23) | (m << 13);
+    return __uint_as_float(u);
+}
+
+// O-13.3: Device-side cross-card argmax + Q8_0 cropped-vocab embedding lookup + residual/position advance
+// between consecutive steps of a greedy K-step MTP chain inside a single cudaGraphLaunch.
+__global__ void k_mtp_chain_bridge(
+    MtpChainMailbox* mb,
+    const float* __restrict__ mtp_bv,
+    const int* __restrict__ mtp_bi,
+    const float* __restrict__ mtp_R,
+    float* __restrict__ mtp_src,
+    float* __restrict__ mtp_emb,
+    const uint8_t* __restrict__ emb_q8,
+    int emb_vocab,
+    size_t emb_row_bytes,
+    int* __restrict__ mtp_ctl,
+    int* __restrict__ mtp_lctl,
+    int* __restrict__ mtp_row_pos,
+    int* __restrict__ out_di,
+    const unsigned* __restrict__ chain_seq,
+    unsigned* __restrict__ err,
+    int card,
+    int has_vocab_slice,
+    int step,
+    int has_next,
+    MtpStepMap map) {
+    __shared__ int s_win_di[MAXT];
+    __shared__ int s_abort;
+    if (threadIdx.x == 0) {
+        s_abort = 0;
+        const int slot = step & 1;
+        const unsigned sync_tag = (*chain_seq) * 32u + (unsigned) step + 1u;
+        if ((*(volatile const unsigned*) err & 1u) != 0u) {
+            s_abort = 1;
+        } else {
+            for (int i = 0; i < map.nl_cur; ++i) {
+                const int r = (int) map.last_row[i];
+                *(volatile float*) &mb->bv[slot][card][i] = has_vocab_slice ? mtp_bv[r] : -__uint_as_float(0x7f800000u);
+                *(volatile int*) &mb->bi[slot][card][i] = has_vocab_slice ? mtp_bi[r] : 0;
+            }
+            __threadfence_system();
+            *(volatile unsigned*) &mb->flag[slot][card] = sync_tag;
+            for (int p = 0; p < NCARD; ++p) {
+                if (p == card) continue;
+                unsigned long long spins = 0;
+                while (*(volatile const unsigned*) &mb->flag[slot][p] != sync_tag) {
+                    if ((*(volatile const unsigned*) err & 1u) != 0u) { s_abort = 1; break; }
+                    if (++spins > 2000000000ULL) { atomicOr(err, 1u); s_abort = 1; break; }
+                }
+                if (s_abort) break;
+            }
+            if (!s_abort) {
+                __threadfence_system();
+                for (int i = 0; i < map.nl_cur; ++i) {
+                    float best_v = *(const volatile float*) &mb->bv[slot][0][i];
+                    int best_i = *(const volatile int*) &mb->bi[slot][0][i];
+                    for (int p = 1; p < NCARD; ++p) {
+                        const float v = *(const volatile float*) &mb->bv[slot][p][i];
+                        if (v > best_v) {
+                            best_v = v;
+                            best_i = *(const volatile int*) &mb->bi[slot][p][i];
+                        }
+                    }
+                    if (best_i < 0 || best_i >= emb_vocab) { atomicOr(err, 1u); best_i = 0; }
+                    s_win_di[i] = best_i;
+                    if (card == 0 && out_di) out_di[step * MAXT + i] = best_i;
+                }
+                if (has_next) {
+                    int new_pos[MAXT];
+                    for (int j = 0; j < map.nl_next; ++j) {
+                        const int prev_i = (int) map.next_from[j];
+                        const int src_r = (int) map.last_row[prev_i];
+                        new_pos[j] = mtp_row_pos[src_r] + 1;
+                    }
+                    for (int j = 0; j < map.nl_next; ++j) {
+                        mtp_row_pos[j] = new_pos[j];
+                        mtp_lctl[2 * j] = new_pos[j];
+                        mtp_lctl[2 * j + 1] = 0;
+                    }
+                    mtp_ctl[1] += 1;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (s_abort || !has_next) return;
+    for (int j = 0; j < map.nl_next; ++j) {
+        const int prev_i = (int) map.next_from[j];
+        const int src_r = (int) map.last_row[prev_i];
+        const float* src_h = mtp_R + (size_t) src_r * ROW_W;
+        float* dst_h = mtp_src + (size_t) j * ROW_W;
+        for (int k = (int) threadIdx.x; k < ROW_W; k += (int) blockDim.x) dst_h[k] = src_h[k];
+        const int di = s_win_di[prev_i];
+        const uint8_t* row = emb_q8 + (size_t) di * emb_row_bytes;
+        float* dst_e = mtp_emb + (size_t) j * N;
+        for (int k = (int) threadIdx.x; k < N; k += (int) blockDim.x) {
+            const int blk = k >> 5;
+            const int off = k & 31;
+            const uint8_t* bp = row + (size_t) blk * 34u;
+            const uint16_t dh = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+            dst_e[k] = mtp_h2f_dev(dh) * (float) (int8_t) bp[2 + off];
+        }
+    }
+}
+
+struct MtpChainState {
+    const Mtp* mtp = nullptr;
+    bool failed = false;
+    int vocab_n = 0;
+    size_t row_bytes = 0;
+    std::array<uint8_t*, NCARD> emb_q8{};
+    MtpChainMailbox* mb = nullptr;
+    std::array<unsigned*, NCARD> d_seq{};
+    int* d_out_di = nullptr;
+    int* h_out_di = nullptr;
+    unsigned* h_seq = nullptr;
+    unsigned seq = 0;
+    std::vector<std::array<std::array<const int**, MAXT>, NCARD>> slot_rows;
+};
+
+std::mutex mtp_chain_mu;
+std::vector<std::pair<const Engine*, std::unique_ptr<MtpChainState>>> mtp_chain_states;
+
+MtpChainState* mtp_chain_find_locked(const Engine* e) {
+    for (auto& kv : mtp_chain_states)
+        if (kv.first == e) return kv.second.get();
+    return nullptr;
+}
+
+}  // namespace
+
+void mtp_chain_arm(const int* lane_steps, int n) {
+    MtpChainTLS& tls = mtp_chain_tls();
+    tls.lane_steps.assign(lane_steps, lane_steps + n);
+    tls.out.clear();
+    tls.armed = n > 0;
+    tls.executed = false;
+}
+
+bool mtp_chain_take(std::vector<std::vector<int>>& out) {
+    MtpChainTLS& tls = mtp_chain_tls();
+    if (!tls.executed) return false;
+    out = std::move(tls.out);
+    tls.executed = false;
+    return true;
+}
+
+void mtp_chain_clear() {
+    MtpChainTLS& tls = mtp_chain_tls();
+    tls.armed = false;
+    tls.executed = false;
+    tls.lane_steps.clear();
+    tls.out.clear();
+}
+
 std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
     if (!mtp_) throw std::runtime_error("draft_lanes: no draft layer attached");
     if (!h_.R0 || !h_.mtp_emb) throw std::runtime_error("draft_lanes: no window has run (it drafts from a window's rows)");
@@ -1881,6 +2076,322 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         o += q.T;
     }
     use_lane(was);
+    // O-13.3: Greedy K-step MTP chain in a single cudaGraphLaunch (FNX_MTP_GRAPH_CHAIN=1).
+    {
+        MtpChainTLS& tls = mtp_chain_tls();
+        static const bool chain_on = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
+        static const size_t chain_max_vocab = (size_t) std::max<long long>(1024, env_int("FNX_MTP_GRAPH_CHAIN_MAX_VOCAB", 131072));
+        bool can_chain = chain_on && tls.armed && (int) tls.lane_steps.size() == nl;
+        int total_steps = 0;
+        if (can_chain) {
+            for (int i = 0; i < nl; ++i) {
+                const DraftReq& q = reqs[(size_t) i];
+                const int st_i = tls.lane_steps[(size_t) i];
+                if (q.pen != nullptr || q.cands || st_i < 1 || st_i >= MAXT) { can_chain = false; break; }
+                const int end_pos = q.pos0 + q.T + (st_i - 1);
+                if (end_pos > max_ctx_ || end_pos > lane_pages(q.lane) * KVP_POS) { can_chain = false; break; }
+                total_steps = std::max(total_steps, st_i);
+            }
+            if (total_steps < 2 || total_steps >= MAXT) can_chain = false;
+        }
+        if (can_chain) {
+            MtpChainState* cs = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mtp_chain_mu);
+                cs = mtp_chain_find_locked(this);
+                if (!cs) {
+                    auto ptr = std::make_unique<MtpChainState>();
+                    cs = ptr.get();
+                    mtp_chain_states.emplace_back(this, std::move(ptr));
+                    own([self = this] {
+                        std::lock_guard<std::mutex> lk2(mtp_chain_mu);
+                        mtp_chain_states.erase(
+                            std::remove_if(mtp_chain_states.begin(), mtp_chain_states.end(),
+                                           [self](const auto& kv) { return kv.first == self; }),
+                            mtp_chain_states.end());
+                    });
+                }
+            }
+            if (!cs->failed && cs->mtp != mtp_) {
+                const Tensor* te = m_.tok_embd;
+                const size_t expected_rb = (size_t) (N / 32) * 34u;
+                const size_t vn = mtp_->vocab.size();
+                if (!te || te->row_bytes() != expected_rb || vn == 0 || vn > chain_max_vocab) {
+                    std::fprintf(stderr, "fnx: MTP graph chain bypass: vocab=%zu limit=%zu\n", vn, chain_max_vocab);
+                    cs->failed = true;
+                } else {
+                    const size_t emb_bytes = vn * expected_rb;
+                    bool fits = true;
+                    for (int c = 0; c < NCARD; ++c) {
+                        ck(cudaSetDevice(cb_[c]->dev), "set");
+                        size_t fr = 0, tot = 0;
+                        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr <= emb_bytes + (128ull << 20)) {
+                            std::fprintf(stderr, "fnx: MTP graph chain disabled (need %zu MiB for %zu-token embed table, card %d has %zu MiB free)\n",
+                                         emb_bytes >> 20, vn, cb_[c]->dev, fr >> 20);
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (!fits) {
+                        cs->failed = true;
+                    } else {
+                        std::vector<uint8_t> packed(emb_bytes);
+                        for (size_t i = 0; i < vn; ++i) {
+                            const int tok = mtp_->vocab[i];
+                            if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("draft chain: invalid embedding index");
+                            std::memcpy(packed.data() + i * expected_rb, te->data + (size_t) tok * expected_rb, expected_rb);
+                        }
+                        for (int c = 0; c < NCARD; ++c) {
+                            ck(cudaSetDevice(cb_[c]->dev), "set");
+                            cs->emb_q8[c] = dalloc<uint8_t>(emb_bytes);
+                            ck(cudaMemcpy(cs->emb_q8[c], packed.data(), emb_bytes, cudaMemcpyHostToDevice), "mtp chain embed");
+                            cs->d_seq[c] = dalloc<unsigned>(1);
+                        }
+                        ck(cudaSetDevice(cb_[0]->dev), "set");
+                        cs->mb = hxalloc<MtpChainMailbox>(1);
+                        cs->d_out_di = dalloc<int>((size_t) MAXT * MAXT);
+                        cs->h_out_di = halloc<int>((size_t) MAXT * MAXT);
+                        cs->h_seq = halloc<unsigned>(1);
+                        cs->vocab_n = (int) vn;
+                        cs->row_bytes = expected_rb;
+                        cs->mtp = mtp_;
+                        std::fprintf(stderr, "fnx: MTP graph chain ready: %zu cropped embeddings (%.1f MiB/card)\n",
+                                     vn, (double) emb_bytes / 1048576.0);
+                    }
+                }
+            }
+            if (!cs->failed && cs->mtp == mtp_) {
+                // Build per-step requests and lane mappings
+                std::vector<std::vector<DraftReq>> step_reqs((size_t) total_steps);
+                std::vector<std::vector<int>> step_orig((size_t) total_steps);
+                std::vector<int> step_T((size_t) total_steps, 0);
+                std::vector<MtpStepMap> step_maps((size_t) total_steps);
+                step_reqs[0] = reqs;
+                step_T[0] = T;
+                step_orig[0].resize((size_t) nl);
+                for (int i = 0; i < nl; ++i) step_orig[0][(size_t) i] = i;
+                for (int s = 1; s < total_steps; ++s) {
+                    for (int orig_i : step_orig[(size_t) s - 1]) {
+                        if (tls.lane_steps[(size_t) orig_i] <= s) continue;
+                        DraftReq q;
+                        q.lane = reqs[(size_t) orig_i].lane;
+                        q.T = 1;
+                        q.from_main = false;
+                        q.src_row = 0;
+                        q.pos0 = reqs[(size_t) orig_i].pos0 + reqs[(size_t) orig_i].T - 1 + s;
+                        q.tokens = {0};
+                        step_reqs[(size_t) s].push_back(std::move(q));
+                        step_orig[(size_t) s].push_back(orig_i);
+                    }
+                    step_T[(size_t) s] = (int) step_reqs[(size_t) s].size();
+                }
+                for (int s = 0; s < total_steps; ++s) {
+                    MtpStepMap& mp = step_maps[(size_t) s];
+                    mp.nl_cur = (int) step_reqs[(size_t) s].size();
+                    if (s == 0) {
+                        for (int i = 0; i < mp.nl_cur; ++i) mp.last_row[i] = (signed char) (off[(size_t) i] + reqs[(size_t) i].T - 1);
+                    } else {
+                        for (int i = 0; i < mp.nl_cur; ++i) mp.last_row[i] = (signed char) i;
+                    }
+                    if (s + 1 < total_steps) {
+                        mp.nl_next = (int) step_reqs[(size_t) s + 1].size();
+                        for (int j = 0; j < mp.nl_next; ++j) {
+                            const int target_orig = step_orig[(size_t) s + 1][(size_t) j];
+                            int found_prev = 0;
+                            for (int i = 0; i < mp.nl_cur; ++i)
+                                if (step_orig[(size_t) s][(size_t) i] == target_orig) { found_prev = i; break; }
+                            mp.next_from[j] = (signed char) found_prev;
+                        }
+                    }
+                }
+                // Build graph cache key compatible with Engine::invalidate_mtp_lane_graphs (key[0]=T, key[1]=nl, key[2..2+nl)=lanes)
+                std::vector<int> lanes;
+                lanes.reserve((size_t) nl);
+                for (const DraftReq& q : reqs) lanes.push_back(q.lane);
+                std::vector<int> key = graph_key(lanes);
+                key.insert(key.begin(), {T, nl});
+                key.push_back(-999);
+                key.push_back(total_steps);
+                for (int i = 0; i < nl; ++i) key.insert(key.end(), {reqs[(size_t) i].T, tls.lane_steps[(size_t) i]});
+
+                auto& cache = cb_[0]->mtp_lane_graphs;
+                const auto found = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
+                    return entry.exec && entry.key == key;
+                });
+                size_t cslot = (size_t) (found - cache.begin());
+                if (found == cache.end()) {
+                    const auto unused = std::find_if(cache.begin(), cache.end(), [](const auto& entry) { return !entry.exec; });
+                    constexpr size_t cap = 64;
+                    if (unused != cache.end()) cslot = (size_t) (unused - cache.begin());
+                    else if (cache.size() >= cap)
+                        cslot = (size_t) (std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) {
+                            return a.used < b.used;
+                        }) - cache.begin());
+                    else
+                        for (CardBuf* b : cb_) b->mtp_lane_graphs.emplace_back();
+                    if (cs->slot_rows.size() < cb_[0]->mtp_lane_graphs.size())
+                        cs->slot_rows.resize(cb_[0]->mtp_lane_graphs.size());
+                    auto upload_step_rows = [&](CardBuf& b, const std::vector<DraftReq>& sr, const int** dst) {
+                        std::array<const int*, LANE_ROW_COLS * MAXT> rows{};
+                        int roff = 0;
+                        for (size_t i = 0; i < sr.size(); ++i) {
+                            const LaneDev& LD = b.lanes[(size_t) sr[i].lane];
+                            for (int t = 0; t < sr[i].T; ++t) {
+                                const int r = roff + t;
+                                rows[(size_t) r] = b.mtp_row_pos + r;
+                                rows[(size_t) (MAXT + r)] = LD.pt;
+                                lane_row_extra(rows.data(), r, LD);
+                            }
+                            roff += sr[i].T;
+                        }
+                        ck(cudaMemcpy(dst, rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "draft chain rows");
+                    };
+                    for (int c = 0; c < NCARD; ++c) {
+                        CardBuf& b = *cb_[c];
+                        auto& entry = b.mtp_lane_graphs[cslot];
+                        ck(cudaSetDevice(b.dev), "set");
+                        if (entry.exec) {
+                            ck(cudaGraphExecDestroy(entry.exec), "draft chain graph evict");
+                            entry.exec = nullptr;
+                        }
+                        for (int s = 0; s < total_steps; ++s) {
+                            if (!cs->slot_rows[cslot][c][(size_t) s])
+                                cs->slot_rows[cslot][c][(size_t) s] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+                            upload_step_rows(b, step_reqs[(size_t) s], cs->slot_rows[cslot][c][(size_t) s]);
+                        }
+                    }
+                    std::array<const int**, NCARD> eager_rows{};
+                    int started = 0;
+                    std::array<cudaGraph_t, NCARD> graphs{};
+                    try {
+                        for (int c = 0; c < NCARD; ++c) {
+                            CardBuf& b = *cb_[c];
+                            ck(cudaSetDevice(b.dev), "set");
+                            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "draft chain begin capture");
+                            ++started;
+                            eager_rows[c] = b.mtp_lane_rows;
+                        }
+                        for (int s = 0; s < total_steps; ++s) {
+                            for (int c = 0; c < NCARD; ++c) cb_[c]->mtp_lane_rows = cs->slot_rows[cslot][c][(size_t) s];
+                            mtp_enqueue_lanes(step_reqs[(size_t) s], step_T[(size_t) s]);
+                            for (int c = 0; c < NCARD; ++c) {
+                                CardBuf& b = *cb_[c];
+                                const MtpCard& mc = mtp_->cards[c];
+                                ck(cudaSetDevice(b.dev), "set");
+                                k_mtp_chain_bridge<<<1, 256, 0, b.st>>>(
+                                    cs->mb, b.mtp_bv, b.mtp_bi, draft_src(b, false), b.mtp_src, b.mtp_emb,
+                                    cs->emb_q8[c], cs->vocab_n, cs->row_bytes,
+                                    b.mtp_ctl, b.mtp_lctl, b.mtp_row_pos,
+                                    c == 0 ? cs->d_out_di : nullptr,
+                                    cs->d_seq[c], err_word(b), c, mc.dv1 > mc.dv0 ? 1 : 0, s,
+                                    s + 1 < total_steps ? 1 : 0, step_maps[(size_t) s]);
+                            }
+                        }
+                        while (started) {
+                            const int c = started - 1;
+                            CardBuf& b = *cb_[c];
+                            ck(cudaSetDevice(b.dev), "set");
+                            const auto result = cudaStreamEndCapture(b.st, &graphs[c]);
+                            b.mtp_lane_rows = eager_rows[c];
+                            --started;
+                            ck(result, "draft chain end capture");
+                        }
+                        for (int c = 0; c < NCARD; ++c) {
+                            CardBuf& b = *cb_[c];
+                            ck(cudaSetDevice(b.dev), "set");
+                            auto& entry = b.mtp_lane_graphs[cslot];
+                            entry.key = key;
+                            ck(cudaGraphInstantiate(&entry.exec, graphs[c], 0), "draft chain instantiate");
+                            ck(cudaGraphDestroy(graphs[c]), "draft chain graph destroy");
+                            graphs[c] = nullptr;
+                        }
+                    } catch (...) {
+                        for (int c = 0; c < NCARD; ++c) {
+                            CardBuf& b = *cb_[c];
+                            cudaSetDevice(b.dev);
+                            if (c < started) {
+                                cudaStreamEndCapture(b.st, &graphs[c]);
+                                b.mtp_lane_rows = eager_rows[c];
+                            }
+                            if (graphs[c]) cudaGraphDestroy(graphs[c]);
+                            auto& entry = b.mtp_lane_graphs[cslot];
+                            if (entry.exec) cudaGraphExecDestroy(entry.exec);
+                            entry.exec = nullptr;
+                        }
+                        throw;
+                    }
+                }
+                const auto used_tick = ++graph_tick_;
+                for (CardBuf* b : cb_) b->mtp_lane_graphs[cslot].used = used_tick;
+                // Reserve total_steps consecutive ring tags so each step in the single graph has a distinct ring tag
+                tags_room((unsigned) total_steps);
+                const unsigned tag0 = tag_max_ + 1u;
+                tag_max_ += (unsigned) total_steps;
+                h_.mtp_ctl[0] = 0;
+                h_.mtp_ctl[1] = (int) tag0;
+                if (++cs->seq == 0u || cs->seq > 0x07000000u) {
+                    cs->seq = 1u;
+#if FNX_HOSTRING
+                    std::memset(cs->mb->flag, 0, sizeof(cs->mb->flag));
+#else
+                    ck(cudaSetDevice(cb_[0]->dev), "set");
+                    ck(cudaMemset(cs->mb->flag, 0, sizeof(cs->mb->flag)), "mtp chain flag reset");
+#endif
+                }
+                *cs->h_seq = cs->seq;
+                last_lane_cands.assign((size_t) nl, {});
+                on_cards([&](int c) {
+                    CardBuf& b = *cb_[c];
+                    for (int i = 0; i < nl; ++i) {
+                        const DraftReq& q = reqs[(size_t) i];
+                        ck(cudaMemcpyAsync(b.mtp_src + (size_t) off[(size_t) i] * ROW_W,
+                                           draft_src(b, q.from_main) + (size_t) q.src_row * ROW_W,
+                                           (size_t) q.T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft chain source rows");
+                    }
+                    ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "draft chain embeddings");
+                    ck(cudaMemcpyAsync(b.mtp_ctl, h_.mtp_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "draft chain ctl");
+                    ck(cudaMemcpyAsync(b.mtp_lctl, h_.mtp_lctl, (size_t) 2 * nl * sizeof(int), cudaMemcpyHostToDevice, b.st), "draft chain lane ctl");
+                    ck(cudaMemcpyAsync(b.mtp_row_pos, h_.mtp_row_pos, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "draft chain row positions");
+                    ck(cudaMemcpyAsync(cs->d_seq[c], cs->h_seq, sizeof(unsigned), cudaMemcpyHostToDevice, b.st), "draft chain seq");
+                    ck(cudaEventRecord(b.ev0, b.st), "event");
+                    ck(cudaGraphLaunch(b.mtp_lane_graphs[cslot].exec, b.st), "draft chain graph launch");
+                    ck(cudaEventRecord(b.ev1, b.st), "event");
+                    if (c == 0)
+                        ck(cudaMemcpyAsync(cs->h_out_di, cs->d_out_di, (size_t) total_steps * MAXT * sizeof(int),
+                                           cudaMemcpyDeviceToHost, b.st), "draft chain out");
+                    ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+                });
+                unsigned err = 0;
+                float gpu_ms = 0.f;
+                for (int c = 0; c < NCARD; ++c) {
+                    ck(cudaSetDevice(cb_[c]->dev), "set");
+                    ck(cudaStreamSynchronize(cb_[c]->st), "draft chain sync");
+                    err |= h_.err[c];
+                    float ms = 0.f;
+                    ck(cudaEventElapsedTime(&ms, cb_[c]->ev0, cb_[c]->ev1), "event time");
+                    gpu_ms = std::max(gpu_ms, ms);
+                }
+                last_draft_gpu_ms = gpu_ms;
+                if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft_lanes: ") + e);
+                tls.out.assign((size_t) nl, {});
+                for (int i = 0; i < nl; ++i) tls.out[(size_t) i].reserve((size_t) tls.lane_steps[(size_t) i]);
+                for (int s = 0; s < total_steps; ++s) {
+                    const int nl_s = (int) step_orig[(size_t) s].size();
+                    for (int i = 0; i < nl_s; ++i) {
+                        const int orig_i = step_orig[(size_t) s][(size_t) i];
+                        const int di = cs->h_out_di[s * MAXT + i];
+                        if (di < 0 || di >= cs->vocab_n) throw std::runtime_error("draft chain: invalid token index");
+                        tls.out[(size_t) orig_i].push_back(mtp_->vocab[(size_t) di]);
+                    }
+                }
+                tls.executed = true;
+                std::vector<int> first_out((size_t) nl);
+                for (int i = 0; i < nl; ++i) first_out[(size_t) i] = tls.out[(size_t) i][0];
+                last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return first_out;
+            }
+        }
+    }
     h_.mtp_ctl[0] = 0;
     h_.mtp_ctl[1] = (int) ring_tag();
     // the penalized tokens of the lanes that penalize their drafts, in each card's slice of the draft vocabulary: {k, indexes, counts}, as draft() lays them out
@@ -1938,9 +2449,9 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         slot = (size_t) (found - cache.begin());
         if (found == cache.end()) {
             const auto unused = std::find_if(cache.begin(), cache.end(), [](const auto& entry) { return !entry.exec; });
-            constexpr size_t cap = 32;
+            constexpr size_t cap = 64;
             if (unused != cache.end()) slot = (size_t) (unused - cache.begin());
-            else if (cache.size() == cap)
+            else if (cache.size() >= cap)
                 slot = (size_t) (std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) {
                     return a.used < b.used;
                 }) - cache.begin());

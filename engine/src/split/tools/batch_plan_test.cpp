@@ -236,6 +236,181 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
+    // O-12.1: Two-segment DFlash2 cost model (FNX_DF2_COST_V2): separate EMA for 1 lane vs >1 lanes,
+    // no 4 * df2_ms positive-feedback starvation, and exact DP optimality against brute force.
+    {
+        fnx::RowCost v2;
+        v2.round_ms = 10.8;
+        v2.row_lo = 1.5;
+        v2.row_hi = 1.8;
+        v2.df2_cost_v2 = true;
+        for (int i = 0; i < 150; ++i) {
+            v2.observe_df2(1, 3.0);
+            v2.observe_df2(4, 4.5);   // 3.0 base + 3 * 0.5 per extra lane
+        }
+        if (std::abs(v2.df2_base_ms - 3.0) > 1e-4 || std::abs(v2.df2_per_lane_ms - 0.5) > 1e-4 ||
+            std::abs(v2.df2_round_ms(4) - 4.5) > 1e-4 || v2.df2_round_ms(0) != 0.0) {
+            std::printf("df2 cost v2 EMA failed: base=%.4f per_lane=%.4f round4=%.4f\n",
+                        v2.df2_base_ms, v2.df2_per_lane_ms, v2.df2_round_ms(4));
+            ++fails;
+        }
+        ++cases;
+
+        // 4 lanes with moderate reach: legacy 4 * 3.0 = 12 ms starves to 0, while V2 (4.5 ms) drafts actively.
+        std::vector<fnx::RowOffer> df2_offers(4);
+        for (auto& o : df2_offers) {
+            o.avail = 3;
+            o.reach = {0.75, 0.55, 0.35};
+            o.chain = false;
+            o.first_ms = 3.0;
+            o.df2 = true;
+        }
+        const double base4 = v2.round_ms + v2.rows_ms(4);
+        fnx::RowCost legacy = v2;
+        legacy.df2_cost_v2 = false;
+        legacy.df2_ms = 3.0;
+        const std::vector<int> legacy_plan = fnx::plan_rows(df2_offers, ROWS, base4, legacy);
+        const std::vector<int> v2_plan = fnx::plan_rows(df2_offers, ROWS, base4, v2);
+        int legacy_sum = 0, v2_sum = 0;
+        for (int x : legacy_plan) legacy_sum += x;
+        for (int x : v2_plan) v2_sum += x;
+        if (legacy_sum != 0 || v2_sum < 4) {
+            std::printf("df2 starvation check failed: legacy_sum=%d v2_sum=%d\n", legacy_sum, v2_sum);
+            ++fails;
+        }
+        ++cases;
+
+        // Exact DP check for random DFlash2 V2 multi-lane cases against brute force.
+        auto rate_v2 = [&](const std::vector<fnx::RowOffer>& L, const std::vector<int>& d, double base_ms) {
+            double tok = (double) L.size(), ms = base_ms;
+            int rows = (int) L.size(), act = 0;
+            for (size_t i = 0; i < L.size(); ++i) {
+                if (d[i] > 0 && L[i].df2) ++act;
+                for (int j = 0; j < d[i]; ++j) {
+                    tok += L[i].reach[(size_t) j];
+                    ms += v2.row(++rows);
+                }
+            }
+            if (act > 0) ms += v2.df2_round_ms(act);
+            return tok / ms;
+        };
+        for (int it = 0; it < 500; ++it) {
+            const int n = 1 + (int) (rng() % 5);
+            std::vector<fnx::RowOffer> L((size_t) n);
+            for (auto& o : L) {
+                o.df2 = true;
+                o.avail = (int) (rng() % 5);
+                const double p = u(rng);
+                double r = 1.0;
+                for (int j = 0; j < o.avail; ++j) o.reach.push_back(r *= p * (0.8 + 0.2 * u(rng)));
+            }
+            const double base_ms = v2.round_ms + v2.rows_ms(n);
+            const std::vector<int> d = fnx::plan_rows(L, ROWS, base_ms, v2);
+            double best = 0.0;
+            std::vector<int> cur((size_t) n, 0);
+            std::function<void(size_t, int)> go = [&](size_t i, int left) {
+                if (i == L.size()) { best = std::max(best, rate_v2(L, cur, base_ms)); return; }
+                for (int k = 0; k <= std::min(L[i].avail, left); ++k) { cur[i] = k; go(i + 1, left - k); }
+                cur[i] = 0;
+            };
+            go(0, ROWS - n);
+            const double got = rate_v2(L, d, base_ms);
+            if (got < best * (1.0 - 1e-9)) {
+                std::printf("df2 v2 DP case %d: got=%.6f best=%.6f\n", it, got, best);
+                ++fails;
+            }
+            ++cases;
+        }
+    }
+    // O-12.3: Multi-lane structured DFlash2 layout cutoff prefers cached uniform/2-tier layouts over jagged splits.
+    {
+        fnx::RowCost v2;
+        v2.round_ms = 10.8;
+        v2.row_lo = 1.5;
+        v2.row_hi = 1.8;
+        v2.df2_cost_v2 = true;
+        const std::vector<std::vector<double>> reach = {
+            {0.95, 0.90, 0.85},
+            {0.95, 0.90, 0.85},
+            {0.95, 0.90, 0.85},
+            {0.92, 0.88, 0.34},
+        };
+        const std::vector<int> caps = {3, 3, 3, 3};
+        const std::vector<int> fixed_k = {-1, -1, -1, -1};
+        const std::vector<std::vector<int>> held = {{4, 4, 4, 4}, {1, 1, 1, 1}};
+        const double base_ms = v2.round_ms + v2.rows_ms(4) + v2.df2_round_ms(4);
+        const std::vector<int> picked = fnx::choose_df2_layout(reach, caps, fixed_k, ROWS, base_ms, v2, held, 2.5);
+        if (picked != std::vector<int>{3, 3, 3, 3}) {
+            std::printf("choose_df2_layout held alignment failed: [%d,%d,%d,%d]\n", picked[0], picked[1], picked[2], picked[3]);
+            ++fails;
+        }
+        ++cases;
+
+        // 2 high-confidence lanes + 2 dead lanes should pick a clean 2-tier layout rather than wasting rows on dead lanes.
+        const std::vector<std::vector<double>> skewed = {
+            {0.96, 0.92, 0.88},
+            {0.95, 0.90, 0.85},
+            {0.03, 0.01, 0.00},
+            {0.02, 0.01, 0.00},
+        };
+        const std::vector<int> skew_pick = fnx::choose_df2_layout(skewed, caps, fixed_k, ROWS, base_ms, v2, {}, 0.0);
+        if (skew_pick[0] < 2 || skew_pick[1] < 2 || skew_pick[2] != 0 || skew_pick[3] != 0) {
+            std::printf("choose_df2_layout 2-tier skewed failed: [%d,%d,%d,%d]\n",
+                        skew_pick[0], skew_pick[1], skew_pick[2], skew_pick[3]);
+            ++fails;
+        }
+        ++cases;
+    }
+    // O-12.4: Single-lane calibrated marginal throughput score(k).
+    {
+        fnx::RowCost mc;
+        mc.round_ms = 10.0;
+        mc.row_lo = mc.row_hi = 1.5;
+        mc.df2_ms = 2.0;
+        const float high_p[7] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        double pred1[7] = {1, 1, 1, 1, 1, 1, 1}, obs1[7] = {1, 1, 1, 1, 1, 1, 1};
+        const int k_high = fnx::choose_df2_marginal(high_p, 7, pred1, obs1, mc, 11.2, 1.3);
+        double obs_overconf[7] = {0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2};
+        const int k_cal = fnx::choose_df2_marginal(high_p, 7, pred1, obs_overconf, mc, 11.2, 1.3);
+        if (k_high < 5 || k_cal >= k_high) {
+            std::printf("choose_df2_marginal calibration failed: k_high=%d k_cal=%d\n", k_high, k_cal);
+            ++fails;
+        }
+        ++cases;
+    }
+    // O-14.1: 5..8 lanes 1-draft light speculation fits MAXT=16 and is gated by cost model.
+    {
+        fnx::RowCost v2;
+        v2.round_ms = 10.8;
+        v2.row_lo = 1.5;
+        v2.row_hi = 1.8;
+        v2.df2_cost_v2 = true;
+        v2.df2_base_ms = 2.0;
+        v2.df2_per_lane_ms = 0.25;
+        for (int n = 5; n <= 8; ++n) {
+            std::vector<fnx::RowOffer> hi((size_t) n);
+            std::vector<fnx::RowOffer> lo((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                hi[(size_t) i].avail = 1;
+                hi[(size_t) i].reach = {0.90};
+                hi[(size_t) i].df2 = true;
+                lo[(size_t) i].avail = 1;
+                lo[(size_t) i].reach = {0.03};
+                lo[(size_t) i].df2 = true;
+            }
+            const double base_n = v2.round_ms + v2.rows_ms(n);
+            const auto p_hi = fnx::plan_rows(hi, ROWS, base_n, v2);
+            const auto p_lo = fnx::plan_rows(lo, ROWS, base_n, v2);
+            int rows_hi = n, sum_hi = 0, sum_lo = 0;
+            for (int x : p_hi) rows_hi += x, sum_hi += x;
+            for (int x : p_lo) sum_lo += x;
+            if (rows_hi > ROWS || sum_hi != n || sum_lo != 0) {
+                std::printf("5..8 lane light draft failed (n=%d): rows=%d sum_hi=%d sum_lo=%d\n", n, rows_hi, sum_hi, sum_lo);
+                ++fails;
+            }
+            ++cases;
+        }
+    }
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

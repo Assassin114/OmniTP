@@ -2,22 +2,72 @@
 // that tie each flag to the request it is for. Plain C++ (tools/sfnx_input_test.cpp tests it without a GPU)
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace sfnx {
 
 constexpr int MAX_SLOTS = 16;
+constexpr size_t BIN_PROMPT_MAX_TOKENS = 4u * 1024u * 1024u;
 
 constexpr bool use_batch_drafts(int rows, int cutoff, int max_rows, bool mtp_synced) {
     return rows > 0 && rows <= cutoff && rows < max_rows && mtp_synced;
+}
+
+// O-13.2: Effective DFlash2 max drafts for the configured batch size and MAXT window.
+inline int compute_df2_max_drafts(int K, int batch, int max_t, int k_drafts) {
+    const int per_batch = batch > 1 ? std::max(1, (max_t - batch) / batch + 1) : k_drafts;
+    return std::max(1, std::min({K, k_drafts, per_batch}));
+}
+
+// O-14.2: Adaptive concurrent prefill chunking policy (FNX_CONC_ADAPT=1).
+// Spilled / low-residency models raise pass rows to pf_rows (4096) to avoid cold-expert thrashing;
+// resident models tier by incoming prompt length (512 / 1024 / 2048).
+inline int adaptive_conc_pass_rows(int prompt_len, bool spilled, int pf_rows, int base_pass_rows,
+                                   bool adapt_on, bool explicit_override) {
+    if (explicit_override || !adapt_on) return base_pass_rows;
+    const int target_pf = pf_rows > 0 ? pf_rows : 4096;
+    if (spilled) return std::max(base_pass_rows, target_pf);
+    int tier = 512;
+    if (prompt_len > 8192) tier = 2048;
+    else if (prompt_len > 2048) tier = 1024;
+    if (pf_rows >= 512) tier = std::min(tier, pf_rows);
+    return tier;
+}
+
+// O-14.3: Binary prompt framing marker "@bin:<count>" (followed immediately by count * 4 little-endian int32 bytes).
+inline bool parse_bin_marker(const std::string& word, size_t& count) {
+    if (word.size() <= 5 || word.compare(0, 5, "@bin:") != 0) return false;
+    size_t v = 0;
+    for (size_t i = 5; i < word.size(); ++i) {
+        const char c = word[i];
+        if (c < '0' || c > '9') return false;
+        const size_t d = (size_t) (c - '0');
+        if (v > (BIN_PROMPT_MAX_TOKENS - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    if (v == 0 || v > BIN_PROMPT_MAX_TOKENS) return false;
+    count = v;
+    return true;
+}
+
+inline bool extract_bin_suffix(const std::string& line, size_t& count) {
+    size_t end = line.size();
+    while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t')) --end;
+    if (end == 0) return false;
+    size_t pos = line.find_last_of(" \t", end - 1);
+    const size_t start = pos == std::string::npos ? 0 : pos + 1;
+    return parse_bin_marker(line.substr(start, end - start), count);
 }
 
 // stdin: STOP, BSTOP <slot> and BYIELD <slot> act the moment they arrive; every other line is queued with its number
@@ -26,11 +76,18 @@ constexpr bool use_batch_drafts(int rows, int cutoff, int max_rows, bool mtp_syn
 // the request waits in the queue: STOP is for the latest request line in and no other (the front end sends a request's
 // line and its STOP under one control lock, so the latest line is the request it means; an older one still queued is
 // another client's), BSTOP <slot> and BYIELD <slot> for that slot's latest BGEN / BGENI, and BYIELD also for the latest
-// GEN / GENI (a solo read gives way, its part read waiting in the slot named)
+// GEN / GENI (a solo read gives way, its part read waiting in the slot named).
+// Long prompts may carry an "@bin:<count>" marker at the end of the line followed immediately by count little-endian int32
+// token ids on the same binary stream (read atomically here before the next control line).
 struct Input {
+    struct Item {
+        std::string line;
+        long seq = 0;
+        std::vector<int> bin_ids;
+    };
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::pair<std::string, long>> lines;
+    std::deque<Item> lines;
     bool eof = false;
     long seq = 0;       // request lines queued (under mu)
     long running = 0;   // the request the engine is on (begin / end; under mu), 0: none
@@ -74,6 +131,26 @@ struct Input {
             }
             const std::string cmd = line.substr(0, line.find(' '));
             const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
+            const bool bin_cmd = request || cmd == "BCO";
+            std::vector<int> bin_ids;
+            size_t bin_count = 0;
+            if (bin_cmd && extract_bin_suffix(line, bin_count)) {
+                const size_t nbytes = bin_count * 4u;
+                std::vector<uint8_t> raw(nbytes);
+                is.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
+                if ((size_t) is.gcount() != nbytes) {
+                    std::fprintf(stderr, "sfnx: truncated binary prompt (%zu of %zu bytes)\n", (size_t) is.gcount(), nbytes);
+                    break;
+                }
+                bin_ids.resize(bin_count);
+                for (size_t idx = 0; idx < bin_count; ++idx) {
+                    const uint32_t u = (uint32_t) raw[idx * 4u] |
+                                       ((uint32_t) raw[idx * 4u + 1u] << 8) |
+                                       ((uint32_t) raw[idx * 4u + 2u] << 16) |
+                                       ((uint32_t) raw[idx * 4u + 3u] << 24);
+                    bin_ids[idx] = (int) (int32_t) u;
+                }
+            }
             const bool has_slot = request && cmd[0] == 'B' && std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1;
             if (has_slot && (slot < 0 || slot >= MAX_SLOTS)) {
                 std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d)\n", cmd.c_str(), slot, MAX_SLOTS - 1);
@@ -87,24 +164,29 @@ struct Input {
                 else if (has_slot)
                     slot_seq[slot] = n;
             }
-            lines.emplace_back(line, n);
+            lines.push_back(Item{std::move(line), n, std::move(bin_ids)});
             cv.notify_one();
         }
         std::lock_guard<std::mutex> lk(mu);
         eof = true;
         cv.notify_one();
     }
-    // the next queued line and its request number (0: not a request): waiting for one (at most `most`) when wait, else
-    // only if one is there
-    bool next(std::string& line, long& n, bool wait, std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
+    // the next queued line, its optional binary prompt tokens, and its request number (0: not a request)
+    bool next(std::string& line, std::vector<int>& bin_ids, long& n, bool wait,
+              std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
         std::unique_lock<std::mutex> lk(mu);
         if (wait && most == std::chrono::milliseconds::max()) cv.wait(lk, [&] { return !lines.empty() || eof; });
         else if (wait) cv.wait_for(lk, most, [&] { return !lines.empty() || eof; });
         if (lines.empty()) return false;
-        line = std::move(lines.front().first);
-        n = lines.front().second;
+        line = std::move(lines.front().line);
+        bin_ids = std::move(lines.front().bin_ids);
+        n = lines.front().seq;
         lines.pop_front();
         return true;
+    }
+    bool next(std::string& line, long& n, bool wait, std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
+        std::vector<int> ignored;
+        return next(line, ignored, n, wait, most);
     }
     bool closed() {
         std::lock_guard<std::mutex> lk(mu);

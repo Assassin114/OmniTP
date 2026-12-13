@@ -157,6 +157,90 @@ int main() {
         expect(!use_batch_drafts(1, 4, 16, false) && use_batch_drafts(1, 4, 16, true),
                "falling concurrency cannot resume stale drafts; a fresh read can");
     }
+    {
+        // O-13.2: Effective DFlash2 max_drafts calculation
+        expect(sfnx::compute_df2_max_drafts(7, 1, 16, 7) == 7 &&
+               sfnx::compute_df2_max_drafts(6, 4, 16, 7) == 4 &&
+               sfnx::compute_df2_max_drafts(6, 8, 16, 7) == 2 &&
+               sfnx::compute_df2_max_drafts(3, 4, 16, 7) == 3,
+               "compute_df2_max_drafts scales cleanly with batch size and K");
+    }
+    {
+        // O-14.2: Adaptive concurrent prefill chunking policy
+        expect(sfnx::adaptive_conc_pass_rows(1024, true, 4096, 512, true, false) == 4096,
+               "spilled model raises concurrent prefill chunk to pf_pass_rows");
+        expect(sfnx::adaptive_conc_pass_rows(1024, false, 4096, 512, true, false) == 512 &&
+               sfnx::adaptive_conc_pass_rows(4096, false, 4096, 512, true, false) == 1024 &&
+               sfnx::adaptive_conc_pass_rows(12000, false, 4096, 512, true, false) == 2048,
+               "resident model tiers concurrent prefill chunk by prompt length 512/1024/2048");
+        expect(sfnx::adaptive_conc_pass_rows(12000, true, 4096, 512, false, false) == 512 &&
+               sfnx::adaptive_conc_pass_rows(12000, true, 4096, 768, true, true) == 768,
+               "FNX_CONC_ADAPT=0 or explicit FNX_CONC_PASS_ROWS keeps fixed chunk size");
+    }
+    {
+        // O-14.3: Binary long-prompt framing (@bin:<count>) with tricky bytes (\n, \r, Ctrl+Z 0x1A, NUL)
+        auto pack_le = [](const std::vector<int>& ids) {
+            std::string s(ids.size() * 4u, '\0');
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const uint32_t u = (uint32_t) (int32_t) ids[i];
+                s[i * 4u] = (char) (u & 0xffu);
+                s[i * 4u + 1u] = (char) ((u >> 8) & 0xffu);
+                s[i * 4u + 2u] = (char) ((u >> 16) & 0xffu);
+                s[i * 4u + 3u] = (char) ((u >> 24) & 0xffu);
+            }
+            return s;
+        };
+        const std::vector<int> tricky = {0, 10, 13, 26, 0x0a0d1a00, 248319};
+        const std::vector<int> bco_ids = {100, 200, 300, 400};
+        std::string stream;
+        stream += "BCO 1 @bin:4\n" + pack_le(bco_ids);
+        stream += "BGEN 2 32 temperature=0.7 @bin:6\n" + pack_le(tricky);
+        stream += "BSTOP 2\n";
+        stream += "BGEN 16 5 @bin:2\n" + pack_le({7, 8});   // out-of-range slot must still drain its 8 payload bytes
+        stream += "GEN 5 11,22,33\n";
+        stream += "STOP\n";
+        std::istringstream is(stream);
+        sfnx::Input in;
+        in.run(is);
+        std::string l1, l2, l3;
+        std::vector<int> b1, b2, b3;
+        long n1 = -1, n2 = -1, n3 = -1;
+        const bool ok1 = in.next(l1, b1, n1, false);
+        const bool ok2 = in.next(l2, b2, n2, false);
+        const bool ok3 = in.next(l3, b3, n3, false);
+        expect(ok1 && l1 == "BCO 1 @bin:4" && n1 == 0 && b1 == bco_ids,
+               "binary BCO frame decoded without consuming a request sequence number");
+        expect(ok2 && l2 == "BGEN 2 32 temperature=0.7 @bin:6" && n2 == 1 && b2 == tricky && in.bstopped(2, n2),
+               "binary BGEN payload preserves tricky bytes and pairs with following BSTOP");
+        expect(ok3 && l3 == "GEN 5 11,22,33" && n3 == 2 && b3.empty(),
+               "invalid-slot binary frame drains cleanly before subsequent CSV GEN");
+        in.begin(n3);
+        expect(in.stop_now, "STOP after binary+CSV mix still stops the latest request");
+        in.end();
+
+        // Large 16384-token binary prompt round-trip
+        std::vector<int> big(16384);
+        for (int i = 0; i < 16384; ++i) big[(size_t) i] = (i * 17) % 248320;
+        std::istringstream is_big("GEN 64 @bin:16384\n" + pack_le(big) + "QUIT\n");
+        sfnx::Input in_big;
+        in_big.run(is_big);
+        std::string lb, lq;
+        std::vector<int> bb, bq;
+        long nb = -1, nq = -1;
+        const bool got_big = in_big.next(lb, bb, nb, false) && in_big.next(lq, bq, nq, false);
+        expect(got_big && lb == "GEN 64 @bin:16384" && nb == 1 && bb == big && lq == "QUIT" && nq == 0,
+               "16384-token binary prompt round-trips bit-exact before QUIT");
+
+        // Truncated binary payload terminates cleanly without enqueueing corrupt request
+        std::istringstream is_trunc("GEN 5 @bin:4\n1234");
+        sfnx::Input in_trunc;
+        in_trunc.run(is_trunc);
+        std::string lt;
+        std::vector<int> bt;
+        long nt = -1;
+        expect(!in_trunc.next(lt, bt, nt, false) && in_trunc.closed(),
+               "truncated binary prompt closes cleanly without enqueuing corrupt data");
+    }
     std::printf(failures ? "sfnx_input_test: %d FAILED\n" : "sfnx_input_test: all ok\n", failures);
     return failures ? 1 : 0;
 }

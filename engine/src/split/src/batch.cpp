@@ -81,6 +81,19 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (fixed < -1 || fixed + 1 > MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
     fixed_ = (int) fixed;
     cost_.online = fixed_ < 0 && env_int("FNX_EMA_PLANNER", 1);
+    df2_cost_v2_ = env_int("FNX_DF2_COST_V2", 0) != 0;
+    df2_layout_cutoff_ = env_int("FNX_DF2_LAYOUT_CUTOFF", 0) != 0;
+    mtp_graph_chain_ = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
+    df2_conf_ = env_num("FNX_DF2_CONF", 0.35);
+    df2_refresh_ = (int) std::max<long long>(1, env_int("FNX_DF2_REFRESH", 8));
+    df2_defer_ = env_int("FNX_DF2_DEFER", 1) != 0;
+    cost_.df2_cost_v2 = df2_cost_v2_;
+    if (std::getenv("FNX_DF2_CALL_MS")) {
+        const double v = env_num("FNX_DF2_CALL_MS", cost_.df2_base_ms);
+        cost_.df2_ms = cost_.df2_base_ms = v;
+    }
+    if (std::getenv("FNX_DF2_PER_LANE_MS"))
+        cost_.df2_per_lane_ms = env_num("FNX_DF2_PER_LANE_MS", cost_.df2_per_lane_ms);
     const long long horizon = env_int("FNX_BATCH_HORIZON", 4);
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
@@ -293,6 +306,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<std::vector<int>> look(going.size());
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
+    const int ng = (int) going.size();
+    const bool light_draft = ng >= 5 && fixed_ < 0;   // O-14.1: 5..8 lanes use K_eff=1 light speculation inside MAXT=16, gated by cost model
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
         if (suffix_) suffix_->query(L.ctx, LK_, -1, look[g]);
@@ -303,9 +318,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         const int pos = e_.lane_pos(L.lane), ctx_room = std::max(0, e_.max_ctx() - pos - 1);
         chain_room[g] = std::min({K_, e_.lane_pages(L.lane) * KVP_POS - pos, ctx_room});
         if (df2) chain_room[g] = std::min({K_, df2::kDrafts, ctx_room});   // DFlash2 writes no cells of the draft layer: only the context bounds its drafts
+        if (light_draft) chain_room[g] = std::min(chain_room[g], 1);
         RowOffer& of = offers[g];
         if (!look[g].empty() || !mtp) {
             of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});
+            if (light_draft) of.avail = std::min(of.avail, 1);
             of.reach = reach_of(L.lk_tried, L.lk_stood, of.avail);
         } else {
             of.avail = chain_room[g];
@@ -314,22 +331,30 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             of.explore = (L.chains + 1) % 4 == 0;
         }
     }
-    const int ng = (int) going.size();
-    const double df2_call_ms = env_num("FNX_DF2_CALL_MS", cost_.df2_ms);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
-    for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
+    RowCost plan_cost = cost_;
+    if (df2 && std::getenv("FNX_DF2_CALL_MS")) {
+        const double v = env_num("FNX_DF2_CALL_MS", cost_.df2_ms);
+        plan_cost.df2_ms = v;
+        plan_cost.df2_base_ms = v;
+    }
+    for (RowOffer& of : offers) {
+        of.df2 = df2;
+        of.first_ms = df2 ? plan_cost.df2_ms : 0.0;   // legacy per-lane fallback when FNX_DF2_COST_V2=0
+    }
+    const double base = plan_cost.round_ms + plan_cost.rows_ms(ng) + (mtp && !df2 ? plan_cost.call_ms * ng : 0.0);
+    std::vector<int> ids;
+    ids.reserve(going.size());
+    for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
+    const std::vector<std::vector<int>> held = (fixed_ < 0 || (df2 && df2_layout_cutoff_)) ? e_.held_layouts(ids) : std::vector<std::vector<int>>{};
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
     } else {
-        std::vector<int> ids;
-        for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
-        const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, plan_cost, held, capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, plan_cost, held, 0.0);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;
@@ -355,7 +380,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::fprintf(stderr, "%s\n", s.c_str());
     }
     if (df2) {
-        draft_df2(lanes, going, r0, got, look, plan, chain_room);
+        draft_df2(lanes, going, r0, got, look, plan, chain_room, offers, held);
         return;
     }
     if (mtp && batched_draft_) {
@@ -448,7 +473,57 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
         prev_row[g] = off + used[g] - 1;
         off += used[g];
     }
-    std::vector<int> d1 = e_.draft_lanes(rq);
+    // O-13.3: When all lanes are greedy without penalties and no lookup candidate needs step-0 inspection,
+    // run the entire K-step MTP chain in a single device-side cudaGraphLaunch with one D2H & sync at the end.
+    bool full_greedy_chain = mtp_graph_chain_;
+    int full_deepest = 0;
+    std::vector<int> full_steps(ng, 1);
+    for (size_t g = 0; g < ng; ++g) {
+        if (samp[g] || pen[g] || !look[g].empty()) {
+            full_greedy_chain = false;
+            break;
+        }
+        const int kg = std::min(plan[g], chain_room[g]);
+        full_steps[g] = std::max(1, kg);
+        full_deepest = std::max(full_deepest, full_steps[g]);
+    }
+    full_greedy_chain = full_greedy_chain && full_deepest >= 2;
+    std::vector<int> d1;
+    if (full_greedy_chain) {
+        std::vector<std::vector<int>> chain_out;
+        bool chain_ran = false;
+        {
+            MtpChainGuard guard(full_steps.data(), (int) full_steps.size());
+            d1 = e_.draft_lanes(rq);
+            chain_ran = mtp_chain_take(chain_out);
+        }
+        if (chain_ran && chain_out.size() == ng) {
+            int total_lane_steps = 0;
+            for (int st : full_steps) total_lane_steps += st;
+            const double per_step = e_.last_draft_ms / std::max(1, total_lane_steps);
+            cost_.observe(cost_.call_ms, per_step, .01, 100.);
+            cost_.observe(cost_.chain_ms, per_step, .01, 100.);
+            ++last_calls;
+            for (size_t g = 0; g < ng; ++g) {
+                BatchLane& L = *lanes[(size_t) going[g]];
+                const int d = plan[g];
+                if (d == 0) {
+                    L.shadow = chain_out[g][0];
+                    L.shadow_q = Dist{};
+                    continue;
+                }
+                const int kg = std::min(d, chain_room[g]);
+                if (kg == 0) continue;
+                ++L.chains;
+                L.chain = true;
+                L.drafts.assign(chain_out[g].begin(), chain_out[g].begin() + kg);
+                L.qs.assign((size_t) kg, Dist{});
+            }
+            return;
+        }
+    } else {
+        d1 = e_.draft_lanes(rq);
+    }
     cost_.observe(cost_.call_ms, e_.last_draft_ms / rq.size(), .01, 100.);
     ++last_calls;
     int deepest = 0;
@@ -476,7 +551,63 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
         L.qs.push_back(std::move(q1));
         deepest = std::max(deepest, k[g]);
     }
-    for (int j = 1; j < deepest; ++j) {   // chain step j for the lanes whose chain goes that far
+    // O-13.3 tail chain fast path: when lookup candidates forced step 0 to run first, execute all remaining
+    // greedy steps j = 1 .. deepest - 1 in a single cudaGraphLaunch when deepest >= 3.
+    int start_j = 1;
+    if (mtp_graph_chain_ && deepest >= 3) {
+        std::vector<size_t> who;
+        std::vector<Engine::DraftReq> cr;
+        std::vector<int> tail_steps;
+        bool tail_greedy = true;
+        for (size_t g = 0; g < ng; ++g) {
+            if (k[g] <= 1) continue;
+            if (samp[g] || pen[g]) {
+                tail_greedy = false;
+                break;
+            }
+            BatchLane& L = *lanes[(size_t) going[g]];
+            Engine::DraftReq q;
+            q.lane = L.lane, q.T = 1, q.from_main = false, q.src_row = prev_row[g], q.pos0 = p[g] + used[g], q.tokens = {L.drafts.back()};
+            q.cands = false;
+            cr.push_back(std::move(q));
+            who.push_back(g);
+            tail_steps.push_back(k[g] - 1);
+        }
+        if (tail_greedy && !cr.empty()) {
+            std::vector<std::vector<int>> tail_out;
+            std::vector<int> dj;
+            bool tail_ran = false;
+            {
+                MtpChainGuard guard(tail_steps.data(), (int) tail_steps.size());
+                dj = e_.draft_lanes(cr);
+                tail_ran = mtp_chain_take(tail_out);
+            }
+            if (tail_ran && tail_out.size() == who.size()) {
+                int total_steps = 0;
+                for (int st : tail_steps) total_steps += st;
+                cost_.observe(cost_.chain_ms, e_.last_draft_ms / std::max(1, total_steps), .01, 100.);
+                ++last_calls;
+                for (size_t n = 0; n < who.size(); ++n) {
+                    BatchLane& L = *lanes[(size_t) going[who[n]]];
+                    L.drafts.insert(L.drafts.end(), tail_out[n].begin(), tail_out[n].end());
+                    L.qs.resize(L.drafts.size());
+                }
+                return;
+            }
+            // Fell back to single-step execution of j = 1: apply dj so step 1 is not duplicated.
+            cost_.observe(cost_.chain_ms, e_.last_draft_ms / cr.size(), .01, 100.);
+            ++last_calls;
+            for (size_t n = 0; n < who.size(); ++n) {
+                const size_t g = who[n];
+                BatchLane& L = *lanes[(size_t) going[g]];
+                L.drafts.push_back(dj[n]);
+                L.qs.push_back(Dist{});
+                prev_row[g] = (int) n;
+            }
+            start_j = 2;
+        }
+    }
+    for (int j = start_j; j < deepest; ++j) {   // chain step j for the lanes whose chain goes that far
         std::vector<size_t> who;
         std::vector<Engine::DraftReq> cr;
         std::vector<Engine::Penalties::Row> crow;
@@ -521,12 +652,11 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
 }
 
 // the drafts of the lanes still going from DFlash2: one drafter round for each (launched together), then as draft_batched sorts them out: a lookup that
-// begins with the round's first draft stands, else the round's drafts up to the plan (and the selector's confidence)
+// begins with the round's first draft stands, else the round's drafts up to the plan (and the selector's confidence or structured multi-lane cutoff)
 void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
-                             const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room) {
-    static const double conf = env_num("FNX_DF2_CONF", 0.35);
-    static const int refresh = (int) env_int("FNX_DF2_REFRESH", 8);   // a lane with no drafts planned runs its drafter every this many windows, so its first draft stays scored
-    static const bool defer = env_int("FNX_DF2_DEFER", 1) != 0;
+                             const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room,
+                             const std::vector<RowOffer>& offers, const std::vector<std::vector<int>>& held) {
+    const int eff_refresh = (df2_cost_v2_ && df2_defer_) ? std::min(df2_refresh_, 4) : df2_refresh_;
     std::vector<Engine::Df2Req> rq;
     std::vector<size_t> who;   // index into going of each request
     for (size_t g = 0; g < going.size(); ++g) {
@@ -534,7 +664,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         BatchLane& L = *lanes[(size_t) i];
         Engine::Df2Req q;
         q.lane = L.lane, q.row0 = r0[(size_t) i], q.used = (int) got[(size_t) i].size(), q.pos0 = e_.lane_pos(L.lane) - q.used, q.anchor = L.ctx.back();
-        if (defer && plan[g] == 0 && ++L.idle < refresh) {
+        if (df2_defer_ && plan[g] == 0 && ++L.idle < eff_refresh) {
             e_.df2_defer(q);   // the rows' taps are kept for the drafter's next round
             continue;
         }
@@ -544,8 +674,66 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
     }
     if (rq.empty()) return;
     e_.df2_draft(rq);
-    cost_.observe(cost_.df2_ms, e_.last_df2_ms / rq.size(), .01, 100.);
+    cost_.observe_df2((int) rq.size(), e_.last_df2_ms);
     ++last_calls;
+    if (df2_layout_cutoff_ && going.size() >= 2 && fixed_ < 0) {
+        // O-12.3: Avoid per-lane jagged cutoffs that thrash CUDA graph cache and add group_ms penalties.
+        // Score structured layouts (uniform, held cached graphs, and 2-tier high/low templates) using q.probs.
+        const size_t ng = going.size();
+        std::vector<std::vector<double>> reach(ng);
+        std::vector<int> caps(ng, 0);
+        std::vector<int> fixed_k(ng, 0);   // deferred lanes default to 0
+        std::vector<int> req_of(ng, -1);
+        for (size_t n = 0; n < who.size(); ++n) {
+            const size_t g = who[n];
+            BatchLane& L = *lanes[(size_t) going[g]];
+            const Engine::Df2Req& q = rq[n];
+            const int d = plan[g];
+            req_of[g] = (int) n;
+            if (!look[g].empty() && look[g][0] == q.tokens[0]) {
+                const int lk = std::min(d, (int) look[g].size());
+                fixed_k[g] = lk;
+                caps[g] = lk;
+                reach[g] = offers[g].reach;
+                L.drafts.assign(look[g].begin(), look[g].begin() + lk);
+                L.qs.assign((size_t) lk, Dist{});
+                continue;
+            }
+            if (d == 0) {
+                L.shadow = q.tokens[0];
+                L.shadow_q = Dist{};
+                fixed_k[g] = 0;
+                continue;
+            }
+            fixed_k[g] = -1;
+            const int lim = std::min({chain_room[g], df2::kDrafts, MAXT - 1});
+            caps[g] = lim;
+            reach[g].resize((size_t) lim);
+            double cum = 1.0;
+            for (int j = 0; j < lim; ++j) {
+                cum *= std::clamp((double) q.probs[j], 0.0, 1.0);
+                reach[g][(size_t) j] = cum;
+            }
+        }
+        const double base_ms = cost_.round_ms + cost_.rows_ms((int) ng) + cost_.df2_round_ms((int) rq.size());
+        const std::vector<int> cut_plan = choose_df2_layout(reach, caps, fixed_k, MAXT, base_ms, cost_, held, capture_ms_ / horizon_);
+        for (size_t g = 0; g < ng; ++g) {
+            if (fixed_k[g] >= 0 || req_of[g] < 0) continue;
+            BatchLane& L = *lanes[(size_t) going[g]];
+            const Engine::Df2Req& q = rq[(size_t) req_of[g]];
+            const int k = cut_plan[g];
+            if (k == 0) {
+                L.shadow = q.tokens[0];
+                L.shadow_q = Dist{};
+                continue;
+            }
+            ++L.chains;
+            L.chain = true;
+            L.drafts.assign(q.tokens, q.tokens + k);
+            L.qs.assign((size_t) k, Dist{});
+        }
+        return;
+    }
     for (size_t n = 0; n < who.size(); ++n) {
         const size_t g = who[n];
         BatchLane& L = *lanes[(size_t) going[g]];
@@ -564,7 +752,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         double cum = 1.0;
         for (; cut < q.valid; ++cut) {
             cum *= (double) q.probs[cut];
-            if (cum < conf) break;
+            if (cum < df2_conf_) break;
         }
         k = std::min(k, cut);
         if (k == 0) continue;

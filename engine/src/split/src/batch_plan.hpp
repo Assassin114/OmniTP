@@ -38,13 +38,45 @@ struct RowCost {
     int knee = 8;
     bool online = true;
     double df2_ms = 2.5;
+    bool df2_cost_v2 = false;      // FNX_DF2_COST_V2=1: df2_base_ms + (active_lanes - 1) * df2_per_lane_ms
+    double df2_base_ms = 2.5;      // 1-lane DFlash2 round cost (ms)
+    double df2_per_lane_ms = 0.5;  // marginal DFlash2 cost per additional active lane (> 1)
     // Clamp each sample before the EMA so a single host stall moves the cost by at most 20%.
     void observe(double& cost, double sample, double low, double high) {
         if (!online || !std::isfinite(sample) || sample <= 0.) return;
         sample = std::clamp(sample, std::max(low, cost * 0.5), std::min(high, cost * 2.));
         cost += 0.2 * (sample - cost);
     }
+    double df2_round_ms(int active_lanes) const {
+        if (active_lanes <= 0) return 0.0;
+        if (!df2_cost_v2) return active_lanes * df2_ms;
+        return df2_base_ms + (active_lanes - 1) * df2_per_lane_ms;
+    }
+    void observe_df2(int active_lanes, double total_ms) {
+        if (!online || active_lanes <= 0 || !std::isfinite(total_ms) || total_ms <= 0.) return;
+        if (!df2_cost_v2) {
+            observe(df2_ms, total_ms / active_lanes, .01, 100.);
+            return;
+        }
+        if (active_lanes == 1) {
+            observe(df2_base_ms, total_ms, .01, 100.);
+            df2_ms = df2_base_ms;
+        } else {
+            const double marginal = (total_ms - df2_base_ms) / (active_lanes - 1);
+            if (marginal > 0.0) {
+                observe(df2_per_lane_ms, marginal, .05, 50.);
+            } else {
+                observe(df2_base_ms, total_ms, .01, 100.);
+                observe(df2_per_lane_ms, .05, .05, 50.);
+            }
+        }
+    }
     std::array<double, 17> window_ms{};
+    double verify_est_ms(int rows) const {
+        if (rows >= 1 && rows < int(window_ms.size()) && window_ms[rows] > 0.0)
+            return window_ms[rows];
+        return round_ms + rows_ms(rows);
+    }
     void verify(int rows, double ms) {
         if (!online || rows < 1 || rows >= int(window_ms.size()) || !std::isfinite(ms) || ms <= 0.) return;
         double& observed = window_ms[rows];
@@ -81,7 +113,8 @@ struct RowOffer {
     int avail = 0;
     std::vector<double> reach;
     bool chain = false, explore = false;
-    double first_ms = 0.0;   // what a lane's first draft costs beyond its row (DFlash2: its drafter round; a lane with no drafts needs none)
+    double first_ms = 0.0;   // what a lane's first draft costs beyond its row (legacy DFlash2: its drafter round; a lane with no drafts needs none)
+    bool df2 = false;        // true when drafted by DFlash2 (uses two-segment RowCost::df2_round_ms when RowCost::df2_cost_v2 is true)
 };
 
 // the drafts each lane puts in a window of at most max_rows rows (every lane has its own first row) with the most
@@ -95,55 +128,83 @@ inline std::vector<int> plan_rows(const std::vector<RowOffer>& lanes, int max_ro
     for (const RowOffer& o : lanes)
         if (o.avail < 0 || (int) o.reach.size() < o.avail) throw std::runtime_error("plan_rows: a lane offers drafts without their reach");
     const int room = max_rows - n;   // drafts in all, at most
-    // per lane and count k: the expected tokens of its first k drafts and their chain calls' ms (rows are priced by total)
+    // per lane and count k: the expected tokens of its first k drafts and their per-lane calls' ms (rows are priced by total;
+    // when c.df2_cost_v2 is enabled, df2 lanes share (df2_base_ms - df2_per_lane_ms) once if any df2 lane drafts >= 1)
     std::vector<std::vector<double>> gain((size_t) n), calls((size_t) n);
+    bool any_df2_lane = false;
     for (int i = 0; i < n; ++i) {
         const RowOffer& o = lanes[(size_t) i];
+        const bool use_v2 = c.df2_cost_v2 && o.df2;
+        if (use_v2) any_df2_lane = true;
         const int most = std::min(o.avail, room);
         gain[(size_t) i].assign((size_t) most + 1, 0.0);
         calls[(size_t) i].assign((size_t) most + 1, 0.0);
         for (int k = 1; k <= most; ++k) {
             gain[(size_t) i][(size_t) k] = gain[(size_t) i][(size_t) k - 1] + o.reach[(size_t) k - 1];
-            calls[(size_t) i][(size_t) k] = (o.chain ? (k - 1) * c.chain_ms : 0.0) + o.first_ms;
+            calls[(size_t) i][(size_t) k] = (o.chain ? (k - 1) * c.chain_ms : 0.0) + (use_v2 ? c.df2_per_lane_ms : o.first_ms);
         }
     }
+    const double df2_shared_ms = any_df2_lane ? (c.df2_base_ms - c.df2_per_lane_ms) : 0.0;
     auto rate_of = [&](const std::vector<int>& d) {
         double tokens = n, ms = base_ms;
-        int t = 0;
+        int t = 0, active_df2 = 0;
         for (int i = 0; i < n; ++i) {
-            tokens += gain[(size_t) i][(size_t) d[(size_t) i]];
-            ms += calls[(size_t) i][(size_t) d[(size_t) i]];
-            t += d[(size_t) i];
+            const int di = d[(size_t) i];
+            tokens += gain[(size_t) i][(size_t) di];
+            if (c.df2_cost_v2 && lanes[(size_t) i].df2) {
+                if (di > 0) ++active_df2;
+            } else {
+                ms += calls[(size_t) i][(size_t) di];
+            }
+            t += di;
         }
+        if (active_df2 > 0) ms += c.df2_round_ms(active_df2);
         return tokens / (ms + c.rows_ms(n + t) - c.rows_ms(n));
     };
     std::vector<int> best((size_t) n, 0);
     double lam = rate_of(best);
     constexpr double NEG = -1e300;
+    const int nstates = any_df2_lane ? 2 : 1;
     for (int round = 0; round < 32; ++round) {
-        // f[i][t]: the best sum over lanes 0 .. i-1 holding t drafts of gain - lam * calls; pick[i][t]: lane i-1's count
-        std::vector<std::vector<double>> f((size_t) n + 1, std::vector<double>((size_t) room + 1, NEG));
-        std::vector<std::vector<int>> pick((size_t) n + 1, std::vector<int>((size_t) room + 1, 0));
-        f[0][0] = 0.0;
-        for (int i = 0; i < n; ++i)
+        // f[i][t][a]: best sum over lanes 0..i-1 holding t drafts with df2-active flag a in {0, 1}
+        std::vector<std::vector<std::array<double, 2>>> f((size_t) n + 1, std::vector<std::array<double, 2>>((size_t) room + 1, {NEG, NEG}));
+        std::vector<std::vector<std::array<int, 2>>> pick((size_t) n + 1, std::vector<std::array<int, 2>>((size_t) room + 1, {0, 0}));
+        std::vector<std::vector<std::array<int, 2>>> prev_a((size_t) n + 1, std::vector<std::array<int, 2>>((size_t) room + 1, {0, 0}));
+        f[0][0][0] = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const bool is_v2_lane = c.df2_cost_v2 && lanes[(size_t) i].df2;
             for (int t = 0; t <= room; ++t) {
-                if (f[(size_t) i][(size_t) t] == NEG) continue;
-                for (int k = 0; k < (int) gain[(size_t) i].size() && t + k <= room; ++k) {
-                    const double v = f[(size_t) i][(size_t) t] + gain[(size_t) i][(size_t) k] - lam * calls[(size_t) i][(size_t) k];
-                    if (v > f[(size_t) i + 1][(size_t) (t + k)]) f[(size_t) i + 1][(size_t) (t + k)] = v, pick[(size_t) i + 1][(size_t) (t + k)] = k;
+                for (int a = 0; a < nstates; ++a) {
+                    if (f[(size_t) i][(size_t) t][(size_t) a] == NEG) continue;
+                    for (int k = 0; k < (int) gain[(size_t) i].size() && t + k <= room; ++k) {
+                        const int na = (is_v2_lane && k > 0) ? 1 : a;
+                        const double v = f[(size_t) i][(size_t) t][(size_t) a] + gain[(size_t) i][(size_t) k] - lam * calls[(size_t) i][(size_t) k];
+                        if (v > f[(size_t) i + 1][(size_t) (t + k)][(size_t) na]) {
+                            f[(size_t) i + 1][(size_t) (t + k)][(size_t) na] = v;
+                            pick[(size_t) i + 1][(size_t) (t + k)][(size_t) na] = k;
+                            prev_a[(size_t) i + 1][(size_t) (t + k)][(size_t) na] = a;
+                        }
+                    }
                 }
             }
-        int bt = -1;
+        }
+        int bt = -1, ba = 0;
         double bv = NEG;
         for (int t = 0; t <= room; ++t) {
-            if (f[(size_t) n][(size_t) t] == NEG) continue;
-            const double v = n + f[(size_t) n][(size_t) t] - lam * (base_ms + c.rows_ms(n + t) - c.rows_ms(n));
-            if (v > bv) bv = v, bt = t;
+            for (int a = 0; a < nstates; ++a) {
+                if (f[(size_t) n][(size_t) t][(size_t) a] == NEG) continue;
+                const double extra = a ? df2_shared_ms : 0.0;
+                const double v = n + f[(size_t) n][(size_t) t][(size_t) a] - lam * (base_ms + c.rows_ms(n + t) - c.rows_ms(n) + extra);
+                if (v > bv) bv = v, bt = t, ba = a;
+            }
         }
         std::vector<int> d((size_t) n);
-        for (int i = n, t = bt; i > 0; --i) {
-            d[(size_t) i - 1] = pick[(size_t) i][(size_t) t];
-            t -= d[(size_t) i - 1];
+        for (int i = n, t = bt, a = ba; i > 0; --i) {
+            const int k = pick[(size_t) i][(size_t) t][(size_t) a];
+            const int pa = prev_a[(size_t) i][(size_t) t][(size_t) a];
+            d[(size_t) i - 1] = k;
+            t -= k;
+            a = pa;
         }
         const double r = rate_of(d);
         if (r <= lam * (1.0 + 1e-12)) break;
@@ -166,16 +227,21 @@ inline std::vector<int> explore_rows(const std::vector<RowOffer>& lanes, std::ve
 inline double plan_rate(const std::vector<RowOffer>& lanes, const std::vector<int>& d, double base_ms, const RowCost& c, double capture_ms) {
     double tokens = (double) lanes.size(), ms = base_ms + capture_ms;
     int rows = (int) lanes.size();
+    int active_df2 = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
-        if (d[i] > 0) ms += lanes[i].first_ms;
+        if (d[i] > 0) {
+            if (c.df2_cost_v2 && lanes[i].df2) ++active_df2;
+            else ms += lanes[i].first_ms;
+        }
         for (int j = 0; j < d[i]; ++j) {
             tokens += lanes[i].reach[(size_t) j];
             ms += c.row(++rows) + (lanes[i].chain && j >= 1 ? c.chain_ms : 0.0);
         }
     }
+    if (active_df2 > 0) ms += c.df2_round_ms(active_df2);
     std::vector<int> counts(d);
     std::sort(counts.begin(), counts.end());
-    ms += c.group_ms * (double) std::max<long>(0, std::unique(counts.begin(), counts.end()) - counts.begin() - 1);
+    ms += c.group_ms * (double) std::max<std::ptrdiff_t>(0, std::unique(counts.begin(), counts.end()) - counts.begin() - 1);
     return tokens / ms;
 }
 
@@ -229,6 +295,156 @@ inline std::vector<int> choose_rows(const std::vector<RowOffer>& lanes, int max_
     }
     const std::vector<int> x = explore_rows(lanes, best, max_rows);
     return !best_held || is_held(x) ? x : best;
+}
+
+// O-12.3: Multi-lane structured DFlash2 cutoff (FNX_DF2_LAYOUT_CUTOFF=1).
+// Evaluates uniform [k,..,k], held cached graph layouts, and 2-tier high/low templates ranked by each
+// adjustable lane's expected draft gain from q.probs, maximizing expected tokens/ms while favoring held graphs.
+inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>& reach,
+                                          const std::vector<int>& caps,
+                                          const std::vector<int>& fixed_k,
+                                          int max_rows,
+                                          double base_ms,
+                                          const RowCost& c,
+                                          const std::vector<std::vector<int>>& held,
+                                          double capture_ms) {
+    const size_t n = reach.size();
+    if (n == 0) return {};
+    if ((int) n > max_rows || caps.size() != n || fixed_k.size() != n)
+        throw std::runtime_error("choose_df2_layout: mismatched lane dimensions");
+    auto is_valid = [&](const std::vector<int>& d) -> bool {
+        if (d.size() != n) return false;
+        int rows = (int) n;
+        for (size_t i = 0; i < n; ++i) {
+            if (fixed_k[i] >= 0) {
+                if (d[i] != fixed_k[i]) return false;
+            } else {
+                const int lim = std::min(caps[i], (int) reach[i].size());
+                if (d[i] < 0 || d[i] > lim) return false;
+            }
+            rows += d[i];
+        }
+        return rows <= max_rows;
+    };
+    auto is_held = [&](const std::vector<int>& d) -> bool {
+        for (const std::vector<int>& h : held) {
+            if (h.size() != n) continue;
+            bool ok = true;
+            for (size_t i = 0; i < n; ++i)
+                if (h[i] != d[i] + 1) { ok = false; break; }
+            if (ok) return true;
+        }
+        return false;
+    };
+    auto eval = [&](const std::vector<int>& d, bool h) -> double {
+        double tokens = (double) n;
+        double ms = base_ms + (h ? 0.0 : capture_ms);
+        int rows = (int) n;
+        for (size_t i = 0; i < n; ++i) {
+            for (int j = 0; j < d[i]; ++j) {
+                if ((size_t) j < reach[i].size()) tokens += reach[i][(size_t) j];
+                ms += c.row(++rows);
+            }
+        }
+        std::vector<int> counts(d);
+        std::sort(counts.begin(), counts.end());
+        ms += c.group_ms * (double) std::max<std::ptrdiff_t>(0, std::unique(counts.begin(), counts.end()) - counts.begin() - 1);
+        return tokens / std::max(1e-6, ms);
+    };
+    std::vector<int> best(n, 0);
+    for (size_t i = 0; i < n; ++i)
+        if (fixed_k[i] >= 0) best[i] = fixed_k[i];
+    bool best_held = is_held(best);
+    double best_rate = is_valid(best) ? eval(best, best_held) : -1.0;
+    auto consider = [&](const std::vector<int>& cand) {
+        if (!is_valid(cand)) return;
+        const bool h = is_held(cand);
+        const double r = eval(cand, h);
+        if (r > best_rate + 1e-12 || (std::abs(r - best_rate) <= 1e-12 && h && !best_held)) {
+            best = cand;
+            best_rate = r;
+            best_held = h;
+        }
+    };
+    int max_cap = 0;
+    std::vector<size_t> adj;
+    for (size_t i = 0; i < n; ++i) {
+        if (fixed_k[i] < 0) {
+            adj.push_back(i);
+            max_cap = std::max(max_cap, std::min(caps[i], (int) reach[i].size()));
+        }
+    }
+    // 1. Uniform [k, k, ..., k] templates (zero group penalty, precaptured by warm_graphs)
+    for (int k = 0; k <= max_cap; ++k) {
+        std::vector<int> d(n, 0);
+        for (size_t i = 0; i < n; ++i)
+            d[i] = fixed_k[i] >= 0 ? fixed_k[i] : std::min({k, caps[i], (int) reach[i].size()});
+        consider(d);
+    }
+    // 2. Held (already cached) layouts: zero capture overhead
+    for (const std::vector<int>& h : held) {
+        if (h.size() != n) continue;
+        std::vector<int> d(n, 0);
+        for (size_t i = 0; i < n; ++i) d[i] = h[i] - 1;
+        consider(d);
+    }
+    // 3. Structured 2-tier high/low templates ranked by expected draft yield per adjustable lane
+    if (adj.size() >= 2 && max_cap >= 1) {
+        std::vector<double> score(n, 0.0);
+        for (size_t i : adj) {
+            const int lim = std::min(caps[i], (int) reach[i].size());
+            for (int j = 0; j < lim; ++j) score[i] += reach[i][(size_t) j];
+        }
+        std::stable_sort(adj.begin(), adj.end(), [&](size_t a, size_t b) { return score[a] > score[b]; });
+        for (int hi = 1; hi <= max_cap; ++hi) {
+            for (int lo = 0; lo < hi; ++lo) {
+                for (size_t m = 1; m < adj.size(); ++m) {
+                    std::vector<int> d(n, 0);
+                    for (size_t i = 0; i < n; ++i)
+                        if (fixed_k[i] >= 0) d[i] = fixed_k[i];
+                    for (size_t r = 0; r < adj.size(); ++r) {
+                        const size_t idx = adj[r];
+                        const int target = r < m ? hi : lo;
+                        d[idx] = std::min({target, caps[idx], (int) reach[idx].size()});
+                    }
+                    consider(d);
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// O-12.4: Single-lane DFlash2 marginal expected throughput cutoff (FNX_DRAFT_MARGINAL=1).
+// Uses per-position calibration ratio cal[i] = clamp(obs[i] / pred[i], 0.25, 2.0) and online verify_est_ms(k + 1)
+// to choose k in 0..limit maximizing score(k).
+inline int choose_df2_marginal(const float* probs,
+                               int limit,
+                               const double* df2_pred,
+                               const double* df2_obs,
+                               const RowCost& cost,
+                               double fixed_round_ms,
+                               double fixed_row_ms) {
+    auto round_ms = [&](int k) {
+        if (cost.online) return cost.verify_est_ms(k + 1) + cost.df2_ms;
+        return fixed_round_ms + k * fixed_row_ms;
+    };
+    int best_k = 0;
+    double best_score = 1.0 / std::max(1e-6, round_ms(0));
+    double reach = 1.0, expect = 1.0;
+    for (int k = 1; k <= limit; ++k) {
+        const double pred = std::max(1e-6, df2_pred[k - 1]);
+        const double cal = std::clamp(df2_obs[k - 1] / pred, 0.25, 2.0);
+        const double p_cal = std::clamp((double) probs[k - 1] * cal, 0.0, 1.0);
+        reach *= p_cal;
+        expect += reach;
+        const double score = expect / std::max(1e-6, round_ms(k));
+        if (score > best_score) {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    return best_k;
 }
 
 }  // namespace fnx

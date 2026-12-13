@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -42,7 +43,12 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
@@ -77,6 +83,73 @@ int env_int_range(const char* name, int fallback, int lo, int hi) {
     const long long n = fnx::env_int(name, fallback);
     if (n < lo || n > hi) throw std::runtime_error(std::string(name) + " must be " + std::to_string(lo) + ".." + std::to_string(hi));
     return (int) n;
+}
+
+void set_env_var(const char* name, const std::string& val) {
+#ifdef _WIN32
+    _putenv_s(name, val.c_str());
+#else
+    ::setenv(name, val.c_str(), 1);
+#endif
+}
+
+template <typename Eng, typename = void>
+struct HasPfPassRows : std::false_type {};
+
+template <typename Eng>
+struct HasPfPassRows<Eng, std::void_t<decltype(std::declval<const Eng&>().pf_pass_rows())>> : std::true_type {};
+
+template <typename Eng>
+int query_pf_pass_rows(const Eng& eng) {
+    if constexpr (HasPfPassRows<Eng>::value) return eng.pf_pass_rows();
+    return (int) std::clamp<long long>(fnx::env_int("FNX_PF_ROWS", 4096), 512, 8192);
+}
+
+bool ends_with_ci(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char a = s[s.size() - n + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+// O-13.1: Auto-select Qwen 64K draft vocab when loading an external MTP .gguf for a 248320-vocab Qwen model
+// unless --draft-vocab was explicitly supplied or FNX_MTP_AUTO_VOCAB=0.
+std::string resolve_auto_mtp_vocab(const std::string& mtp_path, int model_vocab, const char* argv0) {
+    if (fnx::env_int("FNX_MTP_AUTO_VOCAB", 1) == 0) return {};
+    if (!FNX_Q4_35B || model_vocab != 248320 || !ends_with_ci(mtp_path, ".gguf")) return {};
+    namespace fs = std::filesystem;
+    std::vector<fs::path> cands;
+    cands.emplace_back("data/draft_vocab_qwen_64k.bin");
+    if (argv0 && *argv0) {
+        std::error_code ec;
+        const fs::path exe_dir = fs::path(argv0).parent_path();
+        if (!exe_dir.empty()) {
+            cands.push_back(exe_dir / "data" / "draft_vocab_qwen_64k.bin");
+            cands.push_back(exe_dir.parent_path() / "data" / "draft_vocab_qwen_64k.bin");
+        }
+        (void) ec;
+    }
+    {
+        const fs::path mtp_dir = fs::path(mtp_path).parent_path();
+        if (!mtp_dir.empty()) {
+            cands.push_back(mtp_dir / "draft_vocab_qwen_64k.bin");
+            cands.push_back(mtp_dir / "data" / "draft_vocab_qwen_64k.bin");
+        }
+    }
+    cands.emplace_back("engine/src/split/data/draft_vocab_qwen_64k.bin");
+#ifdef FNX_DIR
+    cands.push_back(fs::path(FNX_DIR) / "data" / "draft_vocab_qwen_64k.bin");
+#endif
+    for (const fs::path& p : cands) {
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec)) return p.string();
+    }
+    return {};
 }
 
 struct Args {
@@ -190,22 +263,14 @@ Args parse_args(int argc, char** argv) {
         if (a.draft_tap != "block-input" && a.draft_tap != "output") throw std::runtime_error("--draft-tap takes output or block-input");
         if (a.gguf.empty() || a.draft_model.empty())
             throw std::runtime_error("--draft dflash2 needs --native and --draft-model PACK");
-        // An explicit MTP limit still allows adaptive chains. DFlash2 fixes its
-        // requested length unless the user has chosen an adaptation mode.
-        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT")) {
-#ifdef _WIN32
-            _putenv_s("FNX_DRAFT_ADAPT", "0");
-#else
-            ::setenv("FNX_DRAFT_ADAPT", "0", 0);
-#endif
-        }
+        // O-12.4: Keep FNX_DRAFT_ADAPT unlocked even when --spec K is given so Session::generate's
+        // marginal expected throughput cutoff (FNX_DRAFT_MARGINAL=1) stays active; explicit --draft-conf
+        // or FNX_DRAFT_ADAPT=0 still overrides it cleanly.
+        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && (!a.draft_conf.empty() || std::getenv("FNX_DF2_CONF") ||
+            !fnx::env_int("FNX_DRAFT_MARGINAL", 0))) set_env_var("FNX_DRAFT_ADAPT", "0");
         if (a.draft_vocab.empty() && !a.mtp_dir.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
         if (!a.draft_conf.empty()) {
-#ifdef _WIN32
-            _putenv_s("FNX_DF2_CONF", a.draft_conf.c_str());
-#else
-            ::setenv("FNX_DF2_CONF", a.draft_conf.c_str(), 1);
-#endif
+            set_env_var("FNX_DF2_CONF", a.draft_conf);
         }
     } else if (a.gguf.empty() || (a.K != 0 && a.mtp_dir.empty())) throw std::runtime_error("--native is required; use --mtp or --spec 0");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
@@ -328,7 +393,8 @@ std::vector<std::string> split_commas(const std::string& s) {
     return out;
 }
 
-GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images, float spec_min_p) {
+GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images, float spec_min_p,
+                 const std::vector<int>* bin_ids = nullptr) {
     std::istringstream is(line);
     std::string cmd, word;
     GenReq r;
@@ -400,11 +466,22 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
+    size_t bin_count = 0;
+    if (sfnx::parse_bin_marker(ids, bin_count)) {
+        if (!bin_ids || bin_ids->size() != bin_count)
+            throw std::runtime_error(cmd + ": binary prompt payload count mismatch");
+        r.ids.reserve(bin_count);
+        for (int v : *bin_ids) {
+            if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + std::to_string(v) + " outside the vocabulary");
+            r.ids.push_back(v);
+        }
+    } else {
+        for (const std::string& t : split_commas(ids)) {
+            long long v = 0;
+            if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
+            if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
+            r.ids.push_back((int) v);
+        }
     }
     if (images) attach_images(r, emb_path, img_keys, pad);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
@@ -495,11 +572,37 @@ struct Server {
     std::vector<Slot> slots;
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
+    struct CoReq {
+        int slot = -1;
+        std::vector<int> ids;
+    };
+    std::vector<CoReq> co_pending_;
     std::unique_ptr<fnx::BatchDecoder> dec;
     const int draft_max_slots_ = env_int_range("FNX_BATCH_DRAFT_MAX_SLOTS", 4, 0, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
+    const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
+    const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", 0) != 0;
+    const bool mtp_resync_ = fnx::env_int("FNX_MTP_RESYNC", 0) != 0;
     const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", 2, 1, MAX_SLOTS);
     const int force_pass_rows_ = env_int_range("FNX_FORCE_PASS_ROWS", 0, 0, INT_MAX);   // prefill parity tests
+
+    // The pass size controls numerical reduction order. Adapt only the
+    // frequency of interleaved decode, never the matrix shape.
+    int configure_read(int prompt_len) {
+        const int rows = force_pass_rows_ ? force_pass_rows_ : (any_decoding() ? conc_pass_rows_ : 0);
+        e.set_pass_rows(rows);
+        if (!rows || !conc_adapt_ || force_pass_rows_ || conc_pass_explicit_) return 1;
+        return std::max(1, pick_pass_rows(prompt_len) / rows);
+    }
+
+    int pick_pass_rows(int prompt_len) const {
+        const fnx::ExpertCache& ec = m.cards[0].ec;
+        bool arena_lending = false;
+        for (int v : e.arena_lent()) arena_lending = arena_lending || v > 0;
+        const bool spilled = (ec.n_slots > 0) && (!m.arena || !ec.arena_full || arena_lending);
+        const int pf_rows = query_pf_pass_rows(e);
+        return sfnx::adaptive_conc_pass_rows(prompt_len, spilled, pf_rows, conc_pass_rows_, conc_adapt_, conc_pass_explicit_);
+    }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -811,6 +914,7 @@ struct Server {
         }
         std::vector<int> lanes, xs;
         bool sample = false;
+        const bool stateless_drafter = e.df2_on() || fnx::batch_drafts() == fnx::BatchDrafts::lookup;
         for (int i : rows) {
             Slot& sl = slots[(size_t) i];
             if (dec && sl.mtp_synced) {
@@ -820,8 +924,10 @@ struct Server {
                 sl.bl.drafts.clear();
                 sl.bl.qs.clear();
             }
-            sl.mtp_synced = false;
-            e.invalidate_mtp_from(sl.lane, e.lane_pos(sl.lane));
+            if (!(mtp_resync_ && stateless_drafter)) {
+                sl.mtp_synced = false;
+                e.invalidate_mtp_from(sl.lane, e.lane_pos(sl.lane));
+            }
             lanes.push_back(sl.lane);
             xs.push_back(sl.x);
             sample = sample || sl.s.temperature > 0.f;
@@ -840,6 +946,7 @@ struct Server {
                 }
             cand = e.top_tokens((int) rows.size(), pen);
         }
+        std::vector<std::pair<int, int>> resync_rows;   // (slot index, row index in e.step output b.R)
         for (size_t r = 0; r < rows.size(); ++r) {
             const int i = rows[r];
             Slot& sl = slots[(size_t) i];
@@ -849,24 +956,64 @@ struct Server {
             sl.x = tok;
             if (cache->suffix) cache->suffix->record(sl.lane, sl.recent, sl.recent.size(), &tok, 1);
             sl.recent.push_back(tok);
-            if (dec) sl.bl.ctx.push_back(tok);
+            if (dec) {
+                sl.bl.ctx.push_back(tok);
+                sl.bl.rng = sl.rng;
+                sl.bl.drafts.clear();
+                sl.bl.qs.clear();
+            }
             if ((int) sl.recent.size() > 2 * fnx::Engine::PEN_CAP) sl.recent = tail(sl.recent, fnx::Engine::PEN_CAP);
             if (is_eos(tok, a.eos)) finish_slot(i, fnx::Finish::stop);
             else if (sl.produced >= sl.max_new) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
+            else resync_rows.emplace_back(i, (int) r);
         }
         flush_output();
+        // O-14.1: When active concurrency drops back within draft_max_slots_ under MTP, resync all active lanes
+        // in a single 1-step batched draft call so speculative drafting resumes on the next window instead of staying locked out.
+        if (mtp_resync_ && dec && !stateless_drafter && !resync_rows.empty() && (int) resync_rows.size() <= draft_max_slots_) {
+            std::vector<fnx::Engine::DraftReq> rq;
+            std::vector<int> rq_slots;
+            rq.reserve(resync_rows.size());
+            rq_slots.reserve(resync_rows.size());
+            for (const auto& [i, src_r] : resync_rows) {
+                Slot& sl = slots[(size_t) i];
+                const int pos0 = e.lane_pos(sl.lane) - 1;
+                if (pos0 < 0 || pos0 >= e.max_ctx() || pos0 >= e.lane_pages(sl.lane) * fnx::KVP_POS) continue;
+                fnx::Engine::DraftReq q;
+                q.lane = sl.lane;
+                q.T = 1;
+                q.from_main = true;
+                q.src_row = src_r;
+                q.pos0 = pos0;
+                q.tokens = {sl.x};
+                q.cands = false;
+                rq.push_back(std::move(q));
+                rq_slots.push_back(i);
+            }
+            if (rq.size() == resync_rows.size() && !rq.empty()) {
+                e.draft_lanes(rq);
+                for (int i : rq_slots) {
+                    Slot& sl = slots[(size_t) i];
+                    sl.mtp_synced = true;
+                    sl.bl.drafts.clear();
+                    sl.bl.qs.clear();
+                    sl.bl.rng = sl.rng;
+                }
+            }
+        }
     }
 
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
+    std::function<void(int, int)> progress(int slot, long seq, int interval) {
+        return [this, slot, seq, interval, passes = 0](int done, int total) mutable {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             try {
                 for (int step = 0; ; ++step) {
                     if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0))
                         throw Interrupted{done};
+                    if (step == 0 && ++passes % interval != 0 && done < total - 1) break;
                     if (step == conc_decode_steps_ || !any_decoding()) break;
                     decode_step();
                 }
@@ -951,8 +1098,8 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            e.set_pass_rows(force_pass_rows_ ? force_pass_rows_ : any_decoding() ? conc_pass_rows_ : 0);
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+            const int interval = configure_read((int) r.ids.size());
+            s.read(r.ids, st, progress(-1, r.seq, interval), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -1002,6 +1149,10 @@ struct Server {
     }
 
     void admit(const GenReq& r) {
+        struct ClearCo {
+            std::vector<CoReq>& v;
+            ~ClearCo() { v.clear(); }
+        } clear_co{co_pending_};
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
@@ -1045,11 +1196,12 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            e.set_pass_rows(force_pass_rows_ ? force_pass_rows_ : any_decoding() ? conc_pass_rows_ : 0);
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            const int interval = configure_read((int) r.ids.size());
+            s.read(r.ids, st, progress(i, r.seq, interval), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
+            co_pending_.clear();
             if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
             st.prompt_tokens = it.read;
             done_line(st, fnx::Finish::cancel);
@@ -1057,8 +1209,37 @@ struct Server {
             return;
         } catch (const fnx::Refused& ex) {
             reading = -1;
+            co_pending_.clear();
             read_refused(i, ex, "BGEN");
             return;
+        }
+        if (!co_pending_.empty()) {
+            std::vector<CoReq> pending = std::move(co_pending_);
+            co_pending_.clear();
+            // Keep reading=i while pre-reading BCO slots so interleaved decode_step() never parks lead slot i.
+            reading = i;
+            for (const CoReq& c : pending) {
+                if (in.bstopped(i, r.seq) || in.stop_now) break;
+                if (c.slot == i || c.slot < 0 || c.slot >= (int) slots.size() || !slots[(size_t) c.slot].free()) continue;
+                if (c.ids.size() < 3 || (long) c.ids.size() + 8 > a.max_ctx) continue;
+                fnx::Session& cs = lane_for(c.slot);
+                const int need = pages_for((int) c.ids.size() + fnx::MAXT) - e.lane_pages(slots[(size_t) c.slot].lane);
+                if (need > e.free_pages()) continue;
+                fnx::GenStats co_st;
+                try {
+                    const int interval = configure_read((int) c.ids.size());
+                    cs.read(c.ids, co_st, [this, interval, passes = 0](int done, int total) mutable {
+                        if (++passes % interval != 0 && done < total - 1) return;
+                        for (int step = 0; step < conc_decode_steps_ && any_decoding(); ++step) decode_step();
+                    });
+                    slots[(size_t) c.slot].used = ++clock;
+                    say("BCOK " + std::to_string(c.slot) + " " + std::to_string((int) c.ids.size() - 1));
+                } catch (const fnx::Refused&) {
+                    // Best-effort pre-read: follower BGEN will read normally if declined.
+                }
+            }
+            e.use_lane(sl.lane);
+            reading = -1;
         }
         if (in.bstopped(i, r.seq)) {   // BSTOP after the last chunk (or a prompt with nothing to read): cancelled before its first token
             done_line(st, fnx::Finish::cancel);
@@ -1128,11 +1309,12 @@ struct Server {
 
     void run() {
         std::string line;
+        std::vector<int> bin_ids;
         long seq = 0;
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            if (!in.next(line, bin_ids, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
                 if (in.closed()) return;
                 decode_step();
                 continue;
@@ -1144,6 +1326,37 @@ struct Server {
                 std::string reply = "ECSTATS";
                 for (auto count : e.expert_cache_stats()) reply += " " + std::to_string(count);
                 say(reply);
+                continue;
+            }
+            if (cmd == "BCO") {
+                if (a.batch >= 2) {
+                    try {
+                        std::istringstream is(line);
+                        std::string tag, s_slot, s_ids, extra;
+                        if ((is >> tag >> s_slot >> s_ids) && !(is >> extra)) {
+                            CoReq cr;
+                            cr.slot = field_int("BCO", "slot", s_slot);
+                            size_t bc = 0;
+                            if (sfnx::parse_bin_marker(s_ids, bc)) {
+                                if (bin_ids.size() == bc) {
+                                    bool ok_ids = true;
+                                    for (int v : bin_ids) if (v < 0 || v >= m.vocab) { ok_ids = false; break; }
+                                    if (ok_ids) cr.ids = std::move(bin_ids);
+                                }
+                            } else {
+                                for (const std::string& t : split_commas(s_ids)) {
+                                    long long v = 0;
+                                    if (!fnx::parse_whole(t.c_str(), v) || v < 0 || v >= m.vocab) { cr.ids.clear(); break; }
+                                    cr.ids.push_back((int) v);
+                                }
+                            }
+                            if (cr.slot >= 0 && cr.slot < (int) slots.size() && cr.ids.size() >= 3)
+                                co_pending_.push_back(std::move(cr));
+                        }
+                    } catch (const std::exception&) {
+                        // Ignore malformed BCO hints without aborting the following BGEN.
+                    }
+                }
                 continue;
             }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
@@ -1161,7 +1374,7 @@ struct Server {
             }
             GenReq r;
             try {
-                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images, a.spec_min_p);
+                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images, a.spec_min_p, bin_ids.empty() ? nullptr : &bin_ids);
                 if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
                 r.seq = seq;
             } catch (const std::exception& ex) {
@@ -1272,6 +1485,10 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // O-14.3: Keep stdin in binary mode on Windows so binary prompt frames (@bin:<count>) never trigger Ctrl+Z EOF or CRLF corruption.
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     Args a;
     try {
 #if !FNX_HOSTRING
@@ -1297,22 +1514,45 @@ int main(int argc, char** argv) {
     std::optional<fnx::df2::Bridge> df2;
 #endif
     std::optional<fnx::Engine> e;
+    int df2_k_eff = 0;
     try {
         m.emplace(a.gguf.c_str());
         if (a.draft == "dflash2") {
 #if FNX_DF2
+            df2_k_eff = fnx::df2::kDrafts;
+            if (const char* env_md = std::getenv("FNX_DF2_MAX_DRAFTS"); env_md && *env_md) {
+                const long long v = fnx::env_int("FNX_DF2_MAX_DRAFTS", 0);
+                if (v < 0 || v > fnx::df2::kDrafts)
+                    throw std::runtime_error("FNX_DF2_MAX_DRAFTS must be 0 (auto) or 1.." + std::to_string(fnx::df2::kDrafts));
+                df2_k_eff = v ? (int) v : sfnx::compute_df2_max_drafts(a.K, a.batch, fnx::MAXT, fnx::df2::kDrafts);
+            } else {
+                set_env_var("FNX_DF2_MAX_DRAFTS", std::to_string(df2_k_eff));
+            }
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
+            df2->set_max_drafts(df2_k_eff);
+            std::fprintf(stderr, "sfnx: DFlash2 max_drafts=%d (K=%d, batch=%d)\n", df2_k_eff, a.K, a.batch);
 #else
             throw std::runtime_error("DFlash2 is unavailable in this build");
 #endif
         } else if (a.K > 0) {
+            if (a.draft_vocab.empty()) {
+                const std::string auto_vocab = resolve_auto_mtp_vocab(a.mtp_dir, m->vocab, argc > 0 ? argv[0] : nullptr);
+                if (!auto_vocab.empty()) {
+                    a.draft_vocab = auto_vocab;
+                    std::fprintf(stderr, "sfnx: MTP auto vocab (FNX_MTP_AUTO_VOCAB=1): using %s for vocab=%d\n",
+                                 a.draft_vocab.c_str(), m->vocab);
+                }
+            }
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
 #if FNX_DF2
-        else if (df2) e->df2_attach(*df2, a.draft_tap == "block-input");
+        else if (df2) {
+            e->df2_attach(*df2, a.draft_tap == "block-input");
+            e->set_df2_max_drafts(df2_k_eff);
+        }
 #endif
     } catch (const std::exception& ex) {
         fail(ex);
@@ -1336,7 +1576,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            " bin_prompt=1 bco=1" + (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

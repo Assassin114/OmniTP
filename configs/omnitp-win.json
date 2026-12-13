@@ -6,7 +6,8 @@
   "tokenizer": "./tokenizer",
   "host": "127.0.0.1",
   "env": {
-    "FNX_ARENA": "0"
+    "FNX_ARENA": "0",
+    "STRATA_IPC_BINARY_PROMPT": "1"
   },
   "args": [
     "--native", "./models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",

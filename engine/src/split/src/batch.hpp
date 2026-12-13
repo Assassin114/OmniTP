@@ -12,6 +12,18 @@
 
 namespace fnx {
 
+// O-13.3: Thread-local side-channel allowing BatchDecoder::draft_batched to run a greedy K-step MTP chain
+// inside a single cudaGraphLaunch via Engine::draft_lanes without changing Engine's header signature.
+void mtp_chain_arm(const int* lane_steps, int n);
+bool mtp_chain_take(std::vector<std::vector<int>>& out);
+void mtp_chain_clear();
+struct MtpChainGuard {
+    MtpChainGuard(const int* steps, int n) { mtp_chain_arm(steps, n); }
+    ~MtpChainGuard() { mtp_chain_clear(); }
+    MtpChainGuard(const MtpChainGuard&) = delete;
+    MtpChainGuard& operator=(const MtpChainGuard&) = delete;
+};
+
 // a lane decoding in batched windows
 struct BatchLane {
     int lane = -1;
@@ -85,8 +97,15 @@ private:
     void draft_batched(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                        const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     void draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
-                   const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
+                   const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room,
+                   const std::vector<RowOffer>& offers, const std::vector<std::vector<int>>& held);
     bool batched_draft_ = false;
+    bool df2_cost_v2_ = false;
+    bool df2_layout_cutoff_ = false;
+    bool mtp_graph_chain_ = false;
+    double df2_conf_ = 0.35;
+    int df2_refresh_ = 8;
+    bool df2_defer_ = true;
 };
 
 }  // namespace fnx
