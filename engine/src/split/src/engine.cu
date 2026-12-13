@@ -1593,6 +1593,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        df2_tap_window(l, T);
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {

@@ -5,6 +5,7 @@
 // reads (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
 #pragma once
 
+#include <cstdlib>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -19,6 +20,22 @@ constexpr int kRows = 8;      // block rows: the anchor + 7 masks; also the most
 constexpr int kDrafts = 7;
 constexpr int kTaps = 5;      // tapped layers
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
+
+inline bool enabled(const char* name, bool fallback = true) {
+    const char* v = std::getenv(name);
+    return v && v[0] ? v[0] != '0' : fallback;
+}
+
+// SM75's batched INT8 reduction changes Flash-Next draft choices. Keep
+// its single-lane reduction for both halves of the head and the draft body.
+inline bool batch_tc(int hidden) { return hidden == 2048; }
+
+struct Round { int lane, rows; int64_t pos; int anchor; };
+constexpr int kBatch = 4;
+constexpr int kTiledQ8 = -8; // internal marker, never passed to native_mmvq
+inline size_t head_stride(int type, size_t rows) {
+    return type == kTiledQ8 ? (rows + 15) / 16 * 16 : rows;
+}
 
 struct HeadSlice {
     size_t first, count;
@@ -41,7 +58,7 @@ public:
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
               int head_type, std::function<void(int, float*)> embed, std::string& err, bool peer_pair =
-#if FNX_NCARD == 2 && !FNX_HOSTRING && !FNX_HIP
+#if FNX_NCARD == 2 && !FNX_HIP
               true
 #else
               false
@@ -65,16 +82,20 @@ public:
     // the committed rows' taps (device, [n][kTaps * n_embd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
+    void deferred(int lane, void* producer);
+    bool run_batch(const std::vector<Round>& rounds, std::string& err);
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err);
     bool finish(int lane, int32_t* drafts, float* probs, std::string& err);   // kDrafts of each
     void reset(int lane);                      // the lane's ring is empty (a new sequence)
     int64_t ring_hi(int lane) const;           // one past the highest position its ring holds in this epoch
-    void set_max_drafts(int n);
+    void set_max_drafts(int max_drafts);
+    int max_drafts() const { return max_drafts_; }
     bool prepare(std::string& err);            // every lane's round graphs captured now
     double ms_gpu(int lane) const;
     long rounds(int lane) const;
 
 private:
+    int max_drafts_ = kDrafts;
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

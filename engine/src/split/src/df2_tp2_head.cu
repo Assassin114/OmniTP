@@ -1,6 +1,12 @@
 #include "df2_tp2_head.cuh"
 
+// The standalone HostRing target compiles the common DFlash2 kernel TU
+// only. Give its mapped-memory specialization independent symbols.
+#ifdef DF2_MAPPED_TRANSPORT
+namespace fnx::df2::mapped {
+#else
 namespace fnx::df2 {
+#endif
 namespace {
 __device__ void publish(unsigned *flag, unsigned tag) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(flag), "r"(tag)
@@ -34,14 +40,13 @@ __global__ void wait_kernel(HeadTag *tag) {
 }
 __global__ void send_kernel(const Candidates *src, Candidates *dst, int count,
                             HeadTag *local, HeadTag *peer) {
-  int i = threadIdx.x;
-  if (i < count) {
+  for (int i = threadIdx.x; i < count; i += blockDim.x) {
     dst->val[i] = src->val[i];
     dst->tok[i] = src->tok[i];
   }
   __threadfence_system();
   __syncthreads();
-  if (!i)
+  if (!threadIdx.x)
     publish(&peer->signal, local->ordinal);
 }
 __global__ void k_df2_tp2_merge_topk(float *val, int32_t *tok,

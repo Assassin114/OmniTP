@@ -1348,6 +1348,12 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         fail(ex);
     }
+#if FNX_DF2
+    // The fast exit skips the drafter destructor that prints stage timings.
+    if (const char* profile = std::getenv("STRATA_DF2_PROFILE"); profile && profile[0] == '1')
+        df2.reset();
+#endif
     std::fflush(stdout);
+    std::fflush(stderr);
     std::_Exit(0);
 }

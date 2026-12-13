@@ -48,6 +48,7 @@ public:
         virtual bool launch(int rows, std::string& err) = 0;
     };
     void set_peer_head(PeerHead* peer) { peer_head_ = peer; }
+    void set_sm75_attention(bool on) { sm75_attention_ = on; }  ///< before graph capture
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
@@ -293,6 +294,7 @@ private:
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
     PeerHead* peer_head_ = nullptr;    ///< split-owned extension, installed before graph capture
+    bool sm75_attention_ = false;
 };
 
 }  // namespace strata::core

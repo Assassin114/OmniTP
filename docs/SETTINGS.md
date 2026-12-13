@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（20）
+## OmniTP 模型加载、预填充、解码与显存设置（31）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -786,4 +786,15 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_QSA_COALESCED_SCORE` | `1` | 0 / 1 | 解码时对 QSA 评分使用合并访存。设为 0 恢复原访存方式。 |
 | `FNX_QSA_PF_TILE` | `8` | 8 / 16 | 指定 QSA 预填充评分每块处理的行数。设为 16 恢复原分块。 |
 | `FNX_FUSE_ATT_Q8` | `0` | 0 / 1 | 单跳通信且注意力头均分时，将注意力归并与 Q8_1 量化合并执行。 |
+| `FNX_DF2_TILED_HEAD` | `1` | 0 / 1 | 分块存储并计算 Q8_0 草稿输出头。未显式指定 STRATA_DENSE_I8_TC_MIN_T 时，拆分引擎的稠密 INT8 阈值从 9 行降为 8 行。 |
+| `FNX_DF2_TP2_HEAD` | `auto` | 0 / auto / 1 | 双卡按词表分片，HostRing 经主机交换。至少 32 行。自动模式在未分块且有 1024～2047 行时保留单卡，1 可强制分片。释放的显存可能改变 Flash-Next 自动选择的预填充分块及生成结果。 |
+| `FNX_DF2_MAX_DRAFTS` | `7` | 1～7 | 限制每轮计算的草稿数，超出范围回退到 7。实际送验数量还受 --spec 和置信度限制。 |
+| `FNX_DF2_BATCH_DRAFT` | `0` | 0 / 1 | 同卡最多合并四路草稿。开启分段计时或环形日志时逐路运行。动态调度下吞吐可能降低。 |
+| `FNX_DF2_PINNED_ANCHOR` | `0` | 0 / 1 | 用锁页内存暂存每路锚点词向量。 |
+| `FNX_DF2_ASYNC_DEFER` | `0` | 0 / 1 | 多路解码异步回传暂存的隐藏状态，由事件保证读取顺序。 |
+| `FNX_DF2_FP16_KV` | `0` | 0 / 1 | 拆分引擎以半精度保存草稿环形键值缓存，不改变主模型缓存。 |
+| `FNX_DF2_SM75_TC_ATTN` | `Qwen4 单槽 1，其余 0` | 0 / 1 | 在具备对应内核的 SM75 上用张量核心计算草稿注意力。仅 Qwen4 单槽且未启用双份草稿时默认开启。多槽可能降速，Flash-Next 可能改变输出。 |
+| `FNX_DF2_TRACE` | `0` | 0 / 1 | 跟踪草稿请求、实际合批槽数与耗时。 |
+| `FNX_DF2_DUAL_GPU` | `0` | 0 / 1 | 双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。 |
+| `STRATA_DF2_PROFILE` | `0` | 0 / 1 | 关闭草稿图和跨槽合批，退出时打印各阶段平均耗时，仅供测量。 |
 

@@ -141,8 +141,10 @@ public:
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
         int tokens[df2::kDrafts] = {};
         float probs[df2::kDrafts] = {};
+        int valid = 0;   // padding must never be verified, even with --draft-conf 0
     };
-    // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
+    void set_df2_max_drafts(int max_drafts);
+    // One round per lane, optionally grouped on the same card.
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);

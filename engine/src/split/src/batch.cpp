@@ -562,7 +562,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         }
         int k = std::min(d, chain_room[g]), cut = 0;
         double cum = 1.0;
-        for (; cut < df2::kDrafts; ++cut) {
+        for (; cut < q.valid; ++cut) {
             cum *= (double) q.probs[cut];
             if (cum < conf) break;
         }

@@ -613,7 +613,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             int kmax = 0;
             double cum = 1.0;
-            for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
+            for (; kmax < std::min(K_, rq[0].valid); ++kmax) {
                 cum *= (double) rq[0].probs[kmax];
                 if (cum < df2_conf) break;
             }

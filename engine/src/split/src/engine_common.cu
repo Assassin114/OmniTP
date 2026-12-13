@@ -2159,17 +2159,27 @@ void Engine::df2_defer(const Df2Req& r) {
     constexpr size_t rowf = (size_t) df2::kTaps * N;
     auto& card = *cb_[df2_->lane_card(r.lane)];
     ck(cudaSetDevice(card.dev), "df2 defer device");
+    static const bool async = df2::enabled("FNX_DF2_ASYNC_DEFER", false);
+    const auto cs = card.st;  // also orders the next window overwrite
     long pos = r.pos0;
     for (int done = 0; done < r.used;) {
         const int at = (int) (pos % df2::kRing), k = std::min(r.used - done, df2::kRing - at);
-        ck(cudaMemcpy(L.ring + (size_t) at * rowf, card.df2_window + (size_t) (r.row0 + done) * rowf, (size_t) k * rowf * 4, cudaMemcpyDeviceToHost), "df2 defer");
+        auto* dst = L.ring + (size_t) at * rowf;
+        const auto* src = card.df2_window + (size_t) (r.row0 + done) * rowf;
+        ck(async ? cudaMemcpyAsync(dst, src, (size_t) k * rowf * 4, cudaMemcpyDeviceToHost, cs)
+                 : cudaMemcpy(dst, src, (size_t) k * rowf * 4, cudaMemcpyDeviceToHost), "df2 defer");
         done += k;
         pos += k;
     }
+    if (async) df2_->deferred(r.lane, cs);
     ck(cudaSetDevice(cb_[0]->dev), "df2 restore device");
     const long e = (long) r.pos0 + r.used;
     if (L.hi == r.pos0 && L.hi > L.lo) L.hi = e, L.lo = std::max<long>(L.lo, e - df2::kRing);
     else L.lo = r.pos0, L.hi = e;
+}
+
+void Engine::set_df2_max_drafts(int max_drafts) {
+    if (df2_) df2_->set_max_drafts(max_drafts);
 }
 
 void Engine::df2_draft(std::vector<Df2Req>& reqs) {
@@ -2179,6 +2189,8 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     ck(cudaSetDevice(cb_[0]->dev), "set");
     constexpr size_t rowf = (size_t) df2::kTaps * N;
     std::string err;
+    std::vector<df2::Round> rounds;
+    rounds.reserve(reqs.size());
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
@@ -2195,8 +2207,10 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             n = df2::kRows;
         }
         ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
-        if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
+        rounds.push_back({r.lane, n, p0, r.anchor});
+        r.valid = B.max_drafts();
     }
+    if (!B.run_batch(rounds, err)) throw std::runtime_error("dflash2: " + err);
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
     ck(cudaSetDevice(cb_[0]->dev), "df2 restore device");
@@ -2221,6 +2235,7 @@ Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_defer(const Df2Req&) {}
+void Engine::set_df2_max_drafts(int) {}
 #endif
 
 }  // namespace fnx

@@ -6,26 +6,52 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#if FNX_DF2_PEER
 #include "df2_tp2_head.cuh"
 #include "strata/kernels/native_mmvq.hpp"
-#endif
 
 namespace fnx {
 namespace df2 {
 
 using strata::core::Dflash2Drafter;
 
-#if FNX_DF2_PEER
 namespace {
 using namespace strata::kernels;
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
+// Tile eight-row groups in bounded chunks. The codes and scales of
+// the entire matrix occupy two contiguous, independently aligned planes.
+void upload(uint8_t* dst, const void* src, int type, int width, size_t rows, size_t stride) {
+    if (type != kTiledQ8) {
+        check(cudaMemcpy(dst, src, rows * stride, cudaMemcpyHostToDevice));
+        return;
+    }
+    const size_t padded = head_stride(type, rows);
+    constexpr size_t chunk = 1024;
+    void* tmp = nullptr;
+    check(cudaMalloc(&tmp, chunk * stride));
+    struct Scratch { void* p; ~Scratch() { cudaFree(p); } } guard{tmp};
+    for (size_t i = 0; i < rows; i += chunk) {
+        const size_t n = std::min(rows - i, chunk);
+        check(cudaMemcpy(tmp, static_cast<const uint8_t*>(src) + i * stride, n * stride, cudaMemcpyHostToDevice));
+        const size_t count = head_stride(type, n);
+        if (count != n) check(cudaMemset(static_cast<uint8_t*>(tmp) + n * stride, 0, (count - n) * stride));
+        df2_q8_tile(tmp, dst + i * width, dst + padded * width + i * width / 16, width, count * width / 32, nullptr);
+    }
+    check(cudaStreamSynchronize(nullptr));
+}
+
+#if !defined(STRATA_USE_HIP)
+#if FNX_DF2_PEER
+namespace transport = ::fnx::df2;
+#else
+namespace transport = ::fnx::df2::mapped;
+#endif
 class ParallelHead final : public Dflash2Drafter::PeerHead {
     int primary, width, type, vocab_size;
     std::vector<void*> owned[2];
@@ -36,7 +62,18 @@ class ParallelHead final : public Dflash2Drafter::PeerHead {
     uint32_t* scratch{};
     float* logits{};
     uint64_t allocated[2]{};
-    cudaGraphExec_t exec[kRows]{};
+    static constexpr int max_cols = kBatch * kDrafts;
+    cudaGraphExec_t exec[max_cols + 1]{};
+#if !FNX_DF2_PEER
+    struct alignas(64) Mailbox {
+        alignas(64) HeadTag request, response;
+        alignas(64) Candidates reply;
+    };
+    Mailbox *host{}, *alias[2]{};
+#endif
+    size_t payload(int rows) const {
+        return size_t(rows) * (type == kTiledQ8 ? size_t(width) * 9 / 8 : native_q8_1_bytes(width, 1));
+    }
     cudaStream_t worker{};
     template<class T> void alloc(int side, T*& p, size_t count) {
         check(cudaMalloc((void**)&p, count * sizeof(T)));
@@ -51,21 +88,31 @@ class ParallelHead final : public Dflash2Drafter::PeerHead {
 public:
     ParallelHead(int device, int n, int t, int v) : primary(device), width(n), type(t), vocab_size(v) {}
     void init(const void* rows, size_t row_bytes, const int32_t* ids) {
+#if !FNX_DF2_PEER
+        const size_t size = sizeof(Mailbox) + payload(max_cols);
+        check(cudaHostAlloc((void**)&host, size, cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(host, 0, size);
+#endif
         for (int c = 0; c < 2; ++c) {
             check(cudaSetDevice(primary + c));
+#if FNX_DF2_PEER
             alloc(c, tag[c], 1);
             check(cudaMemset(tag[c], 0, sizeof(HeadTag)));
             alloc(c, picks[c], 1);
+#else
+            check(cudaHostGetDevicePointer((void**)&alias[c], host, 0));
+            if (c) alloc(c, picks[1], 1);
+#endif
         }
         check(cudaStreamCreateWithFlags(&worker, cudaStreamNonBlocking));
-        weights = bytes(size_t(vocab_size) * row_bytes);
+        weights = bytes(head_stride(type, vocab_size) * row_bytes);
         alloc(1, vocab, vocab_size);
-        check(cudaMemcpy(weights, rows, size_t(vocab_size)*row_bytes, cudaMemcpyHostToDevice));
+        upload(static_cast<uint8_t*>(weights), rows, type, width, vocab_size, row_bytes);
         check(cudaMemcpy(vocab, ids, size_t(vocab_size)*4, cudaMemcpyHostToDevice));
-        x = bytes(native_q8_1_bytes(width, kRows) + 4096);
+        x = bytes(payload(max_cols) + 4096);
         il = bytes(native_q8_1_il_bytes(width, kRows) + 4096);
-        alloc(1, logits, size_t(kDrafts) * vocab_size);
-        alloc(1, scratch, kDrafts * kDf2TopBlocks * kDf2TopK * 2);
+        alloc(1, logits, size_t(max_cols) * head_stride(type, vocab_size));
+        alloc(1, scratch, max_cols * kDf2TopBlocks * kDf2TopK * 2);
         check(cudaSetDevice(primary));
     }
     uint64_t bytes_on(int side) const { return allocated[side]; }
@@ -78,12 +125,23 @@ public:
             cudaSetDevice(primary + c);
             for (auto p : owned[c]) cudaFree(p);
         }
+#if !FNX_DF2_PEER
+        if (host) cudaFreeHost(host);
+#endif
     }
     void push(const void* src, int rows, cudaStream_t st) override {
-        push_x(src, x, native_q8_1_bytes(width, rows), tag[0], tag[1], st);
+#if FNX_DF2_PEER
+        transport::push_x(src, x, payload(rows), tag[0], tag[1], st);
+#else
+        transport::push_x(src, alias[0] + 1, payload(rows), &alias[0]->response, &alias[0]->request, st);
+#endif
     }
     void merge(float* val, int32_t* tok, int rows, cudaStream_t st) override {
-        merge_candidates(val, tok, picks[0], tag[0], rows, st);
+#if FNX_DF2_PEER
+        transport::merge_candidates(val, tok, picks[0], tag[0], rows, st);
+#else
+        transport::merge_candidates(val, tok, &alias[0]->reply, &alias[0]->response, rows, st);
+#endif
     }
     bool launch(int rows, std::string& err) override {
         try {
@@ -92,14 +150,28 @@ public:
                 check(cudaStreamBeginCapture(worker, cudaStreamCaptureModeThreadLocal));
                 cudaGraph_t graph{};
                 try {
-                    wait_x(tag[1], worker);
+#if FNX_DF2_PEER
+                    transport::wait_x(tag[1], worker);
+#else
+                    transport::wait_x(&alias[1]->request, worker);
+                    check(cudaMemcpyAsync(x, host + 1, payload(rows), cudaMemcpyHostToDevice, worker));
+#endif
                     const char* setting = std::getenv("STRATA_DF2_HEAD_IL");
-                    if (!(setting && setting[0]=='0') && native_mmvq_il_supported(type, rows, vocab_size)) {
+                    if (type == kTiledQ8) {
+                        const Df2Mat mat{weights, logits, int(head_stride(type, vocab_size)), false};
+                        const auto* scales = reinterpret_cast<const float*>(static_cast<const uint8_t*>(x) + size_t(rows) * width);
+                        df2_gemm_impl(&mat, 1, x, scales, width, rows, worker, rows >= 8 && batch_tc(width));
+                    } else if (rows <= kRows && !(setting && setting[0]=='0') && native_mmvq_il_supported(type, rows, vocab_size)) {
                         native_q8_1_interleave(x, il, width, rows, worker);
                         native_mmvq_il(type, weights, x, il, logits, width, vocab_size, rows, worker);
                     } else native_mmvq(type, weights, x, logits, width, vocab_size, rows, worker);
-                    df2_topk(logits, vocab_size, vocab, rows, scratch, picks[1]->val, picks[1]->tok, worker);
-                    send_candidates(picks[1], picks[0], rows, tag[1], tag[0], worker);
+                    df2_topk_strided(logits, vocab_size, int(head_stride(type, vocab_size)), vocab, rows,
+                                     scratch, picks[1]->val, picks[1]->tok, worker);
+#if FNX_DF2_PEER
+                    transport::send_candidates(picks[1], picks[0], rows, tag[1], tag[0], worker);
+#else
+                    transport::send_candidates(picks[1], &alias[1]->reply, rows, &alias[1]->request, &alias[1]->response, worker);
+#endif
                 } catch (...) {
                     cudaStreamEndCapture(worker, &graph);
                     if (graph) cudaGraphDestroy(graph);
@@ -121,17 +193,21 @@ public:
         }
     }
 };
-}
 #endif
+}
 struct Bridge::Impl {
-#if FNX_DF2_PEER
+    strata::core::SplitBatch batch;
+    std::vector<cudaEvent_t> deferred;
+    cudaEvent_t previous{};
+    bool pinned = enabled("FNX_DF2_PINNED_ANCHOR", false);
+#if !defined(STRATA_USE_HIP)
     std::unique_ptr<ParallelHead> peer;
 #endif
     std::unique_ptr<Bridge> groups[2];
     int device = -1;
     std::vector<std::unique_ptr<Dflash2Drafter>> d;
     std::vector<float*> stage;              // per lane: the block's embeddings [kRows][N] on the card (row 0 the anchor, the rest the mask token)
-    std::vector<std::vector<float>> anchor; // per lane, host: the anchor's embedding row
+    std::vector<float*> anchor; // per lane, host: the anchor's embedding row
     std::vector<float> mask;                // the mask token's embedding row
     std::function<void(int, float*)> embed;
     uint8_t* head = nullptr;
@@ -153,7 +229,14 @@ Bridge::Bridge() : p_(new Impl) {}
 Bridge::~Bridge() {
     if (!p_) return;
     if (p_->device >= 0) cudaSetDevice(p_->device);
+    for (auto& graph : p_->batch.graphs) if (graph.exec) cudaGraphExecDestroy(graph.exec);
+    for (auto e : p_->deferred) if (e) cudaEventDestroy(e);
+    if (p_->previous) cudaEventDestroy(p_->previous);
     for (auto& dr : p_->d) dr.reset();   // (their streams and buffers first)
+    for (float* a : p_->anchor) {
+        if (p_->pinned) cudaFreeHost(a);
+        else delete[] a;
+    }
     for (float* s : p_->stage) if (s) cudaFree(s);
     if (p_->head) cudaFree(p_->head);
 }
@@ -169,6 +252,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
             if (!I.groups[card]->load(pack, device + card, (lanes + 1 - card) / 2, vocab,
                                      head_rows, row_bytes, head_type, embed, err, false)) return false;
         }
+        max_drafts_ = I.groups[0]->max_drafts();
         cudaSetDevice(device);
         return true;
     }
@@ -180,6 +264,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     ::setenv("STRATA_DF2_RING_LOG", "0", 0);
 #endif
     if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
+    if (lanes < 1 || vocab.empty()) { err = "dflash2: empty lane or vocabulary"; return false; }
+    const auto active = [](const char* key) { const char* v = std::getenv(key); return v && *v == '1'; };
+    if (enabled("FNX_DF2_BATCH_DRAFT", false) && !active("STRATA_DF2_PROFILE") && !enabled("STRATA_DF2_RING_LOG"))
+        I.batch.capacity = std::min(lanes, kBatch);
+    strata::core::BatchScope scope(I.batch);
     I.d.emplace_back(new Dflash2Drafter);
     Dflash2Drafter& parent = *I.d[0];
     if (!parent.load(pack, device, err)) return false;
@@ -193,12 +282,18 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         if (!I.d.back()->clone_alloc(parent, err)) return false;
     }
     size_t local_rows = vocab.size();
-#if FNX_DF2_PEER
+    // SM75: only the single-lane Qwen4 path passed both speed and token parity.
+    const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", lanes == 1 && parent.n_embd() == 2048 && !(dual && *dual && *dual != '0'));
+    for (auto& dr : I.d) dr->set_sm75_attention(tc);
+    if (head_type == 8 && enabled("FNX_DF2_TILED_HEAD"))
+        head_type = kTiledQ8;
+#if !defined(STRATA_USE_HIP)
     const char* setting = std::getenv("FNX_DF2_TP2_HEAD");
     // The native dense INT8 dispatch changes at 1024 output rows. Keep that
     // dispatch identical to the unsplit head when binding a small custom pack.
     const bool same_dispatch = local_rows < 1024 || local_rows >= 2048;
-    if (peer_pair && lanes == 1 && local_rows >= 2 && same_dispatch && !(setting && setting[0] == '0')) {
+    const bool force = setting && setting[0] == '1';
+    if (peer_pair && local_rows >= 32 && (same_dispatch || force || head_type == kTiledQ8) && enabled("FNX_DF2_TP2_HEAD")) {
         const auto remote = head_slice(vocab.size(), 1);
         local_rows = remote.first;
         I.peer = std::make_unique<ParallelHead>(device, parent.n_embd(), head_type, int(remote.count));
@@ -211,12 +306,17 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         const size_t saved = moved * (row_bytes + sizeof(int32_t) + kDrafts * sizeof(float)) - I.peer->bytes_on(0);
         std::fprintf(stderr, "dflash2: TP2 head: %zu/%zu rows, card 0 saves %.2f MiB, card 1 uses %.2f MiB\n",
                      local_rows, moved, saved / 1048576., I.peer->bytes_on(1) / 1048576.);
-        parent.set_peer_head(I.peer.get());
+        for (auto& dr : I.d) dr->set_peer_head(I.peer.get());
+        if (cudaEventCreateWithFlags(&I.previous, cudaEventDisableTiming) != cudaSuccess) {
+            err = "dflash2: TP2 serialization event";
+            return false;
+        }
     }
 #endif
-    const size_t bytes = local_rows * row_bytes;
+    const size_t bytes = head_stride(head_type, local_rows) * row_bytes;
     if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: the draft head's rows do not fit"; return false; }
-    if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
+    try { upload(I.head, head_rows, head_type, parent.n_embd(), local_rows, row_bytes); }
+    catch (const std::exception& ex) { err = ex.what(); return false; }
     I.extra += bytes;
     const int N = parent.n_embd();
     I.mask.assign((size_t) N, 0.f);
@@ -235,12 +335,23 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         for (int r = 0; r < kRows; ++r) std::memcpy(rows.data() + (size_t) r * N, I.mask.data(), (size_t) N * 4);
         cudaMemcpy(s, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice);
         I.stage.push_back(s);
-        I.anchor.emplace_back((size_t) N, 0.f);
+        float* anchor = nullptr;
+        if (!I.pinned) anchor = new float[N];
+        else if (cudaHostAlloc((void**)&anchor, size_t(N) * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            err = "dflash2: pinned anchor";
+            return false;
+        }
+        I.anchor.push_back(anchor);
+        I.deferred.push_back(nullptr);
+        if (cudaEventCreateWithFlags(&I.deferred.back(), cudaEventDisableTiming) != cudaSuccess) {
+            err = "dflash2: deferred event";
+            return false;
+        }
     }
     if (!parent.bind_raw(fn, I.head, head_type, (int64_t) local_rows, std::vector<int32_t>(vocab.begin(), vocab.begin() + local_rows), err)) return false;
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
-    for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
+    set_max_drafts(0);
     I.taps = parent.tap_layers();
     return true;
 }
@@ -259,7 +370,7 @@ uint64_t Bridge::vram_bytes(int device) const {
     for (const auto& d : p_->d) total += d->vram_bytes();
     if (device < 0) return total;
     uint64_t remote = 0;
-#if FNX_DF2_PEER
+#if !defined(STRATA_USE_HIP)
     if (p_->peer) remote = p_->peer->bytes_on(1);
 #endif
     if (device == p_->device) return total - remote;
@@ -281,25 +392,71 @@ bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, s
     return p_->drafter(lane).context(taps_dev, n, pos0, err);
 }
 
+void Bridge::deferred(int lane, void* producer) {
+    if (p_->groups[0]) return p_->groups[lane % 2]->deferred(lane / 2, producer);
+    auto e = p_->deferred.at(lane);
+    check(cudaEventRecord(e, static_cast<cudaStream_t>(producer)));
+    check(cudaStreamWaitEvent(p_->d.at(lane)->stream(), e, 0));
+}
+
 bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err) {
+    return run_batch({Round{lane, n_new, pos0, anchor}}, err);
+}
+
+bool Bridge::run_batch(const std::vector<Round>& rounds, std::string& err) {
     Impl& I = *p_;
-    if (I.groups[0]) return I.groups[lane % 2]->launch(lane / 2, n_new, pos0, anchor, err);
-    if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the lane's card"; return false; }
-    std::vector<float>& a = I.anchor[(size_t) lane];
-    I.embed(anchor, a.data());
-    // row 0 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
-    if (cudaMemcpyAsync(I.stage[(size_t) lane], a.data(), a.size() * 4, cudaMemcpyHostToDevice, I.d[(size_t) lane]->stream()) != cudaSuccess) {
-        err = "dflash2: the anchor's embedding upload";
-        return false;
+    if (rounds.empty()) return true;
+    if (I.groups[0]) {
+        std::vector<Round> groups[2];
+        for (const auto& r : rounds) groups[r.lane % 2].push_back({r.lane / 2, r.rows, r.pos, r.anchor});
+        return I.groups[0]->run_batch(groups[0], err) && I.groups[1]->run_batch(groups[1], err);
     }
-    Dflash2Drafter& d = *I.d[(size_t) lane];
-    return d.draft_launch(d.landing(), n_new, pos0, anchor, err);
+    try {
+        check(cudaSetDevice(I.device));
+        for (const auto& r : rounds) {
+            if (r.rows < 1 || r.rows > kRows) throw std::runtime_error("dflash2: bad round size");
+            auto* a = I.anchor.at(r.lane);
+            I.embed(r.anchor, a);
+            check(cudaMemcpyAsync(I.stage[r.lane], a, I.mask.size() * sizeof(float), cudaMemcpyHostToDevice, I.d[r.lane]->stream()));
+        }
+        for (size_t first = 0; first < rounds.size();) {
+            const int count = int(std::min<size_t>(rounds.size() - first, I.batch.capacity));
+            static const bool trace = [] {
+                const char* v = std::getenv("FNX_DF2_TRACE");
+                return v && v[0] == '1';
+            }();
+            if (trace) std::fprintf(stderr, "df2: draft batch %d of %zu lanes\n", count, rounds.size());
+            const auto& r = rounds[first];
+            auto& d = *I.d[count > 1 ? 0 : r.lane];
+            if (I.previous) check(cudaStreamWaitEvent(d.stream(), I.previous, 0));
+            if (count > 1) {
+                I.batch.count = count;
+                for (int i = 0; i < count; ++i) {
+                    const auto& q = rounds[first + i];
+                    I.batch.slots[i] = {I.d[q.lane].get(), q.rows, q.pos, q.anchor, I.stage[q.lane]};
+                }
+                strata::core::BatchScope scope(I.batch);
+                if (!d.draft_launch(d.landing(), r.rows, r.pos, r.anchor, err)) return false;
+            } else if (!d.draft_launch(d.landing(), r.rows, r.pos, r.anchor, err)) return false;
+            if (I.previous) check(cudaEventRecord(I.previous, d.stream()));
+            first += count;
+        }
+        return true;
+    } catch (const std::exception& ex) { err = ex.what(); return false; }
 }
 
 bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err) { return p_->drafter(lane).draft_finish(drafts, probs, err); }
 void Bridge::reset(int lane) { p_->drafter(lane).reset(); }
 int64_t Bridge::ring_hi(int lane) const { return p_->drafter(lane).ring_hi(); }
-void Bridge::set_max_drafts(int n) { for (auto& g : p_->groups) if (g) g->set_max_drafts(n); for (auto& d : p_->d) d->set_max_drafts(n); }
+void Bridge::set_max_drafts(int max_drafts) {
+    if (max_drafts <= 0) {
+        const char* v = std::getenv("FNX_DF2_MAX_DRAFTS");
+        max_drafts = v && *v >= '1' && *v <= '7' && !v[1] ? *v - '0' : kDrafts;
+    }
+    max_drafts_ = std::min(max_drafts, kDrafts);
+    for (auto& g : p_->groups) if (g) g->set_max_drafts(max_drafts_);
+    for (auto& d : p_->d) d->set_max_drafts(max_drafts_);
+}
 double Bridge::ms_gpu(int lane) const { return p_->drafter(lane).ms_gpu; }
 long Bridge::rounds(int lane) const { return p_->drafter(lane).rounds; }
 
