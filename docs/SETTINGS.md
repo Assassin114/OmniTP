@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（49）
+## OmniTP 模型加载、预填充、解码与显存设置（59）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -815,4 +815,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_COALESCE_PREFILL` | `0` | 非负整数 | 控制同时预读的请求数。可设为 4，0 关闭。 |
 | `STRATA_COALESCE_WAIT_MS` | `0` | 非负整数 | 等待突发请求的毫秒数。可设为 15，0 关闭。 |
 | `STRATA_ADMIT_SHORT_FIRST` | `0` | 非负整数 | 优先接纳不超过此词数的短请求。可设为 512，0 关闭。 |
+| `FNX_CPU_COLD_MOE` | `0` | 0 / auto / 1 | 用 CPU 计算未驻留的受支持专家。显存借用后，解码期间推迟按时间回收空闲页。auto 在实际驻留率低于 85% 时启用。 |
+| `FNX_CPU_COLD_MOE_MAX_T` | `8` | 0～16 | 允许 CPU 处理的最大窗口行数。0 禁用，超限走 GPU。16 路聚批需设为 16。 |
+| `FNX_CPU_COLD_MOE_THREADS` | `8` | 1～64 | 每张卡的冷专家工作线程数。 |
+| `FNX_CPU_COLD_BATCH` | `0` | 0 / 1 | 允许多路单步解码使用 CPU 冷专家，仍受最大窗口限制。 |
+| `FNX_CPU_COLD_GROUP` | `1` | 0 / 1 | 在同一窗口内按专家合并行，共用权重。 |
+| `FNX_CPU_COLD_AFFINITY` | `1` | 0 / 1 | 在 Windows 上按卡和处理器拓扑绑定冷专家线程。 |
+| `FNX_CPU_COLD_SPIN` | `0` | 0 / 1 | 冷专家线程休眠前自旋等待约 200 微秒。 |
+| `FNX_CPU_COLD_AVX2` | `1` | 0 / 1 | 处理器支持时使用 AVX2 冷专家内核。 |
+| `FNX_DRAFT_NO_EVICT` | `0` | 0 / 1 | 验证时仅草稿行需要的缺失专家不挤占缓存。 |
+| `FNX_GPU_COLD_OVERLAP` | `0` | 0 / 1 | 在第二条 CUDA 流上搬运和计算缺失专家，与驻留专家计算重叠。 |
 

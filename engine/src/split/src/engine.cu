@@ -31,6 +31,11 @@
 #endif
 
 namespace fnx {
+#if !FNX_HIP
+void moe_split_plan(const ExpertCache&, int, int*, const Job*, const Job*, const int*, int, int*,
+                    bool, bool, bool, bool, const int* const*, const int*, const int*, unsigned long long*, cudaStream_t);
+void moe_split_copy(const ExpertCache&, int, const int*, int, cudaStream_t);
+#endif
 namespace {
 
 constexpr bool fnx_sm75_tp2 = !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && NCARD == 2;
@@ -218,7 +223,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         own_event(b->ev1);
         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
 #if FNX_CPU_COLD_BUILD
-        if (env_int("FNX_CPU_COLD_MOE",0) && w.ec.n_slots && !w.ec_host_gu.empty()) {
+        const auto mode = cold_mode(std::getenv("FNX_CPU_COLD_MOE"));
+        const int lendable = w.ec.arena_pool < 0 ? 0 : std::max(0, w.ec.n[w.ec.arena_pool] - EXPERT_WINDOW_SLOTS);
+        const bool may_use_cpu = mode == ColdMode::on ||
+            (mode == ColdMode::automatic && cold_below_threshold(w.ec.n_slots - lendable, NL * NEXP));
+        // A fixed cache can have a slot for every expert even with FNX_ARENA=0.
+        // Only a lendable arena can turn a full cache into a partial one.
+        if (may_use_cpu && w.ec.n_slots && w.ec.n_slots - lendable < NL * NEXP && !w.ec_host_gu.empty()) {
             b->cold_max_t = std::clamp(int(env_int("FNX_CPU_COLD_MOE_MAX_T",8)),0,MAXT);
             if(b->cold_max_t) {
                 ColdBuffers host{};
@@ -261,7 +272,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                         int(layer.gu_e.type),int(layer.down_e.type),layer.gu_e.row_bytes,layer.down_e.row_bytes});
                 }
                 int workers=std::clamp(int(env_int("FNX_CPU_COLD_MOE_THREADS",8)),1,64);
-                b->cold=std::make_unique<CpuColdMoE>(host,std::move(layers),N,ffs,cap,workers);
+                b->cold_device.automatic = mode == ColdMode::automatic;
+                b->cold_device.grouped = env_int("FNX_CPU_COLD_GROUP", 1) != 0;
+                b->cold=std::make_unique<CpuColdMoE>(host,std::move(layers),N,ffs,cap,workers,c);
             }
         }
 #endif
@@ -1037,8 +1050,13 @@ void Engine::arena_set(int w) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void Engine::arena_reclaim(double hold_s) {
+void Engine::arena_reclaim(double hold_s, bool decoding) {
     if (!arena_cap_ || arena_w_ == arena_base_) return;
+#if FNX_CPU_COLD_BUILD
+    // A wall-clock refill can move an expert from CPU to GPU at a different
+    // token on each run. Keep placement stable until the batch is idle.
+    if (decoding && cb_[0]->cold) return;
+#endif
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
     int top = arena_base_;
     for (const LaneHost& L : lanes_)
@@ -1392,16 +1410,31 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
         ck(cudaEventRecord(b.join, b.st2), "join");
     }
-    const int lyr = (int) (&L - w.L.data());
+    const int lyr = R == b.R ? int(&L - w.L.data()) : -1;
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
-    bool cold=false;
+    bool cold = false, automatic = false, protect = false, overlap = false;
 #if FNX_CPU_COLD_BUILD
-    cold=live && b.cold && b.cold->active() && T<=b.cold_max_t && !b.ec_stats && !b.probe_cnt &&
-         cold_type_supported(L.gu_e.type) && cold_type_supported(L.down_e.type);
+    cold = live && b.cold && b.cold->active() && T <= b.cold_max_t && !b.ec_stats && !b.probe_cnt &&
+           cold_type_supported(L.gu_e.type) && cold_type_supported(L.down_e.type);
+    automatic = cold && b.cold_device.automatic;
+    auto buffers = b.cold_device;
 #endif
-    const bool plan_in_router = !cold && live && !b.probe_cnt && !b.ec_stats;
+#if !FNX_HIP
+    static const bool no_evict = env_flag("FNX_DRAFT_NO_EVICT");
+    static const bool gpu_overlap = env_flag("FNX_GPU_COLD_OVERLAP");
+    const bool may_miss = live && (w.ec.n_slots < NL * NEXP || arena_cap_);
+    protect = may_miss && no_evict && T > 1;
+    overlap = may_miss && gpu_overlap && (!cold || automatic);
+#endif
+    // Attention output has already been consumed by layer_hc. Reuse its
+    // storage until the next mixer, keeping the router's counter njobs[1] intact.
+    static_assert(sizeof(float) * N >= 4 * TOPK * sizeof(Job) + 3 * sizeof(int));
+    auto* split = reinterpret_cast<int*>(b.bo_a);
+    auto* hits = reinterpret_cast<Job*>(split + 3);
+    const bool explicit_plan = automatic || protect || overlap;
+    const bool plan_in_router = !explicit_plan && !cold && live && !b.probe_cnt && !b.ec_stats;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
     if (const int l = lyr; l >= 0 && l < NL) {
@@ -1417,14 +1450,28 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (b.ec_stats)
+        if (b.ec_stats && !explicit_plan)
             moe_cache_count(l, w.ec, live ? b.cache_list : nullptr, b.st, b.jobs_gu, b.njobs, b.ec_stats);
-#if FNX_CPU_COLD_BUILD
-        if(cold) cold_moe_route(b.cold_device,b.jobs_gu,b.jobs_dn,b.njobs,w.ec.slot_of+l*NEXP,
-                                l,b.cache_list,b.xq,T,b.st);
+#if !FNX_HIP
+        if (explicit_plan) {
+            // take_tags advances tag_ in verify. Batched windows use a separate
+            // ring_tag, and their lane table distinguishes step from verify_rows.
+            const bool batched = unsigned(h_.ctl[1]) != tag_ || h_.ctl[0] != pos_;
+            moe_split_plan(w.ec, l, b.cache_list, b.jobs_gu, b.jobs_dn, b.njobs, P, split,
+                           cold, automatic, overlap, protect, batched ? b.lane_rows[T] : nullptr,
+                           b.seg_row0[T], b.row_pos, b.ec_stats, b.st);
+        }
 #endif
-        if (live && !cold) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st,
-                            plan_in_router || b.ec_stats ? nullptr : b.jobs_gu, b.njobs);
+#if FNX_CPU_COLD_BUILD
+        if (cold) {
+            if (automatic) buffers.cpu_enabled = split;
+            cold_moe_route(buffers, b.jobs_gu, b.jobs_dn, b.njobs, w.ec.slot_of + l*NEXP,
+                           l, b.cache_list, b.xq, T, b.st);
+        }
+#endif
+        if (live && !overlap && (!cold || explicit_plan))
+            moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st,
+                      explicit_plan || plan_in_router || b.ec_stats ? nullptr : b.jobs_gu, b.njobs);
     }
     // Keep single-lane draft and target reductions identical across transports.
     // Multi-lane target-only runs retain the existing peer policy.
@@ -1438,13 +1485,35 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool wide_iq4 = iq4_group ? iq4_group == 32 :
         FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && T <= 12 && max_ctx_ >= 512 * 1024 &&
         (lanes_.size() == 1 || (b.ring.peer && !mtp_ && !df2_on()));
-    moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st,
+    auto down = [&](const Job* jobs, const int* count, cudaStream_t st) {
+        if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, jobs, count, P, b.gu, b.part, st);
+        else moe_down(L.down_e, L.down_e_stride, jobs, count, P, b.gu, b.part, st);
+    };
+    // Some down kernels prequantize *every* pair into one device-global
+    // scratch buffer. Join after gate/up for those shapes and run down once.
+    const auto dt = L.down_e.type;
+    const bool split_down = overlap && (T == 1 || (T <= 8 && !is_down_256(dt) &&
+                             dt != T_Q2_0 && dt != T_Q4_0 && dt != T_IQ4_NL));
+#if !FNX_HIP
+    if (overlap) {
+        ck(cudaEventRecord(b.fork, b.st), "cold fork");
+        ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "cold fork wait");
+        moe_split_copy(w.ec, lyr, b.cache_list, P, b.st2);
+        moe_gate_up(L.gu_e, L.gu_e_stride, hits + P, split + 2, P, b.xq, b.gu, b.st2,
+                    nullptr, 0, nullptr, nullptr, wide_iq4);
+        if (split_down) down(hits + 3 * P, split + 2, b.st2);
+        // Any unfused shared expert is earlier on this same stream.
+        ck(cudaEventRecord(b.join, b.st2), "cold join");
+    }
+#endif
+    moe_gate_up(L.gu_e, L.gu_e_stride, overlap ? hits : b.jobs_gu, overlap ? split + 1 : b.njobs, P, b.xq, b.gu, b.st,
                 sh_in ? &L.sh_down.s : nullptr, ffs, b.sh_gu, b.part + (size_t) P * N, wide_iq4);
-    if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
-    else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
-    if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    if (split_down) down(hits + 2 * P, split + 1, b.st);
+    if (overlap) ck(cudaStreamWaitEvent(b.st, b.join, 0), "cold join wait");
+    if (!split_down) down(b.jobs_dn, b.njobs, b.st);
+    if (!sh_in && !overlap) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
 #if FNX_CPU_COLD_BUILD
-    if(cold) cold_moe_join(b.cold_device,b.part,P,b.st);
+    if (cold) cold_moe_join(buffers, b.part, P, b.st);
 #endif
     RingMoe m;
     m.part = b.part;

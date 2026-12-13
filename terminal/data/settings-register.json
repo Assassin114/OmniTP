@@ -72006,6 +72006,126 @@
    "where": {
     "terminal/serve/server_parts/base.py": "\"STRATA_ADMIT_SHORT_FIRST\""
    }
+  },
+  {
+   "name": "FNX_CPU_COLD_MOE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / auto / 1",
+   "note": "用 CPU 计算未驻留的受支持专家。显存借用后，解码期间推迟按时间回收空闲页。auto 在实际驻留率低于 85% 时启用。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_CPU_COLD_MOE\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_MOE_MAX_T",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "8",
+   "values": "0～16",
+   "note": "允许 CPU 处理的最大窗口行数。0 禁用，超限走 GPU。16 路聚批需设为 16。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_CPU_COLD_MOE_MAX_T\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_MOE_THREADS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "8",
+   "values": "1～64",
+   "note": "每张卡的冷专家工作线程数。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_CPU_COLD_MOE_THREADS\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_BATCH",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "允许多路单步解码使用 CPU 冷专家，仍受最大窗口限制。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_CPU_COLD_BATCH\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_GROUP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "在同一窗口内按专家合并行，共用权重。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_CPU_COLD_GROUP\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_AFFINITY",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "在 Windows 上按卡和处理器拓扑绑定冷专家线程。",
+   "where": {
+    "engine/src/split/src/cpu_cold_moe.cpp": "\"FNX_CPU_COLD_AFFINITY\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_SPIN",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "冷专家线程休眠前自旋等待约 200 微秒。",
+   "where": {
+    "engine/src/split/src/cpu_cold_moe.cpp": "\"FNX_CPU_COLD_SPIN\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_AVX2",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "处理器支持时使用 AVX2 冷专家内核。",
+   "where": {
+    "engine/src/split/src/cpu_cold_moe.cpp": "\"FNX_CPU_COLD_AVX2\""
+   }
+  },
+  {
+   "name": "FNX_DRAFT_NO_EVICT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "验证时仅草稿行需要的缺失专家不挤占缓存。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_DRAFT_NO_EVICT\""
+   }
+  },
+  {
+   "name": "FNX_GPU_COLD_OVERLAP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "在第二条 CUDA 流上搬运和计算缺失专家，与驻留专家计算重叠。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_GPU_COLD_OVERLAP\""
+   }
   }
  ]
 }

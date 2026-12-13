@@ -187,7 +187,7 @@ public:
     // free and no lend came in the last hold_s seconds (the top falls to the highest page in use); the slots each card
     // lends now
     int arena_pages() const { return arena_w_; }
-    void arena_reclaim(double hold_s = 30.0);
+    void arena_reclaim(double hold_s = 30.0, bool decoding = false);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }

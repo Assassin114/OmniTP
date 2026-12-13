@@ -3,9 +3,11 @@
 // indices so ring_sum applies exactly the same router weights.
 namespace fnx {
 __global__ void k_cold_moe_route(ColdBuffers b, Job *gu, Job *dn, int *jobs,
-                                 const int *slots, int layer, int *list,
-                                 int t) {
-  int resident = 0, cold = 0;
+                                 const int *slots, int layer, int t) {
+  static_assert(MAXT <= cold_max_rows);
+  int resident = 0, cold = 0, groups = 0;
+  if (b.cpu_enabled && !*b.cpu_enabled)
+    return;
   for (int j = 0; j < *jobs; ++j) {
     const int expert = gu[j].w;
     if (slots[expert] >= 0) {
@@ -14,12 +16,14 @@ __global__ void k_cold_moe_route(ColdBuffers b, Job *gu, Job *dn, int *jobs,
         dn[resident] = dn[j];
       }
       ++resident;
-    } else
-      for (int i = 0; i < gu[j].n; ++i)
-        b.pairs[cold++] = {expert, gu[j].y[i], gu[j].out[i]};
+    } else {
+      const Job &job = gu[j];
+      cold_append(b.pairs, groups, cold, expert, job.n, job.y, job.out,
+                  b.grouped);
+    }
   }
   *jobs = resident;
-  list[0] = 0;
+  b.mail->jobs = groups;
   b.mail->ready = b.mail->consumed = 0;
   b.mail->rows = t;
   b.mail->layer = layer;
@@ -45,6 +49,8 @@ __device__ __forceinline__ void cold_wait(unsigned *word, unsigned target) {
   } while (observed != target);
 }
 __global__ void k_cold_moe_join(ColdBuffers b, float *part, int n) {
+  if (b.cpu_enabled && !*b.cpu_enabled)
+    return;
   const int count = b.mail->count, rows = b.mail->rows;
   if (count > rows) {
     // Only this CTA reuses the mapped stage, so its barrier covers every
@@ -81,14 +87,32 @@ __global__ void k_cold_moe_join(ColdBuffers b, float *part, int n) {
       part[b.pairs[pair].out * n + col] = b.part[pair * n + col];
   }
 }
+// Adaptive graphs may replay on either side of the residency threshold.
+// Predicate the transfer on-device so a GPU-only layer never writes the
+// mailbox.
+__global__ void k_cold_input(ColdBuffers b, const ColdWire *src, int blocks) {
+  if (!*b.cpu_enabled)
+    return;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < blocks;
+       i += gridDim.x * blockDim.x)
+    b.x[i] = src[i];
+  __threadfence_system();
+}
 void cold_moe_route(ColdBuffers b, Job *gu, Job *dn, int *jobs,
-                    const int *slots, int layer, int *list, const void *x,
-                    int t, cudaStream_t st) {
-  auto e = cudaMemcpyAsync(b.x, x, size_t(t) * (N / 32) * sizeof(ColdQ8),
-                           cudaMemcpyDefault, st);
-  if (e != cudaSuccess)
-    throw std::runtime_error(cudaGetErrorString(e));
-  k_cold_moe_route<<<1, 1, 0, st>>>(b, gu, dn, jobs, slots, layer, list, t);
+                    const int *slots, int layer, int *, const void *x, int t,
+                    cudaStream_t st) {
+  const int blocks = t * (N / 32);
+  if (b.cpu_enabled) {
+    k_cold_input<<<(blocks + 127) / 128, 128, 0, st>>>(
+        b, static_cast<const ColdWire *>(x), blocks);
+    ck_launch("cold_moe_input");
+  } else {
+    auto e = cudaMemcpyAsync(b.x, x, size_t(blocks) * sizeof(ColdWire),
+                             cudaMemcpyDefault, st);
+    if (e != cudaSuccess)
+      throw std::runtime_error(cudaGetErrorString(e));
+  }
+  k_cold_moe_route<<<1, 1, 0, st>>>(b, gu, dn, jobs, slots, layer, t);
   ck_launch("cold_moe_route");
 }
 void cold_moe_join(ColdBuffers b, float *part, int pairs, cudaStream_t st) {

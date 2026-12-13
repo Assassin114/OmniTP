@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "kernels.hpp"
+#include "cpu_cold_moe.hpp"
 #include "moe_down_k.hpp"
 #include "qdot.cuh"
 
@@ -89,10 +90,61 @@ std::vector<Block> weights(size_t count, std::mt19937& rng) {
         auto* bytes = reinterpret_cast<uint8_t*>(&block);
         for (size_t k = 0; k < sizeof(block); ++k) bytes[k] = (uint8_t) rng();
         const auto d = __float2half(i % 11 == 0 ? 0.f : 0.00025f * (int(i % 9) - 4));
-        if constexpr (std::is_same_v<Block, block_q4_K>) block.dm = __halves2half2(d, __float2half(0.0005f));
+        if constexpr (std::is_same_v<Block, block_q4_K> || std::is_same_v<Block, block_q5_K>)
+            block.dm = __halves2half2(d, __float2half(0.0005f));
         else block.d = d;
     }
     return blocks;
+}
+
+// Compare the actual grouped CPU dot with the CUDA decode kernel, not a
+// second host dequantizer. Use identical packed activations on both sides.
+template <class Block, GgmlType type>
+void cold_gate(std::mt19937& rng, const char* name) {
+    constexpr int rows = 64, blocks = N / 256, nb = N / 32;
+    static_assert(sizeof(ColdWire) == sizeof(block_q8_1));
+    const auto host = weights<Block>(rows * blocks, rng);
+    Device<Block> packed(host);
+    const DW gate{packed.ptr, type, N, rows, blocks * sizeof(Block)};
+    Device<float> x(samples(MAXT * N, rng, 0.5f)), output(MAXT * rows);
+    Device<block_q8_1> y(MAXT * nb);
+    quantize_q8_1(x.ptr, y.ptr, N, MAXT, nullptr);
+    const auto q = y.get();
+    std::vector<ColdQ8> input(q.size());
+    for (size_t i = 0; i < q.size(); ++i) {
+        auto& a = input[i];
+        std::memcpy(static_cast<ColdWire*>(&a), &q[i], sizeof(ColdWire));
+        for (int j = 0; j < 32; ++j) a.qsum[j / 16] += a.q[j];
+        a.qsum32 = a.qsum[0] + a.qsum[1];
+    }
+    Device<int> count(std::vector<int>{1});
+    float maximum = 0;
+    for (int T : {1, 4, 8, 16}) {
+        Job job{};
+        job.n = T;
+        const ColdQ8* inputs[MAXT];
+        for (int t = 0; t < T; ++t) {
+            job.y[t] = T - 1 - t;
+            job.out[t] = t;
+            inputs[t] = input.data() + job.y[t] * nb;
+        }
+        Device<Job> jobs(std::vector<Job>{job});
+        check(cudaMemset(output.ptr, 0xff, output.size * sizeof(float)));
+        moe_gate_up(gate, 0, jobs.ptr, count.ptr, T * TOPK, y.ptr, output.ptr, nullptr);
+        const auto values = output.get();
+        for (int r = 0; r < rows; ++r) {
+            float result[MAXT];
+            cold_dot_batch(type, reinterpret_cast<const char*>(host.data() + r * blocks),
+                           inputs, N, T, result, cold_avx2());
+            for (int t = 0; t < T; ++t) {
+                const float error = std::abs(values[t * rows + r] - result[t]);
+                if (!(error < 1e-4f)) throw std::runtime_error(std::string(name) +
+                    " CPU cold vs GPU error " + std::to_string(error) + " at T=" + std::to_string(T));
+                maximum = std::max(maximum, error);
+            }
+        }
+    }
+    std::printf("%s CPU cold vs GPU max abs %.9g\n", name, maximum);
 }
 
 template <class Block, GgmlType type>
@@ -572,6 +624,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (N == 2560 && FF_CARD_MAX >= 320) fnx_cases(rng, false);
+        std::mt19937 cold_rng(0x536c17);
+        cold_gate<block_q4_K, T_Q4_K>(cold_rng, "Q4_K");
+        cold_gate<block_q5_K, T_Q5_K>(cold_rng, "Q5_K");
+        cold_gate<block_q6_K, T_Q6_K>(cold_rng, "Q6_K");
+        cold_gate<block_iq3_xxs, T_IQ3_XXS>(cold_rng, "IQ3_XXS");
+        cold_gate<block_iq4_xs, T_IQ4_XS>(cold_rng, "IQ4_XS");
         native_moe<block_q2_0, T_Q2_0>(rng, 2560, false);
         native_moe<block_q2_0, T_Q2_0>(rng, FF_CARD_MAX >= 320 ? 320 : 256, true);
         native_moe<block_iq2_xxs, T_IQ2_XXS>(rng, 2560, false);

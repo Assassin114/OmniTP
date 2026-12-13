@@ -1017,9 +1017,6 @@ void Engine::prepare_sample(int T, const Penalties& pen) {
 }
 
 std::vector<int> Engine::verify(const std::vector<int>& tokens) {
-#if FNX_CPU_COLD_BUILD
-    CardBuf::ColdWindow window(cb_,tokens.size());
-#endif
     return verify_impl<false>(tokens);
 }
 
@@ -1075,6 +1072,11 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
         if constexpr (!Sample) ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
+#if FNX_CPU_COLD_BUILD
+    // Page allocation can change residency. Match the captured graph's cache key.
+    std::optional<CardBuf::ColdWindow> window;
+    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
+#endif
     auto slot = [&](CardBuf& b) -> CardBuf::GraphSlot& {
         if constexpr (Sample) return b.sample_graphs[T];
         else return b.win_graphs[T];
@@ -1203,6 +1205,12 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         if (!b.batch_ctl) b.batch_ctl = dalloc<int>(3 * MAXT);
         ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) 2 * T * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane controls");
     });
+#if FNX_CPU_COLD_BUILD
+    static const bool cold_batch = env_flag("FNX_CPU_COLD_BATCH");
+    // Page allocation can change residency. Match the captured graph's cache key.
+    std::optional<CardBuf::ColdWindow> window;
+    if (cold_batch && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
+#endif
     const std::vector<int> bkey = graph_key(lanes);
     if (!batch_graph_ready(T, bkey)) {
         batch_graph_stash(T);
@@ -1341,9 +1349,6 @@ RowSegs row_segs(const std::vector<int>& counts) {
 }
 
 std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens) {
-#if FNX_CPU_COLD_BUILD
-    CardBuf::ColdWindow window(cb_,tokens.size());
-#endif
     return verify_rows_impl<false>(lanes, counts, tokens);
 }
 
@@ -1444,6 +1449,11 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
         ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) (2 * MAXT + T) * sizeof(int), cudaMemcpyHostToDevice, b.st),
            "lane controls and row positions");
     });
+#if FNX_CPU_COLD_BUILD
+    // Page allocation can change residency. Match the captured graph's cache key.
+    std::optional<CardBuf::ColdWindow> window;
+    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
+#endif
     // the graph slot step() uses for T rows; the layout (each lane's count) is part of the key, and -1 tells it from step()'s
     std::vector<int> key = graph_key(lanes);
     key.push_back(-1);

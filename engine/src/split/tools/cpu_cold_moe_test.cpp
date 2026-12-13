@@ -19,11 +19,12 @@ void sethalf(uint8_t *p, float x) {
   uint16_t h = conv::f2h(x);
   std::memcpy(p, &h, 2);
 }
-float check_row(int type, int bytes, int width, std::mt19937 &rng) {
+float check_row(int type, int bytes, int width, std::mt19937 &rng,
+                float &delta) {
   std::vector<uint8_t> row(bytes);
   for (auto &v : row)
     v = uint8_t(rng());
-  sethalf(row.data(), 0.015625f);
+  sethalf(row.data() + (type == T_Q6_K ? 208 : 0), 0.015625f);
   if (type == T_Q4_K || type == T_Q5_K || type == T_Q5_1)
     sethalf(row.data() + 2, 0.0078125f);
   std::vector<float> weights(width);
@@ -68,6 +69,19 @@ float check_row(int type, int bytes, int width, std::mt19937 &rng) {
   }
   float out = cold_dot(type, reinterpret_cast<const char *>(row.data()),
                        act.data(), width);
+  const char *p = reinterpret_cast<const char *>(row.data());
+  float scalar = cold_dot(type, p, act.data(), width, false);
+  auto other = act;
+  std::reverse(other.begin(), other.end());
+  const ColdQ8 *xs[] = {other.data(), act.data(), other.data()};
+  float batch[3];
+  cold_dot_batch(type, p, xs, width, 3, batch, true);
+  require(std::isfinite(out) && std::isfinite(ref) && std::isfinite(scalar) &&
+              out == batch[1] && batch[0] == batch[2],
+          "non-finite or inconsistent batch");
+  delta = std::max(
+      {delta, std::abs(out - scalar),
+       std::abs(batch[0] - cold_dot(type, p, other.data(), width, false))});
   return std::abs(ref - out);
 }
 unsigned read_done(unsigned *p) {
@@ -101,13 +115,17 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
   }
   const char *a = reinterpret_cast<const char *>(gu.data());
   const char *d = reinterpret_cast<const char *>(dn.data());
-  ColdLayer layer{&a, &d, gu_type, dn_type, gu_row, dn_row};
+  const char *gu_table[] = {a, a}, *dn_table[] = {d, d};
+  ColdLayer layer{gu_table, dn_table, gu_type, dn_type, gu_row, dn_row};
   ColdMail mail{};
-  std::vector<ColdPair> pairs(tokens);
-  std::vector<ColdQ8> x(tokens * n / 32);
-  std::vector<float> part(tokens * n), staged(tokens * n);
+  std::vector<ColdRoute> pairs(tokens * 2);
+  std::vector<ColdWire> x(tokens * n / 32);
+  std::vector<float> part(2 * tokens * n), staged(tokens * n);
   for (int t = 0; t < tokens; ++t) {
-    pairs[t] = {0, t, t};
+    pairs[t].token = t;
+    pairs[t].out = t;
+    pairs[t + tokens].token = tokens - 1 - t;
+    pairs[t + tokens].out = t + tokens;
     for (int j = 0; j < n / 32; ++j) {
       auto &block = x[t * (n / 32) + j];
       block.d = conv::f2h(0.00390625f);
@@ -115,13 +133,18 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
     }
   }
   CpuColdMoE pool({&mail, pairs.data(), x.data(), staged.data()},
-                  {layer, layer}, n, ff, tokens, threads);
+                  {layer, layer}, n, ff, tokens * 2, threads);
   std::vector<double> timings;
   for (unsigned seq = 1; seq <= 12; ++seq) {
     if (seq % 2)
       pool.begin_window();
-    mail.count = tokens;
-    mail.rows = seq <= 2 ? 1 : tokens;
+    const bool grouped = seq != 2;
+    mail.count = seq <= 2 ? tokens * 2 : tokens;
+    mail.rows = tokens;
+    mail.jobs = grouped ? mail.count / tokens : mail.count;
+    for (int j = 0; j < mail.jobs; ++j)
+      pairs[j].job =
+          grouped ? ColdJob{j, j * tokens, tokens} : ColdJob{j / tokens, j, 1};
     mail.ready = mail.consumed = 0;
     mail.layer = seq % 2;
     auto start = std::chrono::steady_clock::now();
@@ -132,7 +155,7 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
 #endif
     int copied = 0;
     while (read_done(&mail.done) != seq) {
-      if (copied + mail.rows < tokens &&
+      if (copied + mail.rows < mail.count &&
           read_done(&mail.ready) == unsigned(copied + mail.rows)) {
         std::atomic_thread_fence(std::memory_order_acquire);
         std::copy_n(staged.data(), mail.rows * n, part.data() + copied * n);
@@ -149,7 +172,8 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
       std::this_thread::yield();
     }
     std::atomic_thread_fence(std::memory_order_acquire);
-    std::copy_n(staged.data(), (tokens - copied) * n, part.data() + copied * n);
+    std::copy_n(staged.data(), (mail.count - copied) * n,
+                part.data() + copied * n);
     auto elapsed = std::chrono::steady_clock::now() - start;
     if (!(seq % 2))
       pool.end_window();
@@ -158,8 +182,9 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
           std::chrono::duration<double, std::micro>(elapsed).count());
     if (!(seq % 2))
       require(!pool.active(), "pool did not park");
-    for (int t = 0; t < tokens; ++t) {
-      float g = (five ? 17 : 1) * n * 0.015625f * 0.00390625f * (t + 1);
+    for (int t = 0; t < mail.count; ++t) {
+      int token = pairs[t].token;
+      float g = (five ? 17 : 1) * n * 0.015625f * 0.00390625f * (token + 1);
       float h[32];
       std::fill_n(h, 32, (g / (1.f + std::exp(-g))) * g);
       auto q = cold_quantize(h);
@@ -193,6 +218,88 @@ void roundtrip(int tokens, int threads, int gu_type = T_Q4_K,
   std::printf("gu=%d down=%d T=%d threads=%d median_us=%.1f\n", gu_type,
               dn_type, tokens, threads, (timings[4] + timings[5]) / 2);
 }
+void policy_and_routes() {
+  require(cold_mode(nullptr) == ColdMode::off &&
+              cold_mode("0") == ColdMode::off &&
+              cold_mode("1") == ColdMode::on &&
+              cold_mode("auto") == ColdMode::automatic,
+          "incorrect CPU mode");
+  bool rejected = false;
+  try {
+    (void)cold_mode("automatic");
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  require(rejected && cold_below_threshold(8499, 10000) &&
+              !cold_below_threshold(8500, 10000) &&
+              !cold_below_threshold(8501, 10000),
+          "auto threshold or invalid mode");
+  const int tokens[] = {2, 0, 3, 1}, slots[] = {23, 1, 34, 12};
+  for (bool grouped : {false, true}) {
+    ColdRoute routes[6]{};
+    int groups = 0, count = 0;
+    cold_append(routes, groups, count, 17, 4, tokens, slots, grouped);
+    cold_append(routes, groups, count, 25, 2, tokens + 2, slots + 2, grouped);
+    require(groups == (grouped ? 2 : 6) && count == 6, "route counts");
+    for (int i = 0; i < groups; ++i) {
+      const auto job = routes[i].job;
+      const int pos = grouped ? 4 * i : i;
+      require(job.e == (pos < 4 ? 17 : 25) && job.start == pos &&
+                  job.n == (grouped ? (i == 0 ? 4 : 2) : 1),
+              "job metadata");
+    }
+    for (int i = 0; i < count; ++i) {
+      int idx = i < 4 ? i : i - 2;
+      require(routes[i].token == tokens[idx] && routes[i].out == slots[idx],
+              "route order");
+    }
+  }
+  std::puts("auto_threshold=pass grouped_and_single_routes=pass");
+}
+void stress() {
+  constexpr int n = 32, threads = 8;
+  std::array<char, 64 * 34> zero{};
+  const char *w = zero.data();
+  ColdLayer layer{&w, &w, T_Q8_0, T_Q8_0, 34, 34};
+  ColdMail mail{};
+  ColdRoute route{{0, 0, 1}, 0, 0};
+  ColdWire x{};
+  float dst[n]{};
+  CpuColdMoE pool({&mail, &route, &x, dst}, {layer}, n, n, 1, threads, 1);
+  using Clock = std::chrono::steady_clock;
+  for (int i = 0; i < 100; ++i) {
+    pool.begin_window();
+    pool.end_window();
+  }
+  auto start = Clock::now();
+  constexpr unsigned cycles = 2000;
+  mail.rows = mail.jobs = mail.count = 1;
+  for (unsigned seq = 1; seq <= cycles; ++seq) {
+    if (seq % 5 == 1)
+      pool.begin_window();
+    if (seq % 251 == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    dst[0] = 1;
+#ifdef _MSC_VER
+    _InterlockedExchange(reinterpret_cast<volatile long *>(&mail.request), seq);
+#else
+    __atomic_store_n(&mail.request, seq, __ATOMIC_RELEASE);
+#endif
+    while (read_done(&mail.done) != seq) {
+      if (Clock::now() - start > std::chrono::seconds(45))
+        std::abort();
+      std::this_thread::yield();
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    require(dst[0] == 0, "stale epoch output");
+    if (seq % 5 == 0)
+      pool.end_window();
+  }
+  std::printf("epochs=%u windows=%u threads=%d requests_per_s=%.1f\n", cycles,
+              cycles / 5, threads,
+              cycles /
+                  std::chrono::duration<double>(Clock::now() - start).count());
+}
 } // namespace
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -204,20 +311,35 @@ int main() {
               edge.q[1] == -127 && edge.q[2] == 1 && edge.q[3] == -1 &&
               edge.q[4] == 1,
           "Q8_1 rounding or original sum mismatch");
+  require(edge.qsum[0] == 1 && edge.qsum[1] == 0 && edge.qsum32 == 1,
+          "qsum mismatch");
+#if defined(_MSC_VER) && defined(_M_X64)
+  require(cold_avx2(), "MSVC x64 test requires /arch:AVX2");
+#endif
+  std::printf("avx2=%d\n", int(cold_avx2()));
+  policy_and_routes();
+  stress();
   std::mt19937 rng(2026);
   for (auto dims : {std::array<int, 3>{T_Q4_K, 144, 256},
                     {T_Q5_K, 176, 256},
+                    {T_Q6_K, 210, 256},
+                    {T_IQ4_XS, 136, 256},
                     {T_Q5_1, 24, 32},
                     {T_Q8_0, 34, 32},
                     {T_Q2_0, 18, 64},
                     {T_IQ2_XS, 74, 256},
                     {T_IQ3_XXS, 98, 256}}) {
-    float error = 0;
+    float error = 0, delta = 0;
     for (int rep = 0; rep < 100; ++rep)
-      error = std::max(error, check_row(dims[0], dims[1], dims[2], rng));
-    std::printf("type=%d max_abs_delta=%g\n", dims[0], error);
-    require(error < 1e-4f, "dot mismatch");
+      error = std::max(error, check_row(dims[0], dims[1], dims[2], rng, delta));
+    std::printf("type=%d max_abs_delta=%g scalar_delta=%g\n", dims[0], error,
+                delta);
+    require(delta < 1e-3f &&
+                error <
+                    (dims[0] == T_Q6_K || dims[0] == T_IQ4_XS ? 1e-3f : 1e-4f),
+            "dot mismatch");
   }
+  roundtrip(cold_max_rows, 8, T_Q4_K, T_Q8_0);
   roundtrip(4, 4, T_Q4_K, T_Q8_0);
   roundtrip(4, 4, T_Q5_K, T_Q8_0);
   for (int workers : {1, 4, 8})

@@ -649,7 +649,7 @@ struct Server {
             s.sess->park();
         }
         e.use_lane(was);
-        e.arena_reclaim();
+        e.arena_reclaim(30.0, any_decoding());
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
