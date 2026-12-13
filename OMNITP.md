@@ -8,7 +8,7 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 
 ## v0.2.0 新增实测
 
-[实测报告](docs/BENCHMARKS_V020_2080TI.md)列出 Qwen4 与 HostRing DFlash2、无草稿四路并发和 Flash-Next 预填充的 19 项验收结果。四路各 256K 的 Qwen4 DFlash2 低于旧版 MTP。
+[实测报告](docs/BENCHMARKS_V020_2080TI.md)覆盖构建 `32048b9d8` 的启动驻留、Qwen4 长上下文与 Q8_0、Flash-Next 三种量化、十五项消融及绿色包验证。默认顺序接入和原生预读分别计量。引用百万输入全重叠结果时须注明 `prefix64`。发布前核对入口和四个引擎指纹，并从独立解压目录运行本地 HTTP 冒烟。
 
 配置 `args` 支持 `--batch 4 --spec 0`，扩池可加 `--kv-expand-reserve-mib 1024`。使用 Qwen4 DFlash2 时，先用包内 `scripts/dflash2_pack.py` 转换草稿权重，再指定 `--draft dflash2 --draft-model ./out.pack --draft-vocab ./data/draft_vocab_qwen_64k.bin --spec 6`。两种传输都可用。
 

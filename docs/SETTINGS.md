@@ -774,6 +774,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |
+| `FNX_PF_STAGE_ROWS` | `64 / 2048` | >= 0 | 暂存门槛（词元数）。FNX_PF_SHORT_STAGE=1 时默认 64，否则默认 2048。低于门槛时原位读取专家。 |
 | `FNX_PF_STAGE_MIB` | `借用 512，独立 384` | 非负整数（MiB） | 每张卡每份专家暂存区的容量上限，共两份。设为 0 关闭暂存。 |
 | `FNX_PF_STAGE_SLICE_MIB` | `4` | 0–4096（MiB） | 每次向显卡搬运专家数据的分片上限。设为 0 不限制分片大小。 |
 | `FNX_PF_STREAM_PRIO` | `1` | 0 / 1 | 在 CUDA 上提高通信流优先级。设为 0 使用普通优先级。 |
@@ -796,7 +797,6 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DF2_SM75_TC_ATTN` | `Qwen4 单槽 1，其余 0` | 0 / 1 | 在具备对应内核的 SM75 上用张量核心计算草稿注意力。仅 Qwen4 单槽且未启用双份草稿时默认开启。多槽可能降速，Flash-Next 可能改变输出。 |
 | `FNX_DF2_TRACE` | `0` | 0 / 1 | 跟踪草稿请求、实际合批槽数与耗时。 |
 | `FNX_DF2_DUAL_GPU` | `0` | 0 / 1 | 双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。 |
-| `STRATA_DF2_PROFILE` | `0` | 0 / 1 | 关闭草稿图和跨槽合批，退出时打印各阶段平均耗时，仅供测量。 |
 | `FNX_DF2_COST_V2` | `0` | 0 / 1 | 按固定开销和新增路数估算多路草稿成本。 |
 | `FNX_DF2_PER_LANE_MS` | `0.5` | 毫秒 | 初始估计每增加一路的草稿成本。 |
 | `FNX_DF2_LAYOUT_CUTOFF` | `0` | 0 / 1 | 按验证行布局提前截断低收益草稿。 |
@@ -820,7 +820,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_CPU_COLD_MOE_THREADS` | `8` | 1～64 | 每张卡的冷专家工作线程数。 |
 | `FNX_CPU_COLD_BATCH` | `0` | 0 / 1 | 允许多路单步解码使用 CPU 冷专家，仍受最大窗口限制。 |
 | `FNX_CPU_COLD_GROUP` | `1` | 0 / 1 | 在同一窗口内按专家合并行，共用权重。 |
-| `FNX_CPU_COLD_AFFINITY` | `1` | 0 / 1 | 在 Windows 上按卡和处理器拓扑绑定冷专家线程。 |
+| `FNX_CPU_COLD_AFFINITY` | `1` | 0 / 1 | 冷专家线程绑核仅对双卡 Windows 16 物理核处理器拓扑（每卡最多 8 线程）生效，其他拓扑自动静默跳过。 |
 | `FNX_CPU_COLD_SPIN` | `0` | 0 / 1 | 冷专家线程休眠前自旋等待约 200 微秒。 |
 | `FNX_CPU_COLD_AVX2` | `1` | 0 / 1 | 处理器支持时使用 AVX2 冷专家内核。 |
 | `FNX_DRAFT_NO_EVICT` | `0` | 0 / 1 | 验证时仅草稿行需要的缺失专家不挤占缓存。 |

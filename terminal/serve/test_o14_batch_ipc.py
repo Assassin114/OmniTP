@@ -126,6 +126,18 @@ class BinaryPromptIpcTest(unittest.TestCase):
         e.proc = SimpleNamespace(stdin=FakeBinaryPipe())
         return e
 
+    def test_binary_prompt_length_limit(self):
+        e = self._make_engine()
+        self.assertTrue(e._use_binary_prompt(4_194_304))
+        self.assertFalse(e._use_binary_prompt(4_194_305))
+
+    def test_binary_prompt_rejects_out_of_range_tokens_before_writing(self):
+        e = self._make_engine()
+        for token in (-2**31 - 1, 2**31):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "int32"):
+                e._send_prompt("GEN 16", [0] * 8191 + [token])
+            self.assertEqual(e.proc.stdin.getvalue(), b"")
+
     def test_short_prompt_stays_csv(self):
         e = self._make_engine(bin_prompt=True)
         ids = [1, 2, 3, 248045]

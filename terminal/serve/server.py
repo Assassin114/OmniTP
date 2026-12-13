@@ -1755,17 +1755,20 @@ class StrataEngine:
         if not getattr(self, "_ipc_binary_prompt", IPC_BINARY_PROMPT):
             return False
         min_tok = int(getattr(self, "_ipc_binary_prompt_min", IPC_BINARY_PROMPT_MIN_TOKENS) or IPC_BINARY_PROMPT_MIN_TOKENS)
-        return plen >= min_tok
+        return min_tok <= plen <= 4 * 1024 * 1024  # BIN_PROMPT_MAX_TOKENS
 
     @staticmethod
     def _encode_bin_prompt(head: str, prompt: list[int]) -> tuple[bytes, bytes]:
-        arr = array.array("i", prompt)
-        if arr.itemsize == 4:
-            if sys.byteorder != "little":
-                arr.byteswap()
-            raw = arr.tobytes()
-        else:
-            raw = struct.pack(f"<{len(prompt)}i", *(int(t) for t in prompt))
+        try:
+            arr = array.array("i", prompt)
+            if arr.itemsize == 4:
+                if sys.byteorder != "little":
+                    arr.byteswap()
+                raw = arr.tobytes()
+            else:
+                raw = struct.pack(f"<{len(prompt)}i", *(int(t) for t in prompt))
+        except (OverflowError, struct.error) as exc:
+            raise ValueError("binary prompt token outside signed int32 range") from exc
         return f"{head} @bin:{len(prompt)}\n".encode("utf-8"), raw
 
     def _send_prompt(self, head: str, prompt: list[int], proc0=None) -> None:

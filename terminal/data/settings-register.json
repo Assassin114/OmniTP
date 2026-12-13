@@ -6767,7 +6767,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 296,
+     "line": 317,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/split/tools/sfnx.cpp",
+     "line": 1593,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71516,6 +71522,18 @@
    }
   },
   {
+   "name": "FNX_PF_STAGE_ROWS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "64 / 2048",
+   "values": ">= 0",
+   "note": "暂存门槛（词元数）。FNX_PF_SHORT_STAGE=1 时默认 64，否则默认 2048。低于门槛时原位读取专家。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_ROWS\""
+   }
+  },
+  {
    "name": "FNX_PF_STAGE_MIB",
    "kind": "env",
    "family": "omnitp",
@@ -71777,18 +71795,6 @@
    "note": "双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。",
    "where": {
     "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_DUAL_GPU\""
-   }
-  },
-  {
-   "name": "STRATA_DF2_PROFILE",
-   "kind": "env",
-   "family": "omnitp",
-   "status": "opt-in",
-   "default": "0",
-   "values": "0 / 1",
-   "note": "关闭草稿图和跨槽合批，退出时打印各阶段平均耗时，仅供测量。",
-   "where": {
-    "engine/src/core/dflash2.cpp": "\"STRATA_DF2_PROFILE\""
    }
   },
   {
@@ -72074,7 +72080,7 @@
    "status": "default",
    "default": "1",
    "values": "0 / 1",
-   "note": "在 Windows 上按卡和处理器拓扑绑定冷专家线程。",
+   "note": "冷专家线程绑核仅对双卡 Windows 16 物理核处理器拓扑（每卡最多 8 线程）生效，其他拓扑自动静默跳过。",
    "where": {
     "engine/src/split/src/cpu_cold_moe.cpp": "\"FNX_CPU_COLD_AFFINITY\""
    }

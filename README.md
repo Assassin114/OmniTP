@@ -15,12 +15,30 @@ OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGU
 
 ## v0.2.0 核心升级与实测亮点
 
-同一台双 RTX 2080 Ti 22GB 上的新增实测，双列数字依次为 NVLink / HostRing。详见 [v0.2.0 实测与限制](docs/BENCHMARKS_V020_2080TI.md)。
+双卡 sm_75 上，Qwen4 解码达到 128K 时自动启用并行选择。外置 MTP 草稿 GGUF 和词表齐备时自动裁剪至 64K 词。Flash-Next 支持短提示专家暂存。Windows 绿色包自带运行库和服务脚本。
 
-- **Qwen4 DFlash2** 支持两种传输。单路 480K 在 NVLink 上解码 151.13 tok/s。四路各 256K 为 260.19 / 242.49 tok/s，低于旧版 MTP 的 319.6 / 289.2。
-- **无草稿并发** 支持 `--batch 4 --spec 0`。Qwen4 四路各 8K 合计解码 369.96 / 335.27 tok/s。
-- **Flash-Next 预填充** 在 Q2_0 的 16 × 4K 上提高 64.76% / 98.40%，在 UD-Q4_K_XL 的单路 4K 上提高 232.36% / 206.64%（MTP，同配置旧默认值对照）。
-- **Windows 绿色包** 自带启动与服务脚本，无需克隆仓库。
+**双 RTX 2080 Ti 22GB 默认引擎实测**（`32048b9d8`）。各行单独指定草稿方式。单位为词元/秒，多路按顺序接入，仅统计所有请求同时解码期间的合计速度。
+
+|模型|路数 × 输入|草稿|NVLink|HostRing|
+|---|---|---|---:|---:|
+|Qwen4 UD-IQ4_XS|1×8K|无草稿|149.88|139.91|
+|Qwen4 UD-IQ4_XS|1×8K|MTP|208.40|189.66|
+|Qwen4 UD-IQ4_XS|1×8K|DFlash2|244.91|223.00|
+|Qwen4 UD-IQ4_XS|1×64K|DFlash2|203.13|186.13|
+|Qwen4 UD-IQ4_XS|1×256K|DFlash2|203.29|187.82|
+|Qwen4 UD-IQ4_XS|1×480K|DFlash2|198.67|184.29|
+|Qwen4 UD-IQ4_XS|4×8K|无草稿|376.51|337.74|
+|Qwen4 UD-IQ4_XS|4×8K|MTP|437.08|390.71|
+|Qwen4 UD-IQ4_XS|4×8K|DFlash2|325.22|390.90|
+|Qwen4 Q8_0|1×4K|MTP|192.76|178.14|
+|Qwen4 Q8_0|8×4K|MTP|424.76|370.64|
+|Flash-Next Q2_0|1×4K|MTP|127.31|114.74|
+|Flash-Next Q2_0|1×8K|DFlash2|138.90|127.59|
+|Flash-Next IQ3_XXS|1×4K|MTP|104.94|100.86|
+|Flash-Next IQ3_XXS|4×4K|MTP|196.20|182.09|
+|Flash-Next UD-Q4_K_XL|1×4K|MTP|62.07|59.19|
+
+Qwen4 UD-IQ4_XS 的 4×256K 顺序接入峰值仅一路解码。预读全重叠补测、十五项优化和绿色包验证见 [v0.2.0 完整报告](docs/BENCHMARKS_V020_2080TI.md)。下方历史性能图表均为 v0.1.0。
 
 ## v0.1.0 历史基线
 

@@ -15,12 +15,30 @@ OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It r
 
 ## What's new in v0.2.0
 
-Measured on the same two RTX 2080 Ti 22GB cards. Pairs show NVLink / HostRing. See [v0.2.0 results and limits](docs/BENCHMARKS_V020_2080TI.md).
+On dual sm_75 GPUs, Qwen4 automatically enables parallel selection during decoding at 128K tokens. Its MTP draft can use a 64K vocabulary when the external GGUF and vocabulary file are available. Flash-Next stages experts for short prompts. The Windows package includes the runtimes and service scripts.
 
-- **Qwen4 DFlash2** runs on both transports. One 480K prompt decoded at 151.13 tok/s on NVLink. Four 256K prompts reached 260.19 / 242.49 tok/s, below the previous MTP results of 319.6 / 289.2.
-- **Concurrent decoding without a draft** reached 369.96 / 335.27 tok/s in total with four 8K Qwen4 prompts (`--batch 4 --spec 0`).
-- **Flash-Next prefill** improved by 64.76% / 98.40% for Q2_0 at 16 × 4K and 232.36% / 206.64% for UD-Q4_K_XL at 1 × 4K, compared with the previous defaults using MTP.
-- **The portable Windows package** includes the service scripts. No Git checkout is required.
+**Default engine settings on two RTX 2080 Ti 22GB cards** (`32048b9d8`). Each row selects its own draft mode. Rates are decoded tokens per second. Concurrent rates cover only the interval when all requests decode together after sequential admission.
+
+|Model|Requests × input|Draft|NVLink|HostRing|
+|---|---|---|---:|---:|
+|Qwen4 UD-IQ4_XS|1×8K|None|149.88|139.91|
+|Qwen4 UD-IQ4_XS|1×8K|MTP|208.40|189.66|
+|Qwen4 UD-IQ4_XS|1×8K|DFlash2|244.91|223.00|
+|Qwen4 UD-IQ4_XS|1×64K|DFlash2|203.13|186.13|
+|Qwen4 UD-IQ4_XS|1×256K|DFlash2|203.29|187.82|
+|Qwen4 UD-IQ4_XS|1×480K|DFlash2|198.67|184.29|
+|Qwen4 UD-IQ4_XS|4×8K|None|376.51|337.74|
+|Qwen4 UD-IQ4_XS|4×8K|MTP|437.08|390.71|
+|Qwen4 UD-IQ4_XS|4×8K|DFlash2|325.22|390.90|
+|Qwen4 Q8_0|1×4K|MTP|192.76|178.14|
+|Qwen4 Q8_0|8×4K|MTP|424.76|370.64|
+|Flash-Next Q2_0|1×4K|MTP|127.31|114.74|
+|Flash-Next Q2_0|1×8K|DFlash2|138.90|127.59|
+|Flash-Next IQ3_XXS|1×4K|MTP|104.94|100.86|
+|Flash-Next IQ3_XXS|4×4K|MTP|196.20|182.09|
+|Flash-Next UD-Q4_K_XL|1×4K|MTP|62.07|59.19|
+
+Qwen4 UD-IQ4_XS at 4×256K peaked at one active decoder with sequential admission. See the [full v0.2.0 report](docs/BENCHMARKS_V020_2080TI.md) for separate pre-read runs, the 15 optimizations and package verification. The performance charts below show v0.1.0.
 
 ## v0.1.0 baseline
 
