@@ -22,7 +22,7 @@ __device__ __forceinline__ bool cache_admit(const Job& job, unsigned verified) {
 // One warp pins this layer's hits before assigning its misses. CLOCK skips pinned and lent slots,
 // ages the slots it passes, and takes the first with zero heat. The legacy mode uses refs 0/1/2.
 // A miss enters at heat one; repeated hits can retain up to three passes of protection.
-template <bool Stats = false, bool Selective = false>
+template <bool Stats = false, bool Selective = false, bool Probation = false>
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list,
                            unsigned long long* stats = nullptr, unsigned verified = ~0u) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
@@ -49,9 +49,23 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         if constexpr (Selective) missing = missing && cache_admit(jobs[j], verified);
         unsigned miss = __ballot_sync(0xffffffffu, missing);
         while (miss) {
-            const int g = base + jobs[j0 + __ffs(miss) - 1].w;
+            const int job = j0 + __ffs(miss) - 1;
+            const int g = base + jobs[job].w;
             miss &= miss - 1;
             int victim = -1;
+            if constexpr (Probation) {
+                // Look for zero heat across the entire pool before ageing any
+                // hot entry. Skip the lent prefix and this window's pins.
+                for (int i = 0; i < n; i += 32) {
+                    const int idx = s0 + (hand + i + lane) % n;
+                    const unsigned free = __ballot_sync(0xffffffffu, i + lane < n && ec.ref[idx] == 0);
+                    if (free) {
+                        victim = s0 + (hand + i + __ffs(free) - 1) % n;
+                        hand = (victim - s0 + 1) % n;
+                        break;
+                    }
+                }
+            }
             while (victim < 0) {
                 const int idx = s0 + (hand + lane) % n;
                 const unsigned char r = ec.ref[idx];
@@ -73,6 +87,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                 ec.owner[victim] = g;
                 ec.slot_of[g] = victim;
                 ec.ref[victim] = cache_pin(0, ec.hot_protect);
+                // 0x80 is a pin with zero heat. Unpin only after the last
+                // allocation so two misses cannot share a DMA destination.
+                if constexpr (Probation)
+                    if (!cache_admit(jobs[job], verified)) ec.ref[victim] = 0x80;
                 char* at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
                 ec.ep_gu[g] = at;
                 ec.ep_dn[g] = at + ec.dn_off[p];
@@ -86,7 +104,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         const int slot = ec.slot_of[base + jobs[j].w];
         if constexpr (Selective) { if (slot < 0) continue; }  // direct host read
         unsigned char& r = ec.ref[slot];
-        r = cache_unpin(r, ec.hot_protect);
+        r = Probation && r == 0x80 ? 0 : cache_unpin(r, ec.hot_protect);
     }
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
@@ -100,13 +118,13 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
 }
 
-#if !FNX_HIP && FNX_KPART == 0
+#if !FNX_HIP && (FNX_KPART == 0 || FNX_KPART == 8)
 // An explicit plan when the router cannot decide the policy itself. Classify
 // against the pre-plan slot table, before any miss is assigned a new slot.
 // Scratch = [CPU active, hits, misses] followed by four P-element Job arrays.
-__global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer, int* list, const Job* gu,
+__device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int* list, const Job* gu,
         const Job* dn, const int* njobs, int pairs, int* scratch, bool cpu, bool automatic, bool overlap,
-        bool protect, const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats) {
+        bool protect, bool probation, const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats) {
     const int lane = threadIdx.x, nj = *njobs;
 #if FNX_CPU_COLD_BUILD
     if (automatic) {
@@ -117,7 +135,7 @@ __global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer
     // step() has an independent request in every row. verify_rows() points
     // lane controls at row_pos and supplies all segment starts (zero padded).
     unsigned verified = ~0u;
-    if (protect) {
+    if (protect || probation) {
         if (!lanes) verified = 1u;
         else if (first && row_pos && lanes[0] == row_pos) {
             verified = 1u;
@@ -126,7 +144,8 @@ __global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer
     }
     // A target-only batch must keep its regular CPU-vs-GPU policy.
     const unsigned all = (1u << (pairs / TOPK)) - 1u;
-    protect = (verified & all) != all;
+    protect = protect && (verified & all) != all;
+    probation = probation && !protect && !cpu && (verified & all) != all;
     if (!lane) scratch[0] = cpu;
     if (overlap) {
         Job* hot = reinterpret_cast<Job*>(scratch + 3);
@@ -154,8 +173,31 @@ __global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer
     }
     if (cpu && !protect) {
         if (!lane) list[0] = 0;
-    } else if (stats) cache_plan<true, true>(gu, nj, layer, ec, list, stats, verified);
+    }
+#if !FNX_Q4_35B && !FNX_27B
+    else if (probation) {
+        if (stats) cache_plan<true, false, true>(gu, nj, layer, ec, list, stats, verified);
+        else cache_plan<false, false, true>(gu, nj, layer, ec, list, nullptr, verified);
+    }
+#endif
+    else if (stats) cache_plan<true, true>(gu, nj, layer, ec, list, stats, verified);
     else cache_plan<false, true>(gu, nj, layer, ec, list, nullptr, verified);
+}
+#endif
+
+#if !FNX_HIP && FNX_KPART == 0
+__global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer, int* list, const Job* gu,
+        const Job* dn, const int* njobs, int pairs, int* scratch, bool cpu, bool automatic, bool overlap,
+        bool protect,
+#if !FNX_Q4_35B && !FNX_27B
+        bool probation,
+#endif
+        const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats) {
+#if FNX_Q4_35B || FNX_27B
+    constexpr bool probation = false;
+#endif
+    plan_jobs(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap, protect, probation,
+              lanes, first, row_pos, stats);
 }
 
 // A captured graph must not read the miss count back on the host. Bound
@@ -176,12 +218,20 @@ __global__ void __launch_bounds__(256) k_cache_copy_split(ExpertCache ec, int p,
 }
 #endif
 
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_KPART == 8
+template <int T, bool Plan = false>
+#else
 template <int T>
+#endif
 __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const float* __restrict__ x,
                                                             float* __restrict__ logits, int* __restrict__ topi,
                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
-                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su) {
+                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_KPART == 8
+                                                            , DecodeCachePlan extra
+#endif
+                                                            ) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -316,6 +366,13 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     if (!ec.n_slots) return;
     __syncthreads();
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_KPART == 8
+    if (Plan && extra.scratch) {
+        if (!warp) plan_jobs(ec, layer, list, gu, dn, njobs, P, extra.scratch, false, false, extra.overlap,
+                             extra.protect, extra.probation, extra.lanes, extra.first, extra.row_pos, extra.stats);
+        return;
+    }
+#endif
     if (warp == 0) cache_plan(gu, nj, layer, ec, list);
 }
 
@@ -371,8 +428,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
 // row with each token's h, and the block sums a row's units into out row jb.out[j]
 constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;   // DN_MAXB: ffs / 32 on any card
 
-// every pair's h for k_moe_down, made once by k_moe_h (each of the ~70 down blocks of a job made its own). One MoE runs at
-// a time on a card (its window's stream), so one buffer per card
+// One window per card. Split streams must only touch the pair rows owned by their jobs.
 __device__ block_q8_1 g_moe_hq[MAXT * TOPK][DN_MAXB];
 
 // h = silu(gate) * up of pair row e of gu ([gate (ffs) | up (ffs)]) as q8_1, a warp per (pair, 32 columns)
@@ -390,6 +446,83 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
 }
 
 #if !FNX_HIP && FNX_KPART == 2
+#if !FNX_Q4_35B && !FNX_27B
+__global__ void k_moe_h_jobs(const float* gu, const Job* jobs, const int* njobs, int ffs) {
+    if (blockIdx.x >= *njobs) return;
+    const Job& job = jobs[blockIdx.x];
+    const int nb = ffs / 32, lane = threadIdx.x % 32;
+    for (int q = threadIdx.x / 32; q < job.n * nb; q += blockDim.x / 32) {
+        const int e = job.y[q / nb], b = q % nb;
+        const float* g = gu + (size_t)e * 2 * ffs + b * 32 + lane;
+        const float x = silu_(g[0]) * g[ffs];
+        const float amax = wmax(fabsf(x)), sum = wsum(x), d = amax / 127.f;
+        block_q8_1& h = g_moe_hq[e][b];
+        h.qs[lane] = amax == 0.f ? 0 : (int8_t)roundf(x / d);
+        if (!lane) h.ds = make_half2(__float2half(d), __float2half(sum));
+    }
+}
+
+// Q2_0 already computes one integer dot per 32 values. The original Q4_0 and
+// IQ4_NL unit_dot rounds two half-blocks separately (VDR=2). Match the fast
+// kernel's single scale and, for Q4_0, its single zero-point correction.
+template <GgmlType TA>
+__device__ __forceinline__ float down_dot32(const char* wr, int u, const block_q8_1* y) {
+    if constexpr (TA == T_Q2_0) {
+        return unit_dot<TA, 32>(wr, u, y);
+    } else {
+        using Block = std::conditional_t<TA == T_Q4_0, block_q4_0, block_iq4_nl>;
+        const auto& w = reinterpret_cast<const Block*>(wr)[u];
+        const auto& a = y[u];
+        int dot = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned p = get_int_b2(w.qs, i);
+            int2 v;
+            if constexpr (TA == T_Q4_0) v = make_int2(p & 0x0f0f0f0f, (p >> 4) & 0x0f0f0f0f);
+            else v = get_int_from_table_16(p, kvalues_iq4nl);
+            dot = qd_dp4a(v.x, get_int_b4(a.qs, i), dot);
+            dot = qd_dp4a(v.y, get_int_b4(a.qs, 4+i), dot);
+        }
+        const float scale = __half2float(w.d);
+        if constexpr (TA == T_Q4_0) return scale * (dot * __low2float(a.ds) - 8.f * __high2float(a.ds));
+        else return (scale * __low2float(a.ds)) * dot;
+    }
+}
+
+// A single 320-column row has ten dots. Pack 25 rows per block instead
+// of padding each to 16 lanes. Preserve the fast kernel's XOR 8,4,2,1 tree.
+template <GgmlType TA>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_tree320(MoeW w, const Job* jobs, const int* njobs,
+                                                                const float* gu, float* out) {
+    if (blockIdx.y >= *njobs) return;
+    constexpr int nb = 10, rows = DN_THREADS / nb;
+    const Job& job = jobs[blockIdx.y];
+    __shared__ block_q8_1 hq[nb];
+    __shared__ float part[rows * nb];
+    const int lane = threadIdx.x % 32;
+    const float* g = gu + (size_t)job.y[0] * 640;
+    for (int b = threadIdx.x / 32; b < nb; b += DN_THREADS / 32) {
+        const float x = silu_(g[b * 32 + lane]) * g[320 + b * 32 + lane];
+        const float amax = wmax(fabsf(x)), sum = wsum(x), d = amax / 127.f;
+        hq[b].qs[lane] = amax == 0.f ? 0 : (int8_t)roundf(x / d);
+        if (!lane) hq[b].ds = make_half2(__float2half(d), __float2half(sum));
+    }
+    __syncthreads();
+    const int base = blockIdx.x * rows;
+    const int row = base + threadIdx.x / nb;
+    if (threadIdx.x < rows * nb && row < w.nrows) {
+        const char* wr = moe_expert(w, job.w) + (size_t)row * w.row_a;
+        part[threadIdx.x] = down_dot32<TA>(wr, threadIdx.x % nb, hq);
+    }
+    __syncthreads();
+    if (threadIdx.x < rows && base + threadIdx.x < w.nrows) {
+        const float* p = part + threadIdx.x * nb;
+        const float even = ((p[0] + p[8]) + p[4]) + (p[2] + p[6]);
+        const float odd = ((p[1] + p[9]) + p[5]) + (p[3] + p[7]);
+        out[(size_t)job.out[0] * w.nrows + base + threadIdx.x] = even + odd;
+    }
+}
+#endif
 template <GgmlType TA, bool PRE>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down_fast(MoeW w, const Job* jobs, const int* njobs,
                                                               const float* gu, float* out) {
@@ -461,7 +594,11 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_fast(MoeW w, const Job*
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
 // extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP
+template <GgmlType TA, bool PRE, bool TREE = false>
+#else
 template <GgmlType TA, bool PRE>
+#endif
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const float* __restrict__ gu, float* __restrict__ out) {
     const int ji = blockIdx.y;
@@ -492,6 +629,18 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         }
     }
     __syncthreads();
+#if !FNX_HIP && FNX_KPART == 2 && !FNX_Q4_35B && !FNX_27B
+    if constexpr (TREE) {
+        const int row = blockIdx.x * (DN_THREADS / 16) + threadIdx.x / 16, u = threadIdx.x % 16;
+        const bool valid = row < w.nrows && u < nb;
+        const char* wr = moe_expert(w, jb.w) + (size_t)(valid ? row : 0) * w.row_a;
+        for (int j = 0; j < n; ++j) {
+            const float v = valid ? down_dot32<TA>(wr, u, hq[j]) : 0.f;
+            moe_k_store<16>(v, row < w.nrows, row, jb.out[j], out, w.nrows);
+        }
+        return;
+    }
+#endif
     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
@@ -709,11 +858,20 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
 
 template <GgmlType TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
-                cudaStream_t s, int T) {
+                cudaStream_t s, int T, [[maybe_unused]] bool split = false) {
     if (down) {
         if (!down_shape_ok<TA>(w.ncols))
             throw std::runtime_error("moe_down: shape or type does not fit the units");
         const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
+        auto prepare = [&] {
+#if !FNX_HIP && FNX_KPART == 2 && !FNX_Q4_35B && !FNX_27B
+            if (split) {
+                k_moe_h_jobs<<<njobs_max, 256, 0, s>>>((const float*)in, jobs, njobs, w.ncols);
+                return;
+            }
+#endif
+            k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*)in, w.ncols, njobs_max);
+        };
 #if !FNX_HIP && FNX_KPART == 2
         if constexpr (TA == T_Q2_0 || TA == T_Q4_0 || TA == T_IQ4_NL) {
             // The Flash-Next 320-column measurements favor the legacy path at T=1.
@@ -722,20 +880,39 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
                 const dim3 grid((w.nrows + 15) / 16, njobs_max);
                 const size_t shared = T * (w.ncols / DN_U) * sizeof(block_q8_1);
                 if (T >= 2) {
-                    k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+                    prepare();
                     k_moe_down_fast<TA, true><<<grid, DN_THREADS, shared, s>>>(w, jobs, njobs, (const float*)in, out);
                 } else {
                     k_moe_down_fast<TA, false><<<grid, DN_THREADS, shared, s>>>(w, jobs, njobs, (const float*)in, out);
                 }
                 return;
             }
+#if !FNX_Q4_35B && !FNX_27B
+            static const bool tree = env_int("FNX_MOE_DOWN_TREE_REDUCE", 1) != 0;
+            if (tree && w.ncols / DN_U <= 16) {
+                if (T == 1 && w.ncols == 320) {
+                    constexpr int rows = DN_THREADS / 10;
+                    const dim3 grid((w.nrows + rows - 1) / rows, njobs_max);
+                    k_moe_down_tree320<TA><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*)in, out);
+                    return;
+                }
+                const dim3 grid((w.nrows + 15) / 16, njobs_max);
+                if (T > 8) {
+                    prepare();
+                    k_moe_down<TA, true, true><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*)in, out);
+                } else {
+                    k_moe_down<TA, false, true><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*)in, out);
+                }
+                return;
+            }
+#endif
         }
 #endif
         const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
         const size_t smem = sizeof(float) * T * DN_THREADS;
         if (T > 8) {
             if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
-            k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+            prepare();
             k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         } else {
             k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
@@ -761,8 +938,14 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
 void moe_split_plan(const ExpertCache& ec, int layer, int* list, const Job* gu, const Job* dn, const int* njobs,
                     int pairs, int* scratch, bool cpu, bool automatic, bool overlap, bool protect,
                     const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats, cudaStream_t st) {
-    k_moe_split_plan<<<1, 32, 0, st>>>(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap,
-                                       protect, lanes, first, row_pos, stats);
+#if !FNX_Q4_35B && !FNX_27B
+    static const bool probation = env_flag("FNX_DRAFT_PROBATION");
+#endif
+    k_moe_split_plan<<<1, 32, 0, st>>>(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap, protect,
+#if !FNX_Q4_35B && !FNX_27B
+                                       probation && pairs > TOPK,
+#endif
+                                       lanes, first, row_pos, stats);
     ck_launch("moe_split_plan");
 }
 void moe_split_copy(const ExpertCache& ec, int layer, const int* list, int pairs, cudaStream_t st) {

@@ -19,6 +19,9 @@
 #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
 #define FNX_ATT_MERGE_KERNELS
 #include "kernels.hpp"
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+#include "moe_down_k.hpp"
+#endif
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
 
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
@@ -429,6 +432,17 @@ __global__ void k_combine(const float* part, const float* topw, const float* sh,
 __global__ void k_gdn_conv(const float* x, float* hist, const float* w, float* out, int ch, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP
+    float a = hist[c], b = hist[ch + c], d = hist[2 * ch + c];
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    for (int t = 0; t < T; ++t) {
+        const size_t i = (size_t)t * ch + c;
+        const float cur = x[i];
+        out[i] = silu_(w0 * a + w1 * b + w2 * d + w3 * cur);
+        a = b; b = d; d = cur;
+    }
+    hist[c] = a; hist[ch + c] = b; hist[2 * ch + c] = d;
+#else
     float win[3 + MAXT];
     for (int i = 0; i < 3; ++i) win[i] = hist[i * ch + c];
     for (int t = 0; t < T; ++t) win[3 + t] = x[(size_t) t * ch + c];
@@ -436,7 +450,24 @@ __global__ void k_gdn_conv(const float* x, float* hist, const float* w, float* o
     for (int t = 0; t < T; ++t)
         out[(size_t) t * ch + c] = silu_(w0 * win[t] + w1 * win[t + 1] + w2 * win[t + 2] + w3 * win[t + 3]);
     for (int i = 0; i < 3; ++i) hist[i * ch + c] = win[T + i];
+#endif
 }
+
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP && (FNX_KPART == 0 || defined(FNX_DOWN_GOLDEN))
+// Ablation oracle: the original indexed window, transposed into shared
+// memory so that even the reference path needs no per-thread stack.
+__global__ void k_gdn_conv_indexed(const float* x, float* hist, const float* w, float* out, int ch, int T) {
+    __shared__ float win[3 + MAXT][256];
+    const int lane = threadIdx.x, c = blockIdx.x * 256 + lane;
+    if (c >= ch) return;
+    for (int i = 0; i < 3; ++i) win[i][lane] = hist[i * ch + c];
+    for (int t = 0; t < T; ++t) win[3+t][lane] = x[(size_t)t * ch + c];
+    for (int t = 0; t < T; ++t)
+        out[(size_t)t * ch + c] = silu_(w[4*c] * win[t][lane] + w[4*c+1] * win[t+1][lane] +
+                                        w[4*c+2] * win[t+2][lane] + w[4*c+3] * win[t+3][lane]);
+    for (int i = 0; i < 3; ++i) hist[i * ch + c] = win[T+i][lane];
+}
+#endif
 
 // L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
 __global__ void k_gdn_qk_norm(float* conv, int nk, int ch, float eps) {
@@ -815,6 +846,26 @@ __global__ void __launch_bounds__(1024) k_ple_gate(float* R, const float* key, c
 __global__ void k_ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= D) return;
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP
+    float a = hist[ch], b = hist[D + ch], c = hist[2*D + ch];
+    float d = hist[3*D + ch], e = hist[4*D + ch], f = hist[5*D + ch];
+    float g = hist[6*D + ch], h = hist[7*D + ch], i = hist[8*D + ch];
+    for (int t = 0; t < T; ++t) {
+        const size_t row = (size_t)t * D + ch;
+        const float cur = normd[row]; // capture before updating R, including normd == R
+        float s = 0.f;
+        s += w[4*ch] * a;
+        s += w[4*ch + 1] * d;
+        s += w[4*ch + 2] * g;
+        s += w[4*ch + 3] * cur;
+        R[row] += gated[row] + silu_(s);
+        a = b; b = c; c = d; d = e; e = f; f = g; g = h; h = i; i = cur;
+        float* dst = (t + 1 == T ? hist : hsnap + (size_t)t * 9 * D) + ch;
+        dst[0] = a; dst[D] = b; dst[2*D] = c;
+        dst[3*D] = d; dst[4*D] = e; dst[5*D] = f;
+        dst[6*D] = g; dst[7*D] = h; dst[8*D] = i;
+    }
+#else
     constexpr int H = 9, DIL = 3;
     float pad[H + MAXT];
     for (int i = 0; i < H; ++i) pad[i] = hist[i * D + ch];
@@ -827,7 +878,27 @@ __global__ void k_ple_conv(float* R, const float* gated, const float* normd, con
     for (int i = 0; i < H; ++i) hist[i * D + ch] = pad[T + i];
     for (int n = 1; n < T; ++n)
         for (int i = 0; i < H; ++i) hsnap[((size_t) (n - 1) * H + i) * D + ch] = pad[n + i];
+#endif
 }
+
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP && (FNX_KPART == 0 || defined(FNX_DOWN_GOLDEN))
+__global__ void k_ple_conv_indexed(float* R, const float* gated, const float* normd, const float* w,
+                                   float* hist, float* hsnap, int T) {
+    __shared__ float pad[9 + MAXT][256];
+    const int lane = threadIdx.x, ch = blockIdx.x * 256 + lane;
+    if (ch >= D) return;
+    for (int i = 0; i < 9; ++i) pad[i][lane] = hist[i * D + ch];
+    for (int t = 0; t < T; ++t) pad[9+t][lane] = normd[(size_t)t * D + ch];
+    for (int t = 0; t < T; ++t) {
+        float s = 0.f;
+        for (int k = 0; k < 4; ++k) s += w[ch * 4 + k] * pad[t + 3*k][lane];
+        R[(size_t)t * D + ch] += gated[(size_t)t * D + ch] + silu_(s);
+    }
+    for (int i = 0; i < 9; ++i) hist[i * D + ch] = pad[T+i][lane];
+    for (int n = 1; n < T; ++n)
+        for (int i = 0; i < 9; ++i) hsnap[((size_t)(n-1) * 9 + i) * D + ch] = pad[n+i][lane];
+}
+#endif
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
 constexpr int RCH = N / NCARD + 1;     // words per slot row (more than a chunk's pairs)
@@ -980,6 +1051,73 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
         x[2 * e + 1] = sum.y;
     }
 }
+
+#if FNX_HOSTRING && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+// Each warp publishes two coalesced stripes before polling either. All
+// stripes (even the final partial tile) contain whole warps. Keep ready
+// words in registers and retry only outstanding reads of pinned memory.
+__global__ void k_ring_host_tile(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    static_assert(NP % 32 == 0);
+    const unsigned tag = *tagp * 256u + (unsigned)call + 1u;
+    const int stride = gridDim.x * blockDim.x, off = (tag & 1) * MAXT * NP;
+    constexpr unsigned mask = 0xffffffffu;
+    auto* mine = (volatile unsigned long long*)r.in + off;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < T * NP; e += 2 * stride) {
+        if (__any_sync(mask, *(volatile const unsigned*)r.err & 1u)) return;
+        const bool second = e + stride < T * NP;
+        float2 own[2], sum[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (i && !second) continue;
+            const int j = e + i * stride;
+            const float2 v = ring_x2(x, m, T, j / NP, j % NP);
+            if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);
+            const __half2 h = __floats2half2_rn(v.x, v.y);
+            mine[j] = (unsigned long long)*reinterpret_cast<const unsigned*>(&h) | ((unsigned long long)tag << 32);
+            own[i] = __half22float2(h);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int src = 0; src < NCARD; ++src) {
+            unsigned long long word[2] = {};
+            if (src != r.card) {
+                const auto* p = (const volatile unsigned long long*)r.peer_in[src] + off + e;
+                const long long start = clock64();
+                unsigned pending = second ? 3u : 1u;
+                for (;;) {
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        if (pending & (1u << i)) {
+                            word[i] = p[i * stride];
+                            if ((unsigned)(word[i] >> 32) == tag) pending &= ~(1u << i);
+                        }
+                    }
+                    if (!__any_sync(mask, pending)) break;
+                    if (__any_sync(mask, clock64() - start > 4000000000LL || (*(volatile const unsigned*)r.err & 1u))) {
+                        if (!(threadIdx.x & 31)) atomicOr(r.err, 1u);
+                        return;
+                    }
+                    __nanosleep(64);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                if (i && !second) continue;
+                const unsigned lo = (unsigned)word[i];
+                const float2 v = src == r.card ? own[i] : __half22float2(*reinterpret_cast<const __half2*>(&lo));
+                sum[i] = src ? add2(sum[i], v) : v;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (i && !second) continue;
+            const int j = e + i * stride;
+            x[2*j] = sum[i].x;
+            x[2*j+1] = sum[i].y;
+        }
+    }
+}
+#endif
 
 // The window sum in ONE hop with the words PUSHED into the other cards' device memory (FNX_PEER, AMD): every card stores its tagged word of each (row, pair) into
 // slot [source = this card] of every other card's mailbox (a posted remote store, 27 GB/s, no cache to go stale), then reads its own mailbox (local memory) for the
@@ -1242,6 +1380,9 @@ constexpr int HC_MAXDEV = 64;
 struct HcGrid {
     int blocks = 0;
     int split_rows = -1;  // legacy when negative
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    int policy = 0;
+#endif
 };
 HcGrid hc_grid_[HC_MAXDEV];
 
@@ -1287,7 +1428,17 @@ int hc_prepare(float* scratch, int cap) {
     if (sms <= 0) throw std::runtime_error("hc_prepare: card " + std::to_string(dev) + " reports " + std::to_string(sms) + " SMs");
     if (cap < 0 || cap > H_BLOCKS) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(H_BLOCKS) + " (0: none), got " + std::to_string(cap));
     // An explicit short-grid cap exercises the legacy walk in kbench.
-    const int split_rows = cap && cap < H_BLOCKS ? -1 : hc_split_rows();
+    int split_rows = cap && cap < H_BLOCKS ? -1 : hc_split_rows();
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    static const int policy = [] {
+        const auto v = env_int("FNX_HC_POLICY75", 0);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_HC_POLICY75 expects 0, 1 or 2");
+        return (int)v;
+    }();
+    // The split launch always has H_BLOCKS blocks, even on 68 SMs. Its
+    // geometry must never propagate to k_hc's resident grid or counter.
+    if (policy) split_rows = -1;
+#endif
     int blocks = split_rows >= 0 ? H_BLOCKS : std::min(sms, cap ? cap : H_BLOCKS);
 #if FNX_HIP
     // FNX_HC_GRID=n (screen): n blocks of the read resident at once instead of one per multiprocessor. An R9700 reports 32 (one per WGP of two CUs), so the 80 blocks of work
@@ -1299,6 +1450,9 @@ int hc_prepare(float* scratch, int cap) {
     const cudaError_t z = cudaMemcpy(scratch + hc_scratch_floats(MAXT) - 1, &zero, sizeof zero, cudaMemcpyHostToDevice);
     if (z != cudaSuccess) throw std::runtime_error(std::string("hc_prepare: the barrier counter: ") + cudaGetErrorString(z));
     hc_grid_[dev] = {blocks, split_rows};
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    if (!cap || cap == H_BLOCKS) hc_grid_[dev].policy = policy;
+#endif
     return blocks;
 }
 
@@ -1317,8 +1471,14 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     if (q8) twin_of(q8, N, a.tq, a.td);
     cudaStream_t s = (cudaStream_t) st;
     const auto config = hc_config();
-    const bool split = config.split_rows >= 0;
-    const bool one = T <= (split ? config.split_rows : hc1_rows());
+    bool split = config.split_rows >= 0;
+    bool one = T <= (split ? config.split_rows : hc1_rows());
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    if (config.policy) {
+        split = T == 1 && config.policy == 1;
+        one = T <= 4;
+    }
+#endif
     const int grid = config.blocks;
     switch (T) {
         case 1: hc_launch<1>(a, s, one, grid, split); break;
@@ -1415,6 +1575,12 @@ void moe_combine(const float* part, const float* topw, const float* sh, const fl
 }
 
 void gdn_conv(const float* qkv, float* hist, const float* w, float* out, int ch, int T, void* st) {
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP
+    static const bool slide = env_int("FNX_GDN_CONV_SLIDE", 0) != 0;
+    if (!slide)
+        k_gdn_conv_indexed<<<(ch + 255) / 256, 256, 0, (cudaStream_t)st>>>(qkv, hist, w, out, ch, T);
+    else
+#endif
     k_gdn_conv<<<(ch + 255) / 256, 256, 0, (cudaStream_t) st>>>(qkv, hist, w, out, ch, T);
     ck_launch("gdn_conv");
 }
@@ -1718,6 +1884,12 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
     float* gated = scratch;   // gated, then normalized rows
     float* normd = scratch + (size_t) T * D;
     k_ple_gate<><<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP
+    static const bool slide = env_int("FNX_PLE_CONV_SLIDE", 0) != 0;
+    if (!slide)
+        k_ple_conv_indexed<<<(D + 255) / 256, 256, 0, (cudaStream_t)st>>>(R, gated, normd, convw, hist, hsnap, T);
+    else
+#endif
     k_ple_conv<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, T);
     ck_launch("ple_post");
 }
@@ -1875,6 +2047,14 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         return;
     }
     if (r.onehop && T <= MAXT) {
+#if FNX_HOSTRING && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+        static const bool tile = env_int("FNX_HOSTRING_TILE75", NCARD == 2 ? 1 : 0) != 0;
+        if (tile && !r.f32) {
+            k_ring_host_tile<<<grid, 256, 0, (cudaStream_t)st>>>(r, x, T, tag, call, m);
+            ck_launch("ring_sum (host tile)");
+            return;
+        }
+#endif
         k_ring_a2a<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop)");
         return;
@@ -2459,9 +2639,21 @@ size_t gdn_prompt_work_floats(int C, int nv) { return (size_t) ((C + GCH - 1) / 
 
 namespace fnx {
 #if FNX_KPART == 8
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
                   float* sh_out) {
+    router_route_planned(W, x, logits, T, topi, topw, jobs_gu, jobs_dn, njobs, st, ec, layer, list,
+                         sh_gu, sh_rows, sh_y, sh_out, {});
+}
+void router_route_planned(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
+                          int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows,
+                          const void* sh_y, float* sh_out, DecodeCachePlan extra) {
+#else
+void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
+                  int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
+                  float* sh_out) {
+#endif
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2478,7 +2670,14 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+#define FNX_RR(t) do { \
+    if (extra.scratch) k_router_route<t, true><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, *ec, layer, list, su, extra); \
+    else k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, extra); \
+} while (0)
+#else
 #define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su)
+#endif
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;
@@ -2503,12 +2702,17 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 }
 
 #endif
-#if FNX_KPART == 2
+#if FNX_KPART == 2 && !defined(FNX_DOWN_GOLDEN)
 namespace {
 #if !FNX_HIP
 bool try_lowq_gate(int T, const DW& A, const MoeW& w, const Job* jobs, const int* njobs, int cap,
                    const block_q8_1* y, float* out, cudaStream_t stream, const ShexpDown& sd = {}) {
-    if (w.ncols != N || !fast_moe_lowq_enabled(A.type != T_IQ3_XXS || T >= 4)) return false;
+#if !FNX_Q4_35B && !FNX_27B
+    static const bool uniform = env_int("FNX_LOWQ_UNIFORM_T", 1) != 0;
+#else
+    constexpr bool uniform = false;
+#endif
+    if (w.ncols != N || !fast_moe_lowq_enabled(uniform || A.type != T_IQ3_XXS || T >= 4)) return false;
     switch (A.type) {
         case T_Q2_0: gu_k_launch<T_Q2_0>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
         case T_IQ2_XXS: gu_k_launch<T_IQ2_XXS>(T, w, jobs, njobs, cap, y, out, stream, sd); break;
@@ -2695,6 +2899,24 @@ void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs,
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st) {
     moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st);
 }
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+void moe_down_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int pairs, const float* gu, float* part, void* st) {
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const int T = pairs / TOPK;
+    if (T < 1 || T > MAXT || pairs % TOPK) throw std::runtime_error("moe_down_jobs: invalid window");
+#define FNX_SPLIT_DOWN(t) case t: moe_launch<t>(true, w, jobs, njobs, pairs, gu, part, (cudaStream_t)st, T, true); break
+    switch (A.type) {
+        FNX_SPLIT_DOWN(T_Q2_0);
+        FNX_SPLIT_DOWN(T_Q4_0);
+        FNX_SPLIT_DOWN(T_IQ4_NL);
+        FNX_SPLIT_DOWN(T_Q5_1);
+        FNX_SPLIT_DOWN(T_Q8_0);
+        default: throw std::runtime_error("moe_down_jobs: unsupported expert type");
+    }
+#undef FNX_SPLIT_DOWN
+    ck_launch("moe_down_jobs");
+}
+#endif
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
     int8_t* tq;
     float* td;

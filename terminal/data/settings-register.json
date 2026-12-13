@@ -72125,12 +72125,120 @@
    "name": "FNX_GPU_COLD_OVERLAP",
    "kind": "env",
    "family": "omnitp",
+   "status": "default",
+   "default": "auto",
+   "values": "0 / 1 / auto",
+   "note": "Flash-Next 双卡。用第二条 CUDA 流搬运和计算缺失专家。0 关闭，1 开启，auto 仅在专家驻留不足 55%、4～8 行且不处于 MTP 验证时开启。仅 SM75 双卡默认 auto，其他配置默认 0。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_GPU_COLD_OVERLAP\""
+   }
+  },
+  {
+   "name": "FNX_GDN_CONV_SLIDE",
+   "kind": "env",
+   "family": "omnitp",
    "status": "opt-in",
    "default": "0",
    "values": "0 / 1",
-   "note": "在第二条 CUDA 流上搬运和计算缺失专家，与驻留专家计算重叠。",
+   "note": "Flash-Next 双卡。GDN 卷积使用滑动窗口。",
    "where": {
-    "engine/src/split/src/engine.cu": "\"FNX_GPU_COLD_OVERLAP\""
+    "engine/src/split/src/kernels.cu": "\"FNX_GDN_CONV_SLIDE\""
+   }
+  },
+  {
+   "name": "FNX_PLE_CONV_SLIDE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。PLE 卷积使用滑动窗口。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_PLE_CONV_SLIDE\""
+   }
+  },
+  {
+   "name": "FNX_MOE_DOWN_TREE_REDUCE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。Q2_0、Q4_0、IQ4_NL 专家下投影统一采用树形归约，减少不同验证长度间的舍入差异。",
+   "where": {
+    "engine/src/split/src/moe.cuh": "\"FNX_MOE_DOWN_TREE_REDUCE\""
+   }
+  },
+  {
+   "name": "FNX_LOWQ_UNIFORM_T",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。统一 IQ3_XXS 单行解码和多行验证的计算分组。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_LOWQ_UNIFORM_T\""
+   }
+  },
+  {
+   "name": "FNX_GPU_SPLIT_DOWN",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。双流模式下将专家下投影也分到两条流执行。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_GPU_SPLIT_DOWN\""
+   }
+  },
+  {
+   "name": "FNX_DRAFT_PROBATION",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。仅草稿行命中的新专家以试用状态进入缓存，淘汰时优先回收。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_DRAFT_PROBATION\""
+   }
+  },
+  {
+   "name": "FNX_HC_POLICY75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1 / 2",
+   "note": "Flash-Next 双卡。SM75 上选择 HC 分窗策略。0 沿用原策略，1 仅单行拆分，2 不拆分。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_HC_POLICY75\""
+   }
+  },
+  {
+   "name": "FNX_HOSTRING_TILE75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。SM75 双卡合并 HostRing 半精度消息。其他配置默认关闭。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_HOSTRING_TILE75\""
+   }
+  },
+  {
+   "name": "FNX_ROUTE_SHARED75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 双卡。SM75 上将显式缓存计划或统计合入低比特共享专家路由。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_ROUTE_SHARED75\""
    }
   }
  ]

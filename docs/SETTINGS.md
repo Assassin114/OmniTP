@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（59）
+## OmniTP 模型加载、预填充、解码与显存设置（68）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -824,5 +824,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_CPU_COLD_SPIN` | `0` | 0 / 1 | 冷专家线程休眠前自旋等待约 200 微秒。 |
 | `FNX_CPU_COLD_AVX2` | `1` | 0 / 1 | 处理器支持时使用 AVX2 冷专家内核。 |
 | `FNX_DRAFT_NO_EVICT` | `0` | 0 / 1 | 验证时仅草稿行需要的缺失专家不挤占缓存。 |
-| `FNX_GPU_COLD_OVERLAP` | `0` | 0 / 1 | 在第二条 CUDA 流上搬运和计算缺失专家，与驻留专家计算重叠。 |
+| `FNX_GPU_COLD_OVERLAP` | `auto` | 0 / 1 / auto | Flash-Next 双卡。用第二条 CUDA 流搬运和计算缺失专家。0 关闭，1 开启，auto 仅在专家驻留不足 55%、4～8 行且不处于 MTP 验证时开启。仅 SM75 双卡默认 auto，其他配置默认 0。 |
+| `FNX_GDN_CONV_SLIDE` | `0` | 0 / 1 | Flash-Next 双卡。GDN 卷积使用滑动窗口。 |
+| `FNX_PLE_CONV_SLIDE` | `0` | 0 / 1 | Flash-Next 双卡。PLE 卷积使用滑动窗口。 |
+| `FNX_MOE_DOWN_TREE_REDUCE` | `1` | 0 / 1 | Flash-Next 双卡。Q2_0、Q4_0、IQ4_NL 专家下投影统一采用树形归约，减少不同验证长度间的舍入差异。 |
+| `FNX_LOWQ_UNIFORM_T` | `1` | 0 / 1 | Flash-Next 双卡。统一 IQ3_XXS 单行解码和多行验证的计算分组。 |
+| `FNX_GPU_SPLIT_DOWN` | `1` | 0 / 1 | Flash-Next 双卡。双流模式下将专家下投影也分到两条流执行。 |
+| `FNX_DRAFT_PROBATION` | `0` | 0 / 1 | Flash-Next 双卡。仅草稿行命中的新专家以试用状态进入缓存，淘汰时优先回收。 |
+| `FNX_HC_POLICY75` | `0` | 0 / 1 / 2 | Flash-Next 双卡。SM75 上选择 HC 分窗策略。0 沿用原策略，1 仅单行拆分，2 不拆分。 |
+| `FNX_HOSTRING_TILE75` | `1` | 0 / 1 | Flash-Next 双卡。SM75 双卡合并 HostRing 半精度消息。其他配置默认关闭。 |
+| `FNX_ROUTE_SHARED75` | `0` | 0 / 1 | Flash-Next 双卡。SM75 上将显式缓存计划或统计合入低比特共享专家路由。 |
 

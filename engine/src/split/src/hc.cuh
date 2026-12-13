@@ -579,6 +579,8 @@ __global__ void __launch_bounds__(H_UP_THREADS, 2) k_hc_reduce_up_s(HcArgs a) {
 }
 
 template <int T> void hc_launch_split(const HcArgs& a, cudaStream_t st, bool local) {
+    // Independent launches provide the ordering here. Never use a.bar:
+    // it belongs to the resident (possibly shorter) fused grid only.
     k_hc_down_s<T><<<H_BLOCKS, H_DOWN_THREADS, 0, st>>>(a);
     if (local) k_hc_reduce_up_s<T, true><<<H_BLOCKS, H_UP_THREADS, 0, st>>>(a);
     else {

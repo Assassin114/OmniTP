@@ -104,6 +104,18 @@ __global__ void k_moe_h_k(const float* gu, int ffs, int pairs) {
     quantize_h_k(gu + (size_t) e * 2 * ffs + b * 32, ffs, threadIdx.x % 32, g_moe_hq_k[e][b]);
 }
 
+#if !FNX_Q4_35B && !FNX_27B
+__global__ void k_moe_h_k_jobs(const float* gu, const Job* jobs, const int* njobs, int ffs) {
+    if (blockIdx.x >= *njobs) return;
+    const Job& job = jobs[blockIdx.x];
+    const int nb = ffs / 32;
+    for (int q = threadIdx.x / 32; q < job.n * nb; q += blockDim.x / 32) {
+        const int e = job.y[q / nb], b = q % nb;
+        quantize_h_k(gu + (size_t)e * 2 * ffs + b * 32, ffs, threadIdx.x % 32, g_moe_hq_k[e][b]);
+    }
+}
+#endif
+
 template <bool PRE, int THREADS>
 __device__ __forceinline__ void prepare_down_hq(const Job& job, const float* gu, int ffs, block_q8_1* hq) {
     const int nb = ffs / 32;
@@ -340,7 +352,12 @@ void launch_down_256(const MoeW& w, const JobT* jobs, const int* njobs, int njob
 
 }  // namespace
 
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+static void down_k_impl(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max,
+                        const float* gu, float* part, void* st, bool split) {
+#else
 void moe_down_k(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st) {
+#endif
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     cudaStream_t s = (cudaStream_t) st;
 #if !FNX_HIP
@@ -349,7 +366,12 @@ void moe_down_k(const DW& A, size_t sa, const Job* jobs, const int* njobs, int n
         throw std::runtime_error("moe_down_k: invalid window or expert layout");
     if (T >= 2) {
         const int warps = DNK_DECODE_THREADS / 32, groups = njobs_max * (A.n_in / 32);
-        k_moe_h_k<<<(groups + warps - 1) / warps, DNK_DECODE_THREADS, 0, s>>>(gu, A.n_in, njobs_max);
+#if !FNX_Q4_35B && !FNX_27B
+        if (split)
+            k_moe_h_k_jobs<<<njobs_max, DNK_DECODE_THREADS, 0, s>>>(gu, jobs, njobs, A.n_in);
+        else
+#endif
+            k_moe_h_k<<<(groups + warps - 1) / warps, DNK_DECODE_THREADS, 0, s>>>(gu, A.n_in, njobs_max);
     }
 #endif
     switch (A.type) {
@@ -366,6 +388,15 @@ void moe_down_k(const DW& A, size_t sa, const Job* jobs, const int* njobs, int n
     }
     ck_launch_k("moe_down_k");
 }
+
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+void moe_down_k(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st) {
+    down_k_impl(A, sa, jobs, njobs, njobs_max, gu, part, st, false);
+}
+void moe_down_k_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int pairs, const float* gu, float* part, void* st) {
+    down_k_impl(A, sa, jobs, njobs, pairs, gu, part, st, true);
+}
+#endif
 
 void moe_down_big_k(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st) {
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};

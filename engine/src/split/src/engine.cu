@@ -1389,13 +1389,26 @@ namespace {
 void layer_hc(const HcPeer& peer, int call, float* R, const float* bo, const float* prev, const float* norm,
               const Q8S& down, const Q8S& up, const uint16_t* wi, float eps, float* mixed, float* inj,
               float* scratch, unsigned* err, int T, void* st, void* q8) {
-    if (hc_tp2_window(peer, call, T))
+    bool tp2 = hc_tp2_window(peer, call, T);
+#if !FNX_HIP && !FNX_HOSTRING && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && FNX_NCARD == 2
+    // Packed shards require TP2 at all widths. Replicas can stay local
+    // below 12, and respect any higher explicit TP2 threshold.
+    static const bool policy = env_flag("FNX_HC_POLICY75");
+    if (policy && peer.wide_min_t && T < 12) tp2 = false;
+#endif
+    if (tp2)
         hc_read_tp2(peer, call, R, bo, prev, norm, down, up, wi, eps, mixed, inj, scratch, err, T, st, q8);
     else
         hc_read(R, bo, prev, norm, down, up, wi, eps, mixed, inj, scratch, err, T, st, q8);
 }
 }
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+    // step() passes null for independent target rows. Both verify paths
+    // pass b.ctl, while the MTP layer has its own control buffer.
+    const bool target_batch = !ctl;
+    if (target_batch) ctl = b.ctl;
+#endif
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     layer_hc(b.hc_peer, R == b.R ? call : -1, R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
@@ -1415,7 +1428,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
-    bool cold = false, automatic = false, protect = false, overlap = false;
+    bool cold = false, automatic = false, protect = false, overlap = false, probation = false;
 #if FNX_CPU_COLD_BUILD
     cold = live && b.cold && b.cold->active() && T <= b.cold_max_t && !b.ec_stats && !b.probe_cnt &&
            cold_type_supported(L.gu_e.type) && cold_type_supported(L.down_e.type);
@@ -1424,8 +1437,31 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
 #endif
 #if !FNX_HIP
     static const bool no_evict = env_flag("FNX_DRAFT_NO_EVICT");
-    static const bool gpu_overlap = env_flag("FNX_GPU_COLD_OVERLAP");
     const bool may_miss = live && (w.ec.n_slots < NL * NEXP || arena_cap_);
+#if !FNX_Q4_35B && !FNX_27B
+    static const int mode = [] {
+        const char* v = std::getenv("FNX_GPU_COLD_OVERLAP");
+        if (!v) return FNX_ARCH == 75 && NCARD == 2 ? 2 : 0;
+        if (!std::strcmp(v, "0")) return 0;
+        if (!std::strcmp(v, "1")) return 1;
+        if (!std::strcmp(v, "auto")) return 2;
+        throw std::runtime_error("FNX_GPU_COLD_OVERLAP expects 0, 1 or auto");
+    }();
+    static const bool trial = env_flag("FNX_DRAFT_PROBATION");
+    probation = may_miss && trial && !no_evict && !target_batch && T > 1 && (!cold || automatic);
+    bool gpu_overlap = mode == 1;
+    if (mode == 2 && may_miss) {
+        // Graph topology is fixed at capture. Count currently lent slots,
+        // without synchronizing or reading a device counter on the host.
+        const int lent = arena_cap_ ? arena_slots_for(b.ring.card, arena_w_) : 0;
+        gpu_overlap = gpu_overlap_auto(w.ec.n_slots - lent, NL * NEXP, T, mtp_ && !target_batch);
+    }
+#else
+    static const bool gpu_overlap = [] {
+        const char* v = std::getenv("FNX_GPU_COLD_OVERLAP");
+        return v && std::strcmp(v, "auto") && env_flag("FNX_GPU_COLD_OVERLAP");
+    }();
+#endif
     protect = may_miss && no_evict && T > 1;
     overlap = may_miss && gpu_overlap && (!cold || automatic);
 #endif
@@ -1434,8 +1470,25 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     static_assert(sizeof(float) * N >= 4 * TOPK * sizeof(Job) + 3 * sizeof(int));
     auto* split = reinterpret_cast<int*>(b.bo_a);
     auto* hits = reinterpret_cast<Job*>(split + 3);
-    const bool explicit_plan = automatic || protect || overlap;
+    const bool explicit_plan = automatic || protect || overlap || probation;
     const bool plan_in_router = !explicit_plan && !cold && live && !b.probe_cnt && !b.ec_stats;
+    bool planned = false;
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    static const bool route_shared = env_flag("FNX_ROUTE_SHARED75");
+    const auto gt = L.gu_e.type;
+    const bool lowq = gt == T_Q2_0 || gt == T_IQ2_XXS || gt == T_IQ2_XS || gt == T_IQ2_S ||
+                      gt == T_IQ3_XXS || gt == T_IQ3_S || gt == T_Q4_0 || gt == T_IQ4_NL || gt == T_IQ4_XS;
+    // Ordinary low-bit jobs already fuse both shared projections. Also
+    // let the router do the formerly separate stats/split/admission plan.
+    planned = route_shared && lowq && sh_in && live && !cold && !b.probe_cnt && (explicit_plan || b.ec_stats);
+    if (planned) {
+        const bool batched = unsigned(h_.ctl[1]) != tag_ || h_.ctl[0] != pos_;
+        const DecodeCachePlan plan{split, overlap, protect, probation, batched ? b.lane_rows[T] : nullptr,
+                                   b.seg_row0[T], b.row_pos, b.ec_stats};
+        router_route_planned(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st,
+                             &w.ec, lyr, b.cache_list, &L.sh_gu.s, 2 * ffs, b.xq, b.sh_gu, plan);
+    } else
+#endif
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
     if (const int l = lyr; l >= 0 && l < NL) {
@@ -1451,10 +1504,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             }
         }
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (b.ec_stats && !explicit_plan)
+        if (b.ec_stats && !explicit_plan && !planned)
             moe_cache_count(l, w.ec, live ? b.cache_list : nullptr, b.st, b.jobs_gu, b.njobs, b.ec_stats);
 #if !FNX_HIP
-        if (explicit_plan) {
+        if (explicit_plan && !planned) {
             // take_tags advances tag_ in verify. Batched windows use a separate
             // ring_tag, and their lane table distinguishes step from verify_rows.
             const bool batched = unsigned(h_.ctl[1]) != tag_ || h_.ctl[0] != pos_;
@@ -1487,14 +1540,25 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         FNX_Q4_35B && FNX_ARCH == 75 && NCARD == 2 && T <= 12 && max_ctx_ >= 512 * 1024 &&
         (lanes_.size() == 1 || (b.ring.peer && !mtp_ && !df2_on()));
     auto down = [&](const Job* jobs, const int* count, cudaStream_t st) {
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+        if (jobs != b.jobs_dn && T > 1) {
+            const auto launch = is_down_256(L.down_e.type) ? moe_down_k_jobs : moe_down_jobs;
+            launch(L.down_e, L.down_e_stride, jobs, count, P, b.gu, b.part, st);
+            return;
+        }
+#endif
         if (is_down_256(L.down_e.type)) moe_down_k(L.down_e, L.down_e_stride, jobs, count, P, b.gu, b.part, st);
         else moe_down(L.down_e, L.down_e_stride, jobs, count, P, b.gu, b.part, st);
     };
-    // Some down kernels prequantize *every* pair into one device-global
-    // scratch buffer. Join after gate/up for those shapes and run down once.
+    // Split jobs have disjoint pair indices. Only the unsplit launch may
+    // prequantize the entire window into device-global scratch.
     const auto dt = L.down_e.type;
-    const bool split_down = overlap && (T == 1 || (T <= 8 && !is_down_256(dt) &&
-                             dt != T_Q2_0 && dt != T_Q4_0 && dt != T_IQ4_NL));
+    bool split_down = overlap && (T == 1 || (T <= 8 && !is_down_256(dt) &&
+                            dt != T_Q2_0 && dt != T_Q4_0 && dt != T_IQ4_NL));
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+    static const bool split_all = env_int("FNX_GPU_SPLIT_DOWN", 1) != 0;
+    if (overlap && split_all && T <= MAXT) split_down = true;
+#endif
 #if !FNX_HIP
     if (overlap) {
         ck(cudaEventRecord(b.fork, b.st), "cold fork");
@@ -1662,7 +1726,13 @@ void Engine::enqueue_batch(const std::vector<int>& lanes, bool par_select) {
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) {
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+            ffn_half(T, call, b, w, w.L[l], b.R, nullptr);
+#else
+            ffn_half(T, call, b, w, w.L[l], b.R, b.ctl);
+#endif
+        });
         df2_tap_window(l, T);
         ++call;
     }

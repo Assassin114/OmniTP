@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "kernels.hpp"
+#include "env.hpp"
 #include "cpu_cold_moe.hpp"
 #include "moe_down_k.hpp"
 #include "qdot.cuh"
@@ -397,7 +398,11 @@ void fnx_case(std::mt19937& rng, const char* name, bool micro) {
             }
         }
     }
-    for (int T : {1, 4, 8, 16}) {
+    const bool invariant = DOWN ? env_int("FNX_MOE_DOWN_TREE_REDUCE", 1) != 0 :
+                                   type == T_IQ3_XXS && env_int("FNX_LOWQ_UNIFORM_T", 1) != 0;
+    std::vector<float> previous(MAXT * rows);
+    for (int T = 1; T <= MAXT; ++T) {
+        if ((micro || !invariant) && T != 1 && T != 4 && T != 8 && T != 16) continue;
         std::vector<Job> batch(banks*experts);
         for (int e = 0; e < banks*experts; ++e) {
             auto& j = batch[e];
@@ -436,6 +441,17 @@ void fnx_case(std::mt19937& rng, const char* name, bool micro) {
             const auto values = out.get();
             float maximum = 0;
             for (int t = 0; t < T; ++t) {
+                if (invariant) {
+                    // Job rows are reversed. Compare the same input token at
+                    // every width, including the T=3 -> 4 dispatch boundary.
+                    const int input = T - 1 - t;
+                    auto* saved = previous.data() + input * rows;
+                    const auto* current = values.data() + t * TOPK * rows;
+                    if (input < T - 1 && std::memcmp(current, saved, rows * sizeof(float)))
+                        throw std::runtime_error(std::string(name) + " window mismatch T=" +
+                                                 std::to_string(T) + " token=" + std::to_string(input));
+                    std::copy_n(current, rows, saved);
+                }
                 for (int r = 0; r < rows; ++r) {
                     const float error = std::abs(values[t*TOPK*rows+r] - reference[(T-1-t)*rows+r]);
                     if (!(error < 2e-5f)) throw std::runtime_error(std::string(name) + " CPU decode error " +
@@ -448,6 +464,54 @@ void fnx_case(std::mt19937& rng, const char* name, bool micro) {
     }
 }
 
+#if !FNX_Q4_35B && !FNX_27B
+template<class Block, GgmlType type, int cols>
+void split_down_case(std::mt19937& rng) {
+    constexpr int rows = 137, blocks = cols / qtraits<type>::qk;
+    const size_t stride = rows * blocks * sizeof(Block);
+    Device<Block> packed(weights<Block>(TOPK * rows * blocks, rng));
+    const DW w{packed.ptr, type, cols, rows, blocks * sizeof(Block)};
+    const auto single = is_down_256(type) ? moe_down_k : moe_down;
+    const auto split = is_down_256(type) ? moe_down_k_jobs : moe_down_jobs;
+    const auto values = samples(MAXT * TOPK * 2 * cols, rng);
+    auto hot = values, cold = values;
+    // A full-window prepass on either stream poisons the other stream's rows.
+    for (int e = 0; e < MAXT * TOPK; ++e)
+        std::fill_n((e % TOPK < 3 ? cold : hot).data() + e * 2 * cols, 2 * cols, 0.f);
+    Device<float> all(values), a(hot), b(cold);
+    Device<int> counts(std::vector<int>{TOPK, 3, TOPK - 3});
+    Device<Job> jobs(TOPK);
+    cudaStream_t stream[2]{};
+    for (auto& s : stream) check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    for (int T : {1, 2, 3, 4, 7, 8, 9, 16}) {
+        const int pairs = T * TOPK;
+        Device<float> ref(pairs * rows), result(pairs * rows);
+        std::vector<Job> h(TOPK);
+        for (int j = 0; j < TOPK; ++j) {
+            h[j].w = j;
+            h[j].n = T;
+            for (int i = 0; i < T; ++i) h[j].y[i] = h[j].out[i] = (T - 1 - i) * TOPK + j;
+        }
+        jobs.put(h);
+        single(w, stride, jobs.ptr, counts.ptr, pairs, all.ptr, ref.ptr, nullptr);
+        const auto expected = ref.get();
+        for (int pass = 0; pass < 4; ++pass) {
+            check(cudaMemset(result.ptr, 0xff, expected.size() * sizeof(float)));
+            check(cudaStreamSynchronize(nullptr));
+            for (int i = 0; i < 2; ++i) {
+                const int side = i ^ (pass & 1);
+                split(w, stride, jobs.ptr + 3 * side, counts.ptr + 1 + side, pairs,
+                      side ? b.ptr : a.ptr, result.ptr, stream[side]);
+            }
+            for (auto s : stream) check(cudaStreamSynchronize(s));
+            if (std::memcmp(result.get().data(), expected.data(), expected.size() * sizeof(float)))
+                throw std::runtime_error("split down mismatch type=" + std::to_string(type) + " T=" + std::to_string(T));
+        }
+    }
+    for (auto s : stream) check(cudaStreamDestroy(s));
+}
+#endif
+
 void fnx_cases(std::mt19937& rng, bool micro) {
     fnx_case<block_q2_0, T_Q2_0, false>(rng, "Q2_0", micro);
     fnx_case<block_iq2_xs, T_IQ2_XS, false>(rng, "IQ2_XS", micro);
@@ -457,6 +521,12 @@ void fnx_cases(std::mt19937& rng, bool micro) {
     fnx_case<block_q2_0, T_Q2_0, true>(rng, "Q2_0", micro);
     fnx_case<block_q4_0, T_Q4_0, true>(rng, "Q4_0", micro);
     fnx_case<block_iq4_nl, T_IQ4_NL, true>(rng, "IQ4_NL", micro);
+#if !FNX_Q4_35B && !FNX_27B
+    if (!micro) {
+        split_down_case<block_q2_0, T_Q2_0, 320>(rng);
+        split_down_case<block_iq3_xxs, T_IQ3_XXS, 256>(rng);
+    }
+#endif
 }
 
 template <class Block, GgmlType type>
