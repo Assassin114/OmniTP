@@ -1,6 +1,7 @@
 // The prompt path's routed experts on the tensor cores (moe_mma.cuh), in an object of their own so a change to them
 // recompiles in seconds.
 #include "kernels.hpp"
+#include "env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -26,11 +27,34 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 #include "moe_mma.cuh"
 #include "moe_mma_iq.cuh"
 
-template <int TYPE>
-void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
+template <int TYPE, bool Hmma>
+void mma_dispatch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
     constexpr size_t sm = mm_smem<MM_BM>();
     static_assert(sm <= 48 * 1024, "moe_mma: shared memory past the default limit");
-    k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+    const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs_cap);
+#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+    static const bool compact = env_int("FNX_PF_MOE_TILE75", 1) != 0;
+    if constexpr (TYPE == T_Q2_0 || TYPE == T_IQ3_XXS || TYPE == T_Q4_K) {
+        // Only Q4_K gained consistently in both transports. An explicit value overrides all three types.
+        static const bool unpack = env_int("FNX_PF_MOE_UNPACK75", TYPE == T_Q4_K) != 0;
+        if (unpack) {
+            k_moe_mma<TYPE, MM_BM, Hmma, true><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out, compact);
+            return;
+        }
+    }
+    k_moe_mma<TYPE, MM_BM, Hmma><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out, compact);
+#else
+    k_moe_mma<TYPE, MM_BM><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+#endif
+}
+
+template <int TYPE>
+void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
+#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+    static const bool hmma = env_int("FNX_PF_MOE_HMMA75", 1) != 0;
+    if (hmma) return mma_dispatch<TYPE, true>(w, jobs, njobs, njobs_cap, x, out, s);
+#endif
+    mma_dispatch<TYPE, false>(w, jobs, njobs, njobs_cap, x, out, s);
 }
 
 void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {

@@ -72410,6 +72410,54 @@
    "where": {
     "engine/src/split/src/engine_common.cu": "\"FNX_WINDOW_SUBMIT75\""
    }
+  },
+  {
+   "name": "FNX_PF_MOE_HMMA75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家矩阵乘法使用 HMMA.1688 和 ldmatrix。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_PF_MOE_HMMA75\""
+   }
+  },
+  {
+   "name": "FNX_PF_MOE_TILE75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_PF_MOE_TILE75\""
+   }
+  },
+  {
+   "name": "FNX_PF_MOE_UNPACK75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "Q4_K 为 1，其余为 0",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家使用低寄存器占用的 Q2_0、IQ3_XXS 和 Q4_K 解包。显式设置同时覆盖这三种类型。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_PF_MOE_UNPACK75\""
+   }
+  },
+  {
+   "name": "FNX_PF_ATTN_SMEM75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。预填充注意力复用共享内存，每块从 43456 字节减至 26816 字节。",
+   "where": {
+    "engine/src/split/src/attn_prompt.cuh": "\"FNX_PF_ATTN_SMEM75\""
+   }
   }
  ]
 }

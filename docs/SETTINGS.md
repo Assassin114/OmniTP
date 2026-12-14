@@ -771,6 +771,10 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_HOST_Q8S_CONVERT` | `1` | 0 / 1 | 在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。 |
 | `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB） | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
 | `FNX_CONVERT_THREADS` | `auto` | auto / 0 / 1–256 | 并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。 |
+| `FNX_PF_MOE_HMMA75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家矩阵乘法使用 HMMA.1688 和 ldmatrix。 |
+| `FNX_PF_MOE_TILE75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。 |
+| `FNX_PF_MOE_UNPACK75` | `Q4_K 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家使用低寄存器占用的 Q2_0、IQ3_XXS 和 Q4_K 解包。显式设置同时覆盖这三种类型。 |
+| `FNX_PF_ATTN_SMEM75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充注意力复用共享内存，每块从 43456 字节减至 26816 字节。 |
 | `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |

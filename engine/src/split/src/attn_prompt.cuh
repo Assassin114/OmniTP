@@ -13,22 +13,44 @@ constexpr int AP_LD = HD + 8;            // halves per Q / K / V row in shared m
 constexpr int AP_LDF = HD + 4;           // floats per row of the f32 staging tile
 constexpr int AP_PLD = APC + 8;          // halves per P row
 constexpr int AP_W = HD + 2;             // floats per partial: acc, max, sum
-constexpr size_t AP_SMEM = sizeof(__half) * (16 * AP_LD + APC * AP_LD + 16 * AP_PLD) + sizeof(float) * (16 * AP_LDF + 3 * 16);
+constexpr size_t AP_FULL = sizeof(__half) * (16 * AP_LD + APC * AP_LD + 16 * AP_PLD) + sizeof(float) * (16 * AP_LDF + 3 * 16);
 static_assert(ATT_QPK <= 16, "a KV head's query heads in one 16-row tile");
 static_assert(AP_THREADS / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
 static_assert(AP_THREADS / 32 * APC <= AP_LDF && APC % 16 == 0, "the S partials of a tile side by side in st");
 
+#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+constexpr size_t AP_COMPACT = AP_FULL - sizeof(float) * 16 * AP_LDF;
+static_assert(AP_COMPACT <= 27000 && sizeof(float) * 16 * AP_LDF <= sizeof(__half) * APC * AP_LD);
+// Resolve once at first launch. The launch size and the kernel's default argument
+// must always describe the same layout, including during CUDA graph capture.
+inline bool ap_reuse75() {
+    static const bool enabled = env_int("FNX_PF_ATTN_SMEM75", 1) != 0;
+    return enabled;
+}
+struct ApLaunchBytes {
+    operator size_t() const { return ap_reuse75() ? AP_COMPACT : AP_FULL; }
+};
+constexpr ApLaunchBytes AP_SMEM{};
+template <bool Reuse>
+__device__ __forceinline__ void ap_tile(const float* __restrict__ qg, const __half* __restrict__ kc,
+#else
+constexpr size_t AP_SMEM = AP_FULL;
 __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict__ qg, const __half* __restrict__ kc,
+#endif
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
                                                         const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
                                                         int C, int r0, float* __restrict__ part) {
+#if FNX_Q4_35B || FNX_ARCH != 75 || FNX_HIP
+    constexpr bool Reuse = false;
+#endif
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char ap_smem[];
     __half* qh = reinterpret_cast<__half*>(ap_smem);           // [16][AP_LD]
     __half* kv = qh + 16 * AP_LD;                               // [APC][AP_LD]: K, then V
     __half* ph = kv + APC * AP_LD;                              // [16][AP_PLD]
-    float* st = reinterpret_cast<float*>(ph + 16 * AP_PLD);     // [16][AP_LDF]: S partials, then the P V tile
-    float* sm = st + 16 * AP_LDF;                               // [16]: running max
+    float* tail = reinterpret_cast<float*>(ph + 16 * AP_PLD);
+    float* st = Reuse ? reinterpret_cast<float*>(kv) : tail;   // [16][AP_LDF]: S partials, then the P V tile
+    float* sm = Reuse ? tail : tail + 16 * AP_LDF;             // [16]: running max
     float* sz = sm + 16;                                        // [16]: running sum
     float* ssc = sz + 16;                                       // [16]: this tile's rescale
     const int t = r0 + blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
@@ -89,7 +111,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         const int np = min(APC, ctx - c0);
         __syncthreads();   // the last tile's V and P reads are done
         place(kr);
-        gather(vc, c0, np, vr);
+        if constexpr (!Reuse) gather(vc, c0, np, vr);
         __syncthreads();
         // S partials: warp w takes dimensions [32 w, 32 w + 32) (two k-steps) for each 16-position tile
         {
@@ -107,10 +129,18 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                     wmma::mma_sync(fs[pt], fa[ks], fb, fs[pt]);
                 }
                 // the eight warps' partials side by side in st: warp w at columns [APC w, APC w + APC)
-                wmma::store_matrix_sync(st + warp * APC + pt * 16, fs[pt], AP_LDF, wmma::mem_row_major);
+                if constexpr (!Reuse) wmma::store_matrix_sync(st + warp * APC + pt * 16, fs[pt], AP_LDF, wmma::mem_row_major);
+            }
+            if constexpr (Reuse) {
+                __syncthreads();   // all warps have consumed K
+#pragma unroll
+                for (int pt = 0; pt < AP_NPT; ++pt)
+                    wmma::store_matrix_sync(st + warp * APC + pt * 16, fs[pt], AP_LDF, wmma::mem_row_major);
             }
         }
         __syncthreads();
+        // Keep the four gathered vectors out of the lifetime of the WMMA fragments.
+        if constexpr (Reuse) gather(vc, c0, np, vr);
         // the scores: thread (row r, positions c + 16 u) sums the eight partials; the row's online-softmax step (16
         // lanes a row)
         {
@@ -148,27 +178,37 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         __syncthreads();
         place(vr);
         __syncthreads();
-        if (c0 + APC < ctx) gather(kc, c0 + APC, min(APC, ctx - c0 - APC), kr);
+        if constexpr (!Reuse)
+            if (c0 + APC < ctx) gather(kc, c0 + APC, min(APC, ctx - c0 - APC), kr);
         // P V: warp w takes O columns [32 w, 32 w + 32) (two 16-column tiles), the tile's positions in k-steps of 16
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[AP_NPT];
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo[Reuse ? 2 : 1];
 #pragma unroll
             for (int ks = 0; ks < AP_NPT; ++ks) wmma::load_matrix_sync(fp[ks], ph + ks * 16, AP_PLD);
 #pragma unroll
             for (int ct = 0; ct < 2; ++ct) {
                 const int d0 = warp * 32 + ct * 16;
-                wmma::fill_fragment(fo, 0.f);
+                auto& sum = fo[Reuse ? ct : 0];
+                wmma::fill_fragment(sum, 0.f);
 #pragma unroll
                 for (int ks = 0; ks < AP_NPT; ++ks) {
                     wmma::load_matrix_sync(fv, kv + ks * 16 * AP_LD + d0, AP_LD);
-                    wmma::mma_sync(fo, fp[ks], fv, fo);
+                    wmma::mma_sync(sum, fp[ks], fv, sum);
                 }
-                wmma::store_matrix_sync(st + d0, fo, AP_LDF, wmma::mem_row_major);
+                if constexpr (!Reuse) wmma::store_matrix_sync(st + d0, sum, AP_LDF, wmma::mem_row_major);
+            }
+            if constexpr (Reuse) {
+                __syncthreads();   // all warps have consumed V
+#pragma unroll
+                for (int ct = 0; ct < 2; ++ct)
+                    wmma::store_matrix_sync(st + warp * 32 + ct * 16, fo[ct], AP_LDF, wmma::mem_row_major);
             }
         }
         __syncthreads();
+        if constexpr (Reuse)
+            if (c0 + APC < ctx) gather(kc, c0 + APC, min(APC, ctx - c0 - APC), kr);
         const float sc = ssc[orow];
 #pragma unroll
         for (int j = 0; j < 16; ++j) o[j] = fmaf(o[j], sc, st[orow * AP_LDF + ocol + 16 * j]);
@@ -185,6 +225,15 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         }
     }
 }
+
+#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+__global__ void __launch_bounds__(AP_THREADS, 2) k_pf_attn(const float* qg, const __half* kc, const __half* vc,
+        KvPages g, const int* pos0p, const int* cells, const int* n_cells, int card, int C, int r0, float* part,
+        bool reuse = ap_reuse75()) {
+    if (reuse) ap_tile<true>(qg, kc, vc, g, pos0p, cells, n_cells, card, C, r0, part);
+    else ap_tile<false>(qg, kc, vc, g, pos0p, cells, n_cells, card, C, r0, part);
+}
+#endif
 
 // this card's heads: its own partial and the others' (from card g + 1 in slot 0, g + 2 in slot 1, ...), merged; the gate
 __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ own, const float* __restrict__ recv,

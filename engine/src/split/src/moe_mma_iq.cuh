@@ -5,6 +5,8 @@
 // First version: the raw bytes are read with 16- and 32-bit loads (the blocks of 110, 98 and 82 bytes are only 2-byte aligned) and the
 // grids come from ggml's tables in global memory (cached); not yet tuned for speed.
 
+namespace {   // same namespace as the MmTile primary template
+
 __device__ __forceinline__ uint32_t mq_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ uint32_t mq_ld32(const uint8_t* p) { return mq_ld16(p) | (mq_ld16(p + 2) << 16); }
 __device__ __forceinline__ float mq_half(uint32_t h) { return __half2float(__ushort_as_half((uint16_t) h)); }
@@ -23,7 +25,15 @@ __device__ __forceinline__ void mq_zero32(__half* dst) {
     mq_put32(dst, z);
 }
 
-template <> struct MmTile<T_Q2_0> {
+// Each destination is aligned to 8 halves (MM_LD and the sub-block stride).
+__device__ __forceinline__ void mq_put8(__half* dst, const float (&f)[8]) {
+    __align__(16) __half2 h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
+}
+
+template <bool Fast> struct MmTile<T_Q2_0, Fast> {
     static_assert(MM_KC == QK2_0);
     uint32_t codes[2];
     float d;
@@ -46,11 +56,22 @@ template <> struct MmTile<T_Q2_0> {
             mq_zero32(dst);
             return;
         }
-        float f[32];
+        if constexpr (Fast) {
 #pragma unroll
-        for (int i = 0; i < 32; ++i)
-            f[i] = d * (int((codes[i / 16] >> (2 * (i % 16))) & 3u) - 1);
-        mq_put32(dst, f);
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t bits = codes[b / 2] >> (16 * (b % 2));
+                float f[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) f[i] = d * (int((bits >> (2 * i)) & 3u) - 1);
+                mq_put8(dst + 8 * b, f);
+            }
+        } else {
+            float f[32];
+#pragma unroll
+            for (int i = 0; i < 32; ++i)
+                f[i] = d * (int((codes[i / 16] >> (2 * (i % 16))) & 3u) - 1);
+            mq_put32(dst, f);
+        }
     }
 };
 
@@ -182,7 +203,7 @@ template <> struct MmTile<T_IQ3_S> {
 };
 
 // IQ3_XXS: 98 bytes = d, qs[96]: 64 grid indices (8 per sub-block) then per sub-block a u32 of four 7-bit sign codes and a 4-bit scale at the top
-template <> struct MmTile<T_IQ3_XXS> {
+template <bool Fast> struct MmTile<T_IQ3_XXS, Fast> {
     uint32_t dq, qs[2], aux;
     int ib;
     bool live, item;
@@ -207,15 +228,17 @@ template <> struct MmTile<T_IQ3_XXS> {
             return;
         }
         const float d = mq_half(dq) * (0.5f + (float) (aux >> 28)) * 0.5f;
-        float f[32];
+        float f[Fast ? 8 : 32];
 #pragma unroll
         for (int il = 0; il < 4; ++il) {
             const uint32_t q0 = (qs[(2 * il) / 4] >> (8 * ((2 * il) % 4))) & 0xFF, q1 = (qs[(2 * il + 1) / 4] >> (8 * ((2 * il + 1) % 4))) & 0xFF;
             const uint32_t sb = ksigns_iq2xs[(aux >> (7 * il)) & 127];
-            mq_signed4(f + 8 * il, iq3xxs_grid[q0], d, sb, 0);
-            mq_signed4(f + 8 * il + 4, iq3xxs_grid[q1], d, sb, 4);
+            float* group = f + (Fast ? 0 : 8 * il);
+            mq_signed4(group, iq3xxs_grid[q0], d, sb, 0);
+            mq_signed4(group + 4, iq3xxs_grid[q1], d, sb, 4);
+            if constexpr (Fast) mq_put8(sw + r * MM_LD + u * 32 + 8 * il, f);
         }
-        mq_put32(sw + r * MM_LD + u * 32, f);
+        if constexpr (!Fast) mq_put32(sw + r * MM_LD + u * 32, f);
     }
 };
 
@@ -289,3 +312,5 @@ template <> struct MmTile<T_IQ2_S> {
         mq_put32(sw + r * MM_LD + u * 32, f);
     }
 };
+
+}  // namespace
