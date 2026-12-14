@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（72）
+## OmniTP 模型加载、预填充、解码与显存设置（82）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -805,7 +805,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_MTP_GRAPH_CHAIN` | `0` | 0 / 1 | 贪心多步草稿共用一次图启动。需词表和显存满足条件。 |
 | `FNX_MTP_GRAPH_CHAIN_MAX_VOCAB` | `131072` | 至少 1024 | 大于此词数的草稿跳过链式图。 |
 | `FNX_MTP_RESYNC` | `0` | 0 / 1 | 并发解码时重新同步失步的草稿状态。 |
-| `FNX_CONC_ADAPT` | `0` | 0 / 1 | 根据提示长度和专家驻留调整预填充期间插入解码的间隔，保持计算块大小。显式 FNX_CONC_PASS_ROWS 优先。 |
+| `FNX_CONC_ADAPT` | `0` | 0 / 1 | 并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。 分块变化可能改变生成结果。 |
 | `FNX_PRECAP` | `NVIDIA 为 0，AMD 为 1` | 0 / 1 | 预捕获常用多路验证图。 |
 | `FNX_CAPTURE_AFTER` | `NVIDIA 为 0，AMD 为 2` | 非负整数 | 延迟捕获新布局，减少一次性图。 |
 | `FNX_PRECAP_GRAPHS` | `64` | 正整数 | 多路预捕获图缓存上限。 |
@@ -838,4 +838,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DF2_SM75_Q4_TUNE` | `0` | 0 / 1 | 在具有 68 个 SM 的 SM75 上调整 DFlash2 的 Q4 矩阵乘法分段。 |
 | `FNX_DF2_SMALL_TUNE` | `0` | 0 / 1 | DFlash2 的卷积、归一化与量化融合核使用 256 个线程。 |
 | `FNX_DF2_AUTO_VOCAB` | `0` | 0 / 1 | 主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。 |
+| `FNX_RESIDENCY_DRAFT_GATE` | `0` | 0 / 1 | 按实时专家驻留率限制并发投机路数。低于设定门限时使用低驻留上限，其余低于 85% 时最多四路。 |
+| `FNX_DRAFT_MIN_RESIDENCY` | `0.55` | 0 … 1 | 并发投机限流和跳过 MTP 加载使用的驻留率下限。 |
+| `FNX_LOW_RES_DRAFT_SLOTS` | `1` | 0 … 16 | 低于驻留率门限时的投机路数上限，不超过原有上限。 |
+| `FNX_MTP_SKIP_LOW_RESIDENCY` | `满足条件时为 1，其余为 0` | 0 / 1 | 配置至少四槽且估算驻留率低于门限时跳过 MTP 加载，该进程即使仅剩一路也不再使用 MTP。仅 SM75 双卡 Flash-Next 混合 Q4（GGUF 类型 15，首层门控专家 Q4_K、下投影 Q5_1）、四槽、--spec 4、--lookup 0 且未指定草稿词表时默认开启。显式设置 FNX_BATCH_DRAFT_MAX_SLOTS 或显式关闭 FNX_RESIDENCY_DRAFT_GATE 时不跳过。 |
+| `FNX_ROWCOST_COLD_INIT` | `0` | 0 / 1 | 按未驻留专家比例和槽大小估算并发验证成本，启用冷启动拟合和探索退避。 |
+| `FNX_DF2_EMA_PURE` | `0` | 0 / 1 | 仅用 DFlash2 草稿核心耗时更新成本估计，排除延迟补算等开销。 |
+| `FNX_ROLLING_SUFFIX` | `0` | 0 / 1 | 查表长度大于零时使用滚动后缀索引。 |
+| `FNX_SUFFIX_MIN_MATCH` | `4` | 3 … 64 | 滚动后缀至少匹配的词元数。 |
+| `FNX_SUFFIX_COLD_CAP` | `1` | 0 / 1 | 仅用于滚动后缀。驻留率低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。 |
+| `FNX_WINDOW_SUBMIT75` | `0` | 0 / 1 | 每 200 个图执行窗口报告提交、显卡计算、卡间耗时差、唤醒间隔和窗口间隔的均值。 |
 

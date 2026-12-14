@@ -34,6 +34,11 @@ struct Fed {
 }  // namespace
 
 int main() {
+    expect(sfnx::auto_skip_mtp(true, 4, 4, 0, false), "mixed Q4 four-slot MTP allows low-residency skip");
+    expect(!sfnx::auto_skip_mtp(true, 1, 4, 0, false) && !sfnx::auto_skip_mtp(false, 4, 4, 0, false) &&
+           !sfnx::auto_skip_mtp(true, 8, 4, 0, false) && !sfnx::auto_skip_mtp(true, 4, 6, 0, false) &&
+           !sfnx::auto_skip_mtp(true, 4, 4, 12, false) && !sfnx::auto_skip_mtp(true, 4, 4, 0, true),
+           "keep MTP for single slots, other models, untested shapes, lookup and explicit vocab");
     {
         Fed f("GEN 5 1,2\nBGEN 1 5 3\nQUIT\n");
         expect(f.q.size() == 3 && f.q[0].second == 1 && f.q[1].second == 2 && f.q[2].second == 0,
@@ -166,16 +171,34 @@ int main() {
                "compute_df2_max_drafts scales cleanly with batch size and K");
     }
     {
-        // O-14.2: Adaptive concurrent prefill chunking policy
-        expect(sfnx::adaptive_conc_pass_rows(1024, true, 4096, 512, true, false) == 4096,
-               "spilled model raises concurrent prefill chunk to pf_pass_rows");
-        expect(sfnx::adaptive_conc_pass_rows(1024, false, 4096, 512, true, false) == 512 &&
-               sfnx::adaptive_conc_pass_rows(4096, false, 4096, 512, true, false) == 1024 &&
-               sfnx::adaptive_conc_pass_rows(12000, false, 4096, 512, true, false) == 2048,
-               "resident model tiers concurrent prefill chunk by prompt length 512/1024/2048");
+        // O-14.2 / F-10: Adaptive concurrent prefill chunking policy
+        expect(sfnx::adaptive_conc_pass_rows(1024, true, 4096, 512, true, false) == 4096 &&
+               sfnx::adaptive_conc_pass_rows(4096, true, 8192, 512, true, false, false) == 8192,
+               "spilled model raises concurrent prefill chunk to pf_pass_rows (4096/8192)");
+        expect(sfnx::adaptive_conc_pass_rows(1024, false, 4096, 512, true, false, false) == 512 &&
+               sfnx::adaptive_conc_pass_rows(4096, false, 4096, 512, true, false, false) == 512 &&
+               sfnx::adaptive_conc_pass_rows(16384, false, 4096, 512, true, false, false) == 512,
+               "resident model keeps base 512 pass rows under default auto-adapt (Qwen4 zero-regression)");
+        expect(sfnx::adaptive_conc_pass_rows(1024, false, 4096, 512, true, false, true) == 512 &&
+               sfnx::adaptive_conc_pass_rows(4096, false, 4096, 512, true, false, true) == 1024 &&
+               sfnx::adaptive_conc_pass_rows(12000, false, 4096, 512, true, false, true) == 2048,
+               "resident model tiers concurrent prefill chunk by prompt length when explicitly adapted");
         expect(sfnx::adaptive_conc_pass_rows(12000, true, 4096, 512, false, false) == 512 &&
                sfnx::adaptive_conc_pass_rows(12000, true, 4096, 768, true, true) == 768,
                "FNX_CONC_ADAPT=0 or explicit FNX_CONC_PASS_ROWS keeps fixed chunk size");
+    }
+    {
+        // F-11: Residency-aware concurrent draft slot gate
+        expect(sfnx::residency_draft_max_slots(4, 1.0, true, 0.55, 1) == 4 &&
+               sfnx::residency_draft_max_slots(8, 0.90, true, 0.55, 1) == 8,
+               "high residency (>=0.85) preserves base_max draft slots");
+        expect(sfnx::residency_draft_max_slots(8, 0.75, true, 0.55, 1) == 4 &&
+               sfnx::residency_draft_max_slots(4, 0.70, true, 0.55, 1) == 4,
+               "mid residency [0.55, 0.85) caps draft slots at 4 (disables >4-lane light draft)");
+        expect(sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 1) == 1 &&
+               sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 0) == 0 &&
+               sfnx::residency_draft_max_slots(4, 0.416, false, 0.55, 1) == 4,
+               "low residency (<0.55) tightens to low_res_slots unless gate is disabled");
     }
     {
         // O-14.3: Binary long-prompt framing (@bin:<count>) with tricky bytes (\n, \r, Ctrl+Z 0x1A, NUL)

@@ -411,6 +411,103 @@ int main() {
             ++cases;
         }
     }
+    // F-11: Cold-expert RowCost initialization, r == 1.0 regression, non-knee 2-point fit convergence,
+    // cold-start [0.25x, 4.0x] clamp relaxation, and zero-plan exploration backoff (4 -> 16).
+    {
+        // 1. r == 1.0 bit-identical regression
+        fnx::RowCost resident, baseline;
+        resident.init_cold(1.0, 1.38, 48, 10, 12.0);
+        if (resident.row_lo != baseline.row_lo || resident.row_hi != baseline.row_hi || resident.round_ms != baseline.round_ms) {
+            std::printf("F-11 r==1.0 regression failed: row_lo=%.6f row_hi=%.6f\n", resident.row_lo, resident.row_hi);
+            ++fails;
+        }
+        ++cases;
+
+        // 2. Low-residency cold init (UD-Q4_K_XL: r=0.416, slot=1.38 MiB, NL=48, TOPK=10)
+        fnx::RowCost cold;
+        cold.init_cold(0.416, 1.38, 48, 10, 12.0);
+        const double expected_lo = fnx::RowCost::default_row_lo() + (1.0 - 0.416) * 48.0 * 10.0 * 1.38 / 12.0;
+        if (std::abs(cold.row_lo - expected_lo) > 1e-6 || cold.row_hi < cold.row_lo) {
+            std::printf("F-11 cold init failed: got row_lo=%.4f expected=%.4f row_hi=%.4f\n", cold.row_lo, expected_lo, cold.row_hi);
+            ++fails;
+        }
+        // Under high cold row cost, 4 lanes with moderate acceptance should choose 0 drafts rather than thrashing cold experts.
+        std::vector<fnx::RowOffer> cold_offers(4);
+        for (auto& o : cold_offers) {
+            o.avail = 3;
+            o.reach = {0.60, 0.35, 0.20};
+            o.chain = true;
+        }
+        const double cold_base = cold.round_ms + cold.rows_ms(4) + cold.call_ms * 4;
+        const auto cold_plan = fnx::plan_rows(cold_offers, ROWS, cold_base, cold);
+        int cold_sum = 0;
+        for (int x : cold_plan) cold_sum += x;
+        if (cold_sum != 0) {
+            std::printf("F-11 cold planner expected 0 drafts, got sum=%d\n", cold_sum);
+            ++fails;
+        }
+        ++cases;
+
+        // 3. Cross-knee 2-point fit without T=1 (T=4 and T=16 alternating: previously deadlocked)
+        fnx::RowCost cross_fit;
+        cross_fit.cold_fit = true;
+        const double true_base = 12.0, true_slope = 25.0;
+        for (int i = 0; i < 200; ++i) {
+            cross_fit.verify(4, true_base + 3.0 * true_slope);
+            cross_fit.verify(16, true_base + 15.0 * true_slope);
+        }
+        if (std::abs(cross_fit.row_lo - true_slope) > 1e-3 || std::abs(cross_fit.row_hi - true_slope) > 1e-3 ||
+            std::abs(cross_fit.round_ms - true_base) > 1e-2) {
+            std::printf("F-11 cross-knee fit failed: round=%.4f row_lo=%.4f row_hi=%.4f\n",
+                        cross_fit.round_ms, cross_fit.row_lo, cross_fit.row_hi);
+            ++fails;
+        }
+        ++cases;
+
+        // 4. Above-knee 2-point fit without T=1 (T=10 and T=16 alternating: previously deadlocked)
+        fnx::RowCost hi_fit;
+        hi_fit.cold_fit = true;
+        const double hi_base = 14.0, hi_slope = 18.0;
+        for (int i = 0; i < 200; ++i) {
+            hi_fit.verify(10, hi_base + 9.0 * hi_slope);
+            hi_fit.verify(16, hi_base + 15.0 * hi_slope);
+        }
+        if (std::abs(hi_fit.row_hi - hi_slope) > 1e-3 || std::abs(hi_fit.row_lo - hi_slope) > 1e-3 ||
+            std::abs(hi_fit.round_ms - hi_base) > 1e-2) {
+            std::printf("F-11 above-knee fit failed: round=%.4f row_lo=%.4f row_hi=%.4f\n",
+                        hi_fit.round_ms, hi_fit.row_lo, hi_fit.row_hi);
+            ++fails;
+        }
+        ++cases;
+
+        // 5. Cold-start [0.25x, 4.0x] clamp relaxation moves >20% per step in first 8 rounds, then returns to 20% cap
+        fnx::RowCost clamp_rc;
+        clamp_rc.cold_fit = true;
+        double v_cold = 10.0;
+        clamp_rc.observe(v_cold, 100.0, 0.01, 200.0);   // 4x clamp -> 40 -> 10 + 0.2*(40-10) = 16.0
+        for (int i = 0; i < 8; ++i) {
+            double tmp = 10.0;
+            clamp_rc.observe(tmp, 10.0, 0.01, 200.0);
+        }
+        double v_warm = 10.0;
+        clamp_rc.observe(v_warm, 100.0, 0.01, 200.0);   // 2x clamp -> 20 -> 10 + 0.2*(20-10) = 12.0
+        double unchanged = 10.0;
+        resident.observe(unchanged, 100.0, 0.01, 200.0);
+        if (resident.cold_fit || std::abs(unchanged - 12.) > 1e-6 || std::abs(v_cold - 16.0) > 1e-6 || std::abs(v_warm - 12.0) > 1e-6) {
+            std::printf("F-11 cold/warm clamp check failed: v_cold=%.4f v_warm=%.4f\n", v_cold, v_warm);
+            ++fails;
+        }
+        ++cases;
+
+        // 6. Exploration backoff: every 4th chain normally, every 16th round after >= 2 consecutive all-zero plans
+        if (!fnx::should_explore_chain(3, 0) || fnx::should_explore_chain(2, 0) ||
+            fnx::should_explore_chain(3, 2) || fnx::should_explore_chain(3, 14) ||
+            !fnx::should_explore_chain(3, 15)) {
+            std::printf("F-11 exploration backoff check failed\n");
+            ++fails;
+        }
+        ++cases;
+    }
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

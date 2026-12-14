@@ -380,7 +380,7 @@ CacheStats Session::cache_stats() const {
 
 // lookup_drafts with this session's LK, after the draft layer's d1
 void Session::lookup(const std::vector<int>& ctx, int d1, std::vector<int>& drafts) const {
-    if (cache_->suffix) cache_->suffix->query(ctx, LK_, d1, drafts);
+    if (cache_->suffix) cache_->suffix->query(ctx, LK_, d1, drafts, e_.expert_residency_ratio());
     else drafts = lookup_drafts(ctx, LK_, d1);
 }
 
@@ -617,7 +617,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             std::vector<Engine::Df2Req> rq(1);
             rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
             e_.df2_draft(rq);
-            cost.observe(cost.df2_ms, e_.last_df2_ms, .01, 100.);
+            static const bool df2_ema_pure = env_int("FNX_DF2_EMA_PURE", 0) != 0;
+            const double df2_sample_ms = (df2_ema_pure && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
+            cost.observe(cost.df2_ms, df2_sample_ms, .01, 100.);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
             const int d1 = rq[0].tokens[0];
             lookup(ctx, d1, drafts);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's

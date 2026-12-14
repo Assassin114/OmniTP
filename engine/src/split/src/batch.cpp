@@ -84,6 +84,10 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     df2_cost_v2_ = env_int("FNX_DF2_COST_V2", 0) != 0;
     df2_layout_cutoff_ = env_int("FNX_DF2_LAYOUT_CUTOFF", 0) != 0;
     mtp_graph_chain_ = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
+    rowcost_cold_init_ = env_int("FNX_ROWCOST_COLD_INIT", 0) != 0;
+    df2_ema_pure_ = env_int("FNX_DF2_EMA_PURE", 0) != 0;
+    if (rowcost_cold_init_)
+        cost_.init_cold(e_.expert_residency_ratio(), e_.expert_slot_mib(), NL, TOPK);
     df2_conf_ = env_num("FNX_DF2_CONF", 0.35);
     df2_refresh_ = (int) std::max<long long>(1, env_int("FNX_DF2_REFRESH", 8));
     df2_defer_ = env_int("FNX_DF2_DEFER", 1) != 0;
@@ -262,6 +266,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         out[(size_t) i].n = used;
         L.offered += (long) L.drafts.size();
         L.accepted += used - 1;
+        if (trace_) std::fprintf(stderr, "batch verify: index=%d lane=%d accepted=%d offered=%zu\n",
+                                 i, L.lane, used - 1, L.drafts.size());
         got[(size_t) i].assign(oi.begin(), oi.begin() + used);
         L.ctx.insert(L.ctx.end(), got[(size_t) i].begin(), got[(size_t) i].end());
         L.drafts.clear();
@@ -308,9 +314,10 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<RowOffer> offers(going.size());
     const int ng = (int) going.size();
     const bool light_draft = ng >= 5 && fixed_ < 0;   // O-14.1: 5..8 lanes use K_eff=1 light speculation inside MAXT=16, gated by cost model
+    const double live_residency = suffix_ ? e_.expert_residency_ratio() : 1.;
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        if (suffix_) suffix_->query(L.ctx, LK_, -1, look[g]);
+        if (suffix_) suffix_->query(L.ctx, LK_, -1, look[g], live_residency);
         else look[g] = lookup_drafts(L.ctx, LK_, -1);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
@@ -328,7 +335,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             of.avail = chain_room[g];
             of.reach = reach_of(L.tried, L.stood, of.avail);
             of.chain = !df2;   // (a DFlash2 draft costs no call of its own after the lane's round)
-            of.explore = (L.chains + 1) % 4 == 0;
+            of.explore = should_explore_chain(L.chains, zero_plan_streak_);
         }
     }
     RowCost plan_cost = cost_;
@@ -364,6 +371,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             }
         } else {
             blocked_streak_ = 0;
+        }
+        if (cost_.cold_fit) {
+            const auto opt_plan = plan_rows(offers, MAXT, base, plan_cost);
+            const bool all_zero = std::all_of(opt_plan.begin(), opt_plan.end(), [](int x) { return x == 0; });
+            zero_plan_streak_ = all_zero ? zero_plan_streak_ + 1 : 0;
         }
     }
     if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (chain or lookup, reach by position) and its plan
@@ -672,9 +684,13 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         rq.push_back(q);
         who.push_back(g);
     }
+    if (trace_) std::fprintf(stderr, "batch df2: run=%zu defer=%zu\n", rq.size(), going.size() - rq.size());
     if (rq.empty()) return;
     e_.df2_draft(rq);
-    cost_.observe_df2((int) rq.size(), e_.last_df2_ms);
+    if (trace_) std::fprintf(stderr, "batch df2: core=%.3f catchup=%.3f total=%.3f\n",
+                             e_.last_df2_core_ms, e_.last_df2_catchup_ms, e_.last_df2_ms);
+    const double df2_sample_ms = (df2_ema_pure_ && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
+    cost_.observe_df2((int) rq.size(), df2_sample_ms);
     ++last_calls;
     if (df2_layout_cutoff_ && going.size() >= 2 && fixed_ < 0) {
         // O-12.3: Avoid per-lane jagged cutoffs that thrash CUDA graph cache and add group_ms penalties.

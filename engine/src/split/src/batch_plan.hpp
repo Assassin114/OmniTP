@@ -31,8 +31,12 @@ inline bool keep_sampled_draft(bool sampling, float min_p, double probability) {
 // 42.8 at 16 (~2.25 a row past 8); its draft-layer calls and groups are Flash-Next's numbers, not measured on it
 struct RowCost {
 #if FNX_27B
+    static constexpr double default_row_lo() { return 1.24; }
+    static constexpr double default_row_hi() { return 2.25; }
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #else
+    static constexpr double default_row_lo() { return 1.5; }
+    static constexpr double default_row_hi() { return 1.8; }
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #endif
     int knee = 8;
@@ -41,11 +45,32 @@ struct RowCost {
     bool df2_cost_v2 = false;      // FNX_DF2_COST_V2=1: df2_base_ms + (active_lanes - 1) * df2_per_lane_ms
     double df2_base_ms = 2.5;      // 1-lane DFlash2 round cost (ms)
     double df2_per_lane_ms = 0.5;  // marginal DFlash2 cost per additional active lane (> 1)
-    // Clamp each sample before the EMA so a single host stall moves the cost by at most 20%.
+    bool cold_fit = false;
+    int verify_rounds = 0;         // F-11: cold-start rounds with relaxed [0.25x, 4.0x] EMA clamp (first 8 rounds)
+    int direct_obs = 0;
+    bool in_verify_ = false;
+    // F-11: Cold-expert initial slope from live expert residency ratio r and per-slot MiB.
+    // Fully resident models (r == 1.0) keep default row_lo/row_hi bit-identically.
+    void init_cold(double residency, double slot_mib, int n_layers, int topk, double bw_pcie_mib_per_ms = 12.0) {
+        if (!std::isfinite(residency) || !std::isfinite(slot_mib) || !std::isfinite(bw_pcie_mib_per_ms) || bw_pcie_mib_per_ms <= 0.0)
+            return;
+        const double r = std::clamp(residency, 0.0, 1.0);
+        if (r >= 1.0 - 1e-9 || slot_mib <= 0.0 || n_layers <= 0 || topk <= 0) return;
+        cold_fit = true;
+        const double cold_ms = (1.0 - r) * (double) n_layers * (double) topk * slot_mib / bw_pcie_mib_per_ms;
+        row_lo = default_row_lo() + cold_ms;
+        row_hi = std::max(default_row_hi(), row_lo);
+    }
+    // Clamp each sample before the EMA so a single host stall moves the cost by at most 20%
+    // in steady state ([0.5x, 2.0x]), while allowing faster convergence ([0.25x, 4.0x]) in the first 8 cold-start rounds.
     void observe(double& cost, double sample, double low, double high) {
         if (!online || !std::isfinite(sample) || sample <= 0.) return;
-        sample = std::clamp(sample, std::max(low, cost * 0.5), std::min(high, cost * 2.));
+        const bool cold = cold_fit && (in_verify_ ? verify_rounds < 8 : verify_rounds == 0 && direct_obs < 8);
+        const double lo_mul = cold ? 0.25 : 0.5;
+        const double hi_mul = cold ? 4.0 : 2.0;
+        sample = std::clamp(sample, std::max(low, cost * lo_mul), std::min(high, cost * hi_mul));
         cost += 0.2 * (sample - cost);
+        if (cold_fit && !in_verify_ && direct_obs < 8) ++direct_obs;
     }
     double df2_round_ms(int active_lanes) const {
         if (active_lanes <= 0) return 0.0;
@@ -79,24 +104,60 @@ struct RowCost {
     }
     void verify(int rows, double ms) {
         if (!online || rows < 1 || rows >= int(window_ms.size()) || !std::isfinite(ms) || ms <= 0.) return;
+        struct VerifyGuard {
+            RowCost& self;
+            explicit VerifyGuard(RowCost& s) : self(s) { self.in_verify_ = true; }
+            ~VerifyGuard() {
+                self.in_verify_ = false;
+                if (self.verify_rounds < 1000000) ++self.verify_rounds;
+            }
+        } guard(*this);
         double& observed = window_ms[rows];
         if (!observed) observed = round_ms + rows_ms(rows);
-        observe(observed, ms, .01, 1050.);
-        // Multi-lane batches rarely run T=1. Fit the intercept and slope using a
-        // second observed width below the knee (the widest baseline reduces noise).
-        if (rows > 1 && rows <= knee && !window_ms[1]) {
+        observe(observed, ms, .01, cold_fit ? 4000. : 1050.);
+        const double slope_cap = cold_fit ? 150. : 50.;
+        if (rows == 1) {
+            observe(round_ms, ms, .1, 250.);
+            return;
+        }
+        // Multi-lane batches rarely run T=1. Fit intercept and slope from any two distinct observed widths,
+        // preferring a pair within [2, knee] when available and otherwise falling back to cross-knee or >knee pairs.
+        if (!window_ms[1] && (cold_fit || rows <= knee)) {
             int other = 0;
-            for (int t=2; t<=knee && t<int(window_ms.size()); ++t)
-                if (t!=rows && window_ms[t] && (!other || std::abs(t-rows) > std::abs(other-rows))) other=t;
+            if (rows <= knee) {
+                for (int t = 2; t <= knee && t < int(window_ms.size()); ++t)
+                    if (t != rows && window_ms[t] && (!other || std::abs(t - rows) > std::abs(other - rows))) other = t;
+                if (other) {
+                    observe(row_lo, (observed - window_ms[other]) / (rows - other), .01, slope_cap);
+                    observe(round_ms, observed - (rows - 1) * row_lo, .1, 250.);
+                    return;
+                }
+            }
+            if (cold_fit) {
+                for (int t = 2; t < int(window_ms.size()); ++t)
+                    if (t != rows && window_ms[t] && (!other || std::abs(t - rows) > std::abs(other - rows))) other = t;
+            }
             if (other) {
-                observe(row_lo, (observed-window_ms[other])/(rows-other), .01, 50.);
-                observe(round_ms, observed-(rows-1)*row_lo, .1, 250.);
+                const double slope = (observed - window_ms[other]) / (double) (rows - other);
+                if (rows > knee && other > knee) {
+                    observe(row_hi, slope, .01, slope_cap);
+                    bool any_lo = false;
+                    for (int t = 2; t <= knee && t < int(window_ms.size()); ++t)
+                        if (window_ms[t] > 0.0) { any_lo = true; break; }
+                    if (!any_lo) observe(row_lo, slope, .01, slope_cap);
+                    observe(round_ms, observed - (knee - 1) * row_lo - (rows - knee) * row_hi, .1, 250.);
+                } else {
+                    observe(row_lo, slope, .01, slope_cap);
+                    observe(row_hi, slope, .01, slope_cap);
+                    const int lo_t = std::min(rows, other);
+                    const double lo_ms = lo_t == rows ? observed : window_ms[other];
+                    observe(round_ms, lo_ms - (lo_t - 1) * row_lo, .1, 250.);
+                }
                 return;
             }
         }
-        if (rows == 1) observe(round_ms, ms, .1, 250.);
-        else if (rows <= knee) observe(row_lo, (ms - round_ms) / (rows - 1), .01, 50.);
-        else observe(row_hi, (ms - round_ms - row_lo * (knee - 1)) / (rows - knee), .01, 50.);
+        if (rows <= knee) observe(row_lo, (ms - round_ms) / (rows - 1), .01, slope_cap);
+        else observe(row_hi, (ms - round_ms - row_lo * (knee - 1)) / (rows - knee), .01, slope_cap);
     }
     double row(int t) const { return t <= knee ? row_lo : row_hi; }   // the window's t'th row (t >= 2)
     double rows_ms(int T) const {   // rows 2 .. T
@@ -105,6 +166,12 @@ struct RowCost {
         return ms;
     }
 };
+
+// F-11: Back off chain exploration from every 4th chain to every 16th round when >= 2 consecutive optimal plans are all-zero.
+inline bool should_explore_chain(int chains, int zero_plan_streak) {
+    if (zero_plan_streak >= 2) return (zero_plan_streak + 1) % 16 == 0;
+    return (chains + 1) % 4 == 0;
+}
 
 // a lane's drafts on offer: up to avail; reach[j] the chance that drafts 0 .. j all stand (non-increasing in j); chain:
 // a draft-layer chain (each draft after the first costs a call); explore: one more than the plan gives when there is

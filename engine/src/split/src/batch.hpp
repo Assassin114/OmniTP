@@ -103,6 +103,9 @@ private:
     bool df2_cost_v2_ = false;
     bool df2_layout_cutoff_ = false;
     bool mtp_graph_chain_ = false;
+    bool rowcost_cold_init_ = false;
+    bool df2_ema_pure_ = false;
+    int zero_plan_streak_ = 0;
     double df2_conf_ = 0.35;
     int df2_refresh_ = 8;
     bool df2_defer_ = true;

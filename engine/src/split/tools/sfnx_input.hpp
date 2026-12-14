@@ -30,19 +30,38 @@ inline int compute_df2_max_drafts(int K, int batch, int max_t, int k_drafts) {
     return std::max(1, std::min({K, k_drafts, per_batch}));
 }
 
-// O-14.2: Adaptive concurrent prefill chunking policy (FNX_CONC_ADAPT=1).
-// Spilled / low-residency models raise pass rows to pf_rows (4096) to avoid cold-expert thrashing;
-// resident models tier by incoming prompt length (512 / 1024 / 2048).
+// O-14.2 / F-10: Adaptive concurrent prefill chunking policy (FNX_CONC_ADAPT, default 0).
+// Spilled / low-residency models raise pass rows to pf_rows (4096/8192) to avoid cold-expert thrashing;
+// resident models keep base_pass_rows unless resident_adapt is explicitly enabled (e.g., explicit FNX_CONC_ADAPT=1),
+// in which case they tier by incoming prompt length (512 / 1024 / 2048).
 inline int adaptive_conc_pass_rows(int prompt_len, bool spilled, int pf_rows, int base_pass_rows,
-                                   bool adapt_on, bool explicit_override) {
+                                   bool adapt_on, bool explicit_override, bool resident_adapt = true) {
     if (explicit_override || !adapt_on) return base_pass_rows;
     const int target_pf = pf_rows > 0 ? pf_rows : 4096;
     if (spilled) return std::max(base_pass_rows, target_pf);
+    if (!resident_adapt) return base_pass_rows;
     int tier = 512;
     if (prompt_len > 8192) tier = 2048;
     else if (prompt_len > 2048) tier = 1024;
     if (pf_rows >= 512) tier = std::min(tier, pf_rows);
     return tier;
+}
+
+// Only the measured four-slot, lookup-free MTP configuration may opt out of loading by default.
+constexpr bool auto_skip_mtp(bool mixed_q4, int batch, int spec, int lookup, bool explicit_vocab) {
+    return mixed_q4 && batch == 4 && spec == 4 && lookup == 0 && !explicit_vocab;
+}
+
+// F-11: Residency-aware concurrent draft slot limit (FNX_RESIDENCY_DRAFT_GATE, default 0).
+// - residency >= 0.85: preserves base_max (Qwen4 / Q2_0 unchanged)
+// - min_residency <= residency < 0.85: caps at min(base_max, 4) (disables >4-lane light drafting)
+// - residency < min_residency (default 0.55): tightens to min(base_max, low_res_slots) (default 1)
+inline int residency_draft_max_slots(int base_max, double residency, bool gate_on,
+                                     double min_residency = 0.55, int low_res_slots = 1) {
+    if (!gate_on || base_max <= 0) return base_max;
+    if (residency < min_residency) return std::min(base_max, std::max(0, low_res_slots));
+    if (residency < 0.85) return std::min(base_max, 4);
+    return base_max;
 }
 
 // O-14.3: Binary prompt framing marker "@bin:<count>" (followed immediately by count * 4 little-endian int32 bytes).

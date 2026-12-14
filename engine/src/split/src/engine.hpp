@@ -148,7 +148,9 @@ public:
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);
-    double last_df2_ms = 0.0;   // the wall time of the last df2_draft
+    double last_df2_ms = 0.0;          // the wall time of the last df2_draft
+    double last_df2_catchup_ms = 0.0;  // historical df2_catch_up time inside the last df2_draft
+    double last_df2_core_ms = 0.0;     // core drafter round time (run_batch + finish), excluding df2_catch_up
     // positions of lane's prompt taps now in its host ring [lo, hi), and what its drafter holds (diagnostics)
     struct Df2Info { long lo = 0, hi = 0, ring_hi = 0; };
     Df2Info df2_info(int lane) const;
@@ -190,6 +192,11 @@ public:
     void arena_reclaim(double hold_s = 30.0, bool decoding = false);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
     std::vector<int> arena_lent() const;
+    // F-10 / F-11: live expert residency queries (fully resident models always report spilled=false, ratio=1.0, slot_mib=0.0)
+    bool has_spilled_experts() const { return cache_live(); }
+    double expert_residency_ratio() const;
+    double expert_slot_mib() const;
+    static double estimate_static_residency(const Model& m);
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)
     // one window over several lanes (distinct, at most MAXT, one token each): the greedy next token per row, and each

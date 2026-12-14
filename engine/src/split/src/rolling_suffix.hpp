@@ -19,9 +19,42 @@ public:
     static constexpr int max_drafts = 15;
     static constexpr int image_token = 1 << 30;
 
-    RollingSuffix() : ring_(capacity), three_(buckets), six_(buckets) {}
+    struct Policy {
+        size_t min_match = 4;
+        int max_len = max_drafts;
+    };
+
+    RollingSuffix() : ring_(capacity), three_(buckets), six_(buckets) { refresh_env(); }
 
     static bool enabled(int lk) { return lk > 0 && env_int("FNX_ROLLING_SUFFIX", 0) != 0; }
+    static size_t default_min_match() {
+        return static_cast<size_t>(std::clamp<long long>(env_int("FNX_SUFFIX_MIN_MATCH", 4), 3, static_cast<long long>(lookbehind)));
+    }
+    static bool cold_cap_enabled() { return env_int("FNX_SUFFIX_COLD_CAP", 1) != 0; }
+
+    // F-13: Residency-aware wide-window suffix policy.
+    // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 4)
+    // - 0.55 <= residency < 0.85: cap drafts at min(lk, 6)
+    // - residency < 0.55: require match >= max(base_min_match, 6) and cap drafts at min(lk, 4)
+    static Policy policy_for(int lk, double residency = 1.0, size_t base_min_match = default_min_match(),
+                             bool cold_cap = cold_cap_enabled()) {
+        Policy p;
+        p.min_match = std::clamp<size_t>(base_min_match, 3, lookbehind);
+        p.max_len = std::clamp(lk, 0, max_drafts);
+        if (!cold_cap || p.max_len <= 0) return p;
+        if (residency < 0.55) {
+            p.min_match = std::max<size_t>(p.min_match, 6);
+            p.max_len = std::min(p.max_len, 4);
+        } else if (residency < 0.85) {
+            p.max_len = std::min(p.max_len, 6);
+        }
+        return p;
+    }
+
+    void refresh_env() {
+        min_match_ = default_min_match();
+        cold_cap_ = cold_cap_enabled();
+    }
 
     void append_token(int tok) {
         if (tok >= image_token) tok = -1;
@@ -50,8 +83,9 @@ public:
     }
 
     using Draft = std::array<int, max_drafts>;
-    size_t query(const std::vector<int>& ctx, int lk, int d1, Draft& out) const {
-        if (lk <= 0 || ctx.size() < 3) return 0;
+    size_t query(const std::vector<int>& ctx, int lk, int d1, Draft& out, double residency = 1.0) const {
+        const Policy pol = policy_for(lk, residency, min_match_, cold_cap_);
+        if (pol.max_len <= 0 || ctx.size() < pol.min_match) return 0;
         const size_t cap = std::min(ctx.size(), lookbehind);
         const uint64_t oldest = total_written_ > capacity ? total_written_ - capacity : 0;
         size_t best = 0;
@@ -63,6 +97,7 @@ public:
                 if (ctx[i] < 0) return;
                 h = mix(h, ctx[i]);
             }
+            const size_t min_req = std::max(k, pol.min_match);
             for (uint64_t pos : table[h & (buckets - 1)]) {
                 // pos is the first continuation position; zero is never indexed.
                 if (pos < oldest + k || (d1 >= 0 && get(pos) != d1)) continue;
@@ -73,7 +108,7 @@ public:
                     if (tok < 0 || tok != ctx[ctx.size() - len - 1]) break;
                     ++len;
                 }
-                if (len >= k && (len > best || (len == best && pos > newest))) {
+                if (len >= min_req && (len > best || (len == best && pos > newest))) {
                     best = len;
                     newest = pos;
                 }
@@ -81,22 +116,23 @@ public:
         };
         search(six_, 6);
         search(three_, 3);
+        if (best < pol.min_match) return 0;
         size_t n = 0;
-        const size_t limit = std::min(best, static_cast<size_t>(std::min(lk, max_drafts)));
+        const size_t limit = std::min(best, static_cast<size_t>(pol.max_len));
         while (n < limit && newest + n < total_written_ && get(newest + n) >= 0) {
             out[n] = get(newest + n);
             ++n;
         }
         return n;
     }
-    void query(const std::vector<int>& ctx, int lk, int d1, std::vector<int>& result) const {
+    void query(const std::vector<int>& ctx, int lk, int d1, std::vector<int>& result, double residency = 1.0) const {
         Draft out;
-        const size_t n = query(ctx, lk, d1, out);
+        const size_t n = query(ctx, lk, d1, out, residency);
         result.assign(out.begin(), out.begin() + n);
     }
-    std::vector<int> query(const std::vector<int>& ctx, int lk, int d1) const {
+    std::vector<int> query(const std::vector<int>& ctx, int lk, int d1, double residency = 1.0) const {
         Draft out;
-        const size_t n = query(ctx, lk, d1, out);
+        const size_t n = query(ctx, lk, d1, out, residency);
         return {out.begin(), out.begin() + n};
     }
 
@@ -108,6 +144,8 @@ private:
     Table<6> six_;
     uint64_t total_written_ = 0;
     int valid_ = 0, lane_ = -1;
+    size_t min_match_ = 4;
+    bool cold_cap_ = true;
 
     int get(uint64_t pos) const { return ring_[pos & (capacity - 1)]; }
     static uint32_t mix(uint32_t h, uint32_t tok) { return (h * 16777619u) ^ (tok ^ (tok >> 16)); }

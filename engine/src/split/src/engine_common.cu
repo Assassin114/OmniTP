@@ -52,6 +52,50 @@ float h2f(uint16_t h) {
 namespace {
 // Size of each staging half when a snapshot exceeds the pinned budget.
 constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
+
+// F-14: Lightweight CUDA Graph window submit/sync diagnostic counters (FNX_WINDOW_SUBMIT75=1, default 0).
+struct WindowSubmit75Diag {
+    unsigned long n = 0;
+    double submit_ms = 0.0;
+    double gpu_ms = 0.0;
+    double card_skew_ms = 0.0;
+    double wakeup_gap_ms = 0.0;
+    double inter_win_ms = 0.0;
+    unsigned long inter_n = 0;
+    std::chrono::steady_clock::time_point prev_done{};
+
+    void record(double sub_ms, double g_ms, double skew_ms, double sync_wall_ms,
+                std::chrono::steady_clock::time_point sub_start,
+                std::chrono::steady_clock::time_point done_at, const char* tag) {
+        ++n;
+        submit_ms += sub_ms;
+        gpu_ms += g_ms;
+        card_skew_ms += skew_ms;
+        wakeup_gap_ms += std::max(0.0, sync_wall_ms - g_ms);
+        if (prev_done.time_since_epoch().count() != 0) {
+            const double gap = std::chrono::duration<double, std::milli>(sub_start - prev_done).count();
+            if (gap >= 0.0 && gap < 400.0) {
+                inter_win_ms += gap;
+                ++inter_n;
+            }
+        }
+        prev_done = done_at;
+        if (n % 200 == 0) {
+            std::fprintf(stderr,
+                         "fnx: FNX_WINDOW_SUBMIT75 [%s] (%lu windows, mean ms): submit_cpu=%.3f gpu=%.3f card_skew=%.3f wakeup_gap=%.3f inter_gap=%.3f\n",
+                         tag, n, submit_ms / (double) n, gpu_ms / (double) n, card_skew_ms / (double) n,
+                         wakeup_gap_ms / (double) n, inter_n ? inter_win_ms / (double) inter_n : 0.0);
+            n = 0;
+            submit_ms = gpu_ms = card_skew_ms = wakeup_gap_ms = inter_win_ms = 0.0;
+            inter_n = 0;
+        }
+    }
+};
+
+WindowSubmit75Diag& window_submit75_diag(bool batch) {
+    static thread_local WindowSubmit75Diag verify_diag, batch_diag;
+    return batch ? batch_diag : verify_diag;
+}
 }  // namespace
 
 void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key) {
@@ -1075,13 +1119,15 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
 #if FNX_CPU_COLD_BUILD
     // Page allocation can change residency. Match the captured graph's cache key.
     std::optional<CardBuf::ColdWindow> window;
-    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
+    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, (size_t) T);
 #endif
     const bool par_select = qsa_parallel_select(pos_ + T - 1);
     auto slot = [&](CardBuf& b, bool parallel) -> CardBuf::GraphSlot& {
         if constexpr (Sample) return b.sample_graphs[T];
         else return b.win_graphs[T + (parallel ? MAXT : 0)];
     };
+    static const bool sub75_on = env_int("FNX_WINDOW_SUBMIT75", 0) != 0;
+    std::chrono::steady_clock::time_point sub75_start{};
     if (dump) {
         each(upload);
         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
@@ -1114,6 +1160,7 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
             capture(true);
         capture(par_select);
         const auto l0 = std::chrono::steady_clock::now();
+        if (sub75_on) sub75_start = l0;
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
             upload(c, b, m_.cards[c]);
@@ -1124,14 +1171,22 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
     }
     unsigned err = 0;
     float gpu_ms = 0.f;
+    float min_card_ms = 1e30f;
     each([&](int c, CardBuf& b, const CardW&) {
         ck(cudaStreamSynchronize(b.st), "window sync");
         if constexpr (!Sample) err |= h_.err[c];
         float ms = 0.f;
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
+        if (sub75_on) min_card_ms = std::min(min_card_ms, ms);
         last_card_ms[c] = ms;
     });
+    if (sub75_on && !dump) {
+        const auto done_at = std::chrono::steady_clock::now();
+        const double sync_wall_ms = std::chrono::duration<double, std::milli>(done_at - sub75_start).count();
+        const double skew_ms = (NCARD > 1 && min_card_ms <= gpu_ms) ? (double) (gpu_ms - min_card_ms) : 0.0;
+        window_submit75_diag(false).record(last_launch_ms, (double) gpu_ms, skew_ms, sync_wall_ms, sub75_start, done_at, "verify");
+    }
     if constexpr (Sample) {
         if (peer_top) err = tk_.packed[2 * T * TOPK_N];
         else for (int c = 0; c < NCARD; ++c) err |= tk_.err[c];
@@ -1462,7 +1517,7 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
 #if FNX_CPU_COLD_BUILD
     // Page allocation can change residency. Match the captured graph's cache key.
     std::optional<CardBuf::ColdWindow> window;
-    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, tokens.size());
+    if (!Sample && cb_[0]->cold && cache_live()) window.emplace(cb_, (size_t) T);
 #endif
     // the graph slot step() uses for T rows; the layout (each lane's count) is part of the key, and -1 tells it from step()'s
     const bool par_select = parallel_rows(lanes, counts);
@@ -1600,8 +1655,9 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
             }
         }
     }
-    std::chrono::steady_clock::time_point launch_start;
-    if constexpr (Sample) launch_start = std::chrono::steady_clock::now();
+    static const bool sub75_on = env_int("FNX_WINDOW_SUBMIT75", 0) != 0;
+    std::chrono::steady_clock::time_point launch_start{};
+    if (Sample || (sub75_on && !eager)) launch_start = std::chrono::steady_clock::now();
     if (!eager) on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
@@ -1614,16 +1670,28 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
         if constexpr (!Sample) ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
-    if constexpr (Sample) last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launch_start).count();
+    double sub75_submit_ms = 0.0;
+    if (Sample || (sub75_on && !eager)) {
+        sub75_submit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launch_start).count();
+        if constexpr (Sample) last_launch_ms = sub75_submit_ms;
+    }
     unsigned err = 0;
     float gpu_ms = 0.f;
+    float min_card_ms = 1e30f;
     each([&](int c, CardBuf& b, const CardW&) {
         ck(cudaStreamSynchronize(b.st), "verify_rows sync");
         if constexpr (!Sample) err |= h_.err[c];
         float ms = 0.f;
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
+        if (sub75_on) min_card_ms = std::min(min_card_ms, ms);
     });
+    if (sub75_on && !eager) {
+        const auto done_at = std::chrono::steady_clock::now();
+        const double sync_wall_ms = std::chrono::duration<double, std::milli>(done_at - launch_start).count();
+        const double skew_ms = (NCARD > 1 && min_card_ms <= gpu_ms) ? (double) (gpu_ms - min_card_ms) : 0.0;
+        window_submit75_diag(true).record(sub75_submit_ms, (double) gpu_ms, skew_ms, sync_wall_ms, launch_start, done_at, "verify_rows");
+    }
     pos_ = cur.pos;
     tag_ = cur.tag;
     history_ = std::move(cur.history);
@@ -2153,7 +2221,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                 const Tensor* te = m_.tok_embd;
                 const size_t expected_rb = (size_t) (N / 32) * 34u;
                 const size_t vn = mtp_->vocab.size();
-                if (!te || te->row_bytes() != expected_rb || vn == 0 || vn > chain_max_vocab) {
+                if (!te || te->type != T_Q8_0 || te->row_bytes() != expected_rb || vn == 0 || vn > chain_max_vocab) {
                     std::fprintf(stderr, "fnx: MTP graph chain bypass: vocab=%zu limit=%zu\n", vn, chain_max_vocab);
                     cs->failed = true;
                 } else {
@@ -2741,10 +2809,14 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     std::string err;
     std::vector<df2::Round> rounds;
     rounds.reserve(reqs.size());
+    static const bool split_timing = env_int("FNX_DF2_EMA_PURE", 0) != 0 || env_int("FNX_BATCH_TRACE", 0) != 0;
+    double catchup_ms = 0.0;
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
+        const auto tc0 = split_timing ? std::chrono::steady_clock::now() : t0;
         df2_catch_up(r.lane, r.pos0);
+        if (split_timing) catchup_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
         auto& card = *cb_[B.lane_card(r.lane)];
         ck(cudaSetDevice(card.dev), "df2 draft device");
         const float* src = card.df2_window + (size_t) r.row0 * rowf;
@@ -2760,11 +2832,15 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         rounds.push_back({r.lane, n, p0, r.anchor});
         r.valid = B.max_drafts();
     }
+    const auto t_core0 = split_timing ? std::chrono::steady_clock::now() : t0;
     if (!B.run_batch(rounds, err)) throw std::runtime_error("dflash2: " + err);
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
+    const double core_ms = split_timing ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_core0).count() : 0.;
     ck(cudaSetDevice(cb_[0]->dev), "df2 restore device");
     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    last_df2_catchup_ms = catchup_ms;
+    last_df2_core_ms = core_ms;
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
         static double ms[MAXT + 1] = {};
@@ -2787,5 +2863,74 @@ void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this en
 void Engine::df2_defer(const Df2Req&) {}
 void Engine::set_df2_max_drafts(int) {}
 #endif
+
+double Engine::expert_residency_ratio() const {
+#if FNX_27B
+    return 1.0;
+#else
+    const ExpertCache& ec = m_.cards[0].ec;
+    if (ec.n_slots <= 0) return 1.0;
+    const int total = NL * NEXP;
+    if (total <= 0) return 1.0;
+    const int lent = arena_cap_ ? std::max(0, arena_slots_for(0, arena_w_)) : 0;
+    const int live = std::max(0, ec.n_slots - lent);
+    return std::clamp((double) live / (double) total, 0.0, 1.0);
+#endif
+}
+
+double Engine::expert_slot_mib() const {
+#if FNX_27B
+    return 0.0;
+#else
+    const ExpertCache& ec = m_.cards[0].ec;
+    if (ec.n_slots <= 0 || ec.n_pools <= 0) return 0.0;
+    double sum_bytes = 0.0;
+    int sum_layers = 0;
+    for (int l = 0; l < NL; ++l) {
+        const int p = ec.pool_of[l];
+        if (p >= 0 && p < ec.n_pools && ec.slot_bytes[p] > 0) {
+            sum_bytes += (double) ec.slot_bytes[p];
+            ++sum_layers;
+        }
+    }
+    if (sum_layers <= 0) return 0.0;
+    return (sum_bytes / (double) sum_layers) / (1024.0 * 1024.0);
+#endif
+}
+
+double Engine::estimate_static_residency(const Model& m) {
+#if FNX_27B
+    (void) m;
+    return 1.0;
+#else
+    if (m.cards.empty() || m.resident.empty()) return 1.0;
+    const int total = NL * NEXP;
+    if (total <= 0) return 1.0;
+    if (m.experts_placed()) {
+        const ExpertCache& ec = m.cards[0].ec;
+        if (ec.n_slots <= 0) return 1.0;
+        return std::clamp((double) ec.n_slots / (double) total, 0.0, 1.0);
+    }
+    int res_cnt = 0;
+    for (int l = 0; l < NL && l < (int) m.resident.size(); ++l)
+        for (int e = 0; e < NEXP && e < (int) m.resident[(size_t) l].size(); ++e)
+            res_cnt += m.resident[(size_t) l][(size_t) e] != 0 ? 1 : 0;
+    double est = std::clamp((double) res_cnt / (double) total, 0.0, 1.0);
+    // Account for single-pass deferred placement: estimate max resident share that fits card 0's remaining VRAM.
+    double total_exp_bytes = 0.0;
+    const CardW& c0 = m.cards[0];
+    for (const LayerW& L : c0.L)
+        total_exp_bytes += (double) NEXP * (double) (L.gu_e_stride + L.down_e_stride);
+    if (total_exp_bytes > 0.0) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(c0.dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const double reserve_bytes = 2.0 * (double) (1ull << 30);
+            const double avail = std::max(0.0, (double) fr - reserve_bytes);
+            est = std::min(est, std::clamp(avail / total_exp_bytes, 0.0, 1.0));
+        }
+    }
+    return est;
+#endif
+}
 
 }  // namespace fnx

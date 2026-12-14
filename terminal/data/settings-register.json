@@ -71900,7 +71900,7 @@
    "status": "opt-in",
    "default": "0",
    "values": "0 / 1",
-   "note": "根据提示长度和专家驻留调整预填充期间插入解码的间隔，保持计算块大小。显式 FNX_CONC_PASS_ROWS 优先。",
+   "note": "并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。 分块变化可能改变生成结果。",
    "where": {
     "engine/src/split/tools/sfnx.cpp": "\"FNX_CONC_ADAPT\""
    }
@@ -72287,6 +72287,128 @@
    "note": "主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。",
    "where": {
     "engine/src/split/tools/draft_vocab_auto.hpp": "\"FNX_DF2_AUTO_VOCAB\""
+   }
+  },
+  {
+   "name": "FNX_RESIDENCY_DRAFT_GATE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按实时专家驻留率限制并发投机路数。低于设定门限时使用低驻留上限，其余低于 85% 时最多四路。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_RESIDENCY_DRAFT_GATE\""
+   }
+  },
+  {
+   "name": "FNX_DRAFT_MIN_RESIDENCY",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0.55",
+   "values": "0 … 1",
+   "note": "并发投机限流和跳过 MTP 加载使用的驻留率下限。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DRAFT_MIN_RESIDENCY\""
+   }
+  },
+  {
+   "name": "FNX_LOW_RES_DRAFT_SLOTS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 … 16",
+   "note": "低于驻留率门限时的投机路数上限，不超过原有上限。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_LOW_RES_DRAFT_SLOTS\""
+   }
+  },
+  {
+   "name": "FNX_MTP_SKIP_LOW_RESIDENCY",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "满足条件时为 1，其余为 0",
+   "values": "0 / 1",
+   "note": "配置至少四槽且估算驻留率低于门限时跳过 MTP 加载，该进程即使仅剩一路也不再使用 MTP。仅 SM75 双卡 Flash-Next 混合 Q4（GGUF 类型 15，首层门控专家 Q4_K、下投影 Q5_1）、四槽、--spec 4、--lookup 0 且未指定草稿词表时默认开启。显式设置 FNX_BATCH_DRAFT_MAX_SLOTS 或显式关闭 FNX_RESIDENCY_DRAFT_GATE 时不跳过。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_MTP_SKIP_LOW_RESIDENCY\""
+   }
+  },
+  {
+   "name": "FNX_ROWCOST_COLD_INIT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按未驻留专家比例和槽大小估算并发验证成本，启用冷启动拟合和探索退避。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_ROWCOST_COLD_INIT\""
+   }
+  },
+  {
+   "name": "FNX_DF2_EMA_PURE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "仅用 DFlash2 草稿核心耗时更新成本估计，排除延迟补算等开销。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_EMA_PURE\"",
+    "engine/src/split/src/session.cpp": "\"FNX_DF2_EMA_PURE\"",
+    "engine/src/split/src/engine_common.cu": "\"FNX_DF2_EMA_PURE\""
+   }
+  },
+  {
+   "name": "FNX_ROLLING_SUFFIX",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "查表长度大于零时使用滚动后缀索引。",
+   "where": {
+    "engine/src/split/src/rolling_suffix.hpp": "\"FNX_ROLLING_SUFFIX\""
+   }
+  },
+  {
+   "name": "FNX_SUFFIX_MIN_MATCH",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4",
+   "values": "3 … 64",
+   "note": "滚动后缀至少匹配的词元数。",
+   "where": {
+    "engine/src/split/src/rolling_suffix.hpp": "\"FNX_SUFFIX_MIN_MATCH\""
+   }
+  },
+  {
+   "name": "FNX_SUFFIX_COLD_CAP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "仅用于滚动后缀。驻留率低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。",
+   "where": {
+    "engine/src/split/src/rolling_suffix.hpp": "\"FNX_SUFFIX_COLD_CAP\""
+   }
+  },
+  {
+   "name": "FNX_WINDOW_SUBMIT75",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "每 200 个图执行窗口报告提交、显卡计算、卡间耗时差、唤醒间隔和窗口间隔的均值。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_WINDOW_SUBMIT75\""
    }
   }
  ]

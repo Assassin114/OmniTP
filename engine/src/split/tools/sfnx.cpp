@@ -531,29 +531,50 @@ struct Server {
     std::vector<CoReq> co_pending_;
     std::unique_ptr<fnx::BatchDecoder> dec;
     const int draft_max_slots_ = env_int_range("FNX_BATCH_DRAFT_MAX_SLOTS", 4, 0, MAX_SLOTS);
+    const bool residency_draft_gate_ = fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 0) != 0;
+    const double draft_min_residency_ = std::clamp(fnx::env_num("FNX_DRAFT_MIN_RESIDENCY", 0.55), 0.0, 1.0);
+    const int low_res_draft_slots_ = env_int_range("FNX_LOW_RES_DRAFT_SLOTS", 1, 0, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
     const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
     const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", 0) != 0;
+    const bool conc_adapt_explicit_ = std::getenv("FNX_CONC_ADAPT") != nullptr;
     const bool mtp_resync_ = fnx::env_int("FNX_MTP_RESYNC", 0) != 0;
     const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", 2, 1, MAX_SLOTS);
     const int force_pass_rows_ = env_int_range("FNX_FORCE_PASS_ROWS", 0, 0, INT_MAX);   // prefill parity tests
 
-    // The pass size controls numerical reduction order. Adapt only the
-    // frequency of interleaved decode, never the matrix shape.
+    // F-11: Dynamic concurrent draft gate aware of live expert residency.
+    int eff_draft_max_slots() const {
+        if (!residency_draft_gate_) return draft_max_slots_;
+        return sfnx::residency_draft_max_slots(draft_max_slots_, e.expert_residency_ratio(), residency_draft_gate_,
+                                               draft_min_residency_, low_res_draft_slots_);
+    }
+
+    // F-10: Pass the adapted pass-row ceiling directly to Engine::set_pass_rows() so spilled models
+    // avoid re-streaming cold experts 8x per 4K prompt under concurrent prefill. Resident models keep
+    // the original 512-row pass unless FNX_CONC_ADAPT is explicitly set.
     int configure_read(int prompt_len) {
-        const int rows = force_pass_rows_ ? force_pass_rows_ : (any_decoding() ? conc_pass_rows_ : 0);
-        e.set_pass_rows(rows);
-        if (!rows || !conc_adapt_ || force_pass_rows_ || conc_pass_explicit_) return 1;
-        return std::max(1, pick_pass_rows(prompt_len) / rows);
+        if (force_pass_rows_) {
+            e.set_pass_rows(force_pass_rows_);
+            return 1;
+        }
+        if (!any_decoding()) {
+            e.set_pass_rows(0);
+            return 1;
+        }
+        if (!conc_adapt_ || conc_pass_explicit_) {
+            e.set_pass_rows(conc_pass_rows_);
+            return 1;
+        }
+        const int eff_rows = pick_pass_rows(prompt_len);
+        e.set_pass_rows(eff_rows);
+        return 1;
     }
 
     int pick_pass_rows(int prompt_len) const {
-        const fnx::ExpertCache& ec = m.cards[0].ec;
-        bool arena_lending = false;
-        for (int v : e.arena_lent()) arena_lending = arena_lending || v > 0;
-        const bool spilled = (ec.n_slots > 0) && (!m.arena || !ec.arena_full || arena_lending);
+        const bool spilled = e.has_spilled_experts();
         const int pf_rows = query_pf_pass_rows(e);
-        return sfnx::adaptive_conc_pass_rows(prompt_len, spilled, pf_rows, conc_pass_rows_, conc_adapt_, conc_pass_explicit_);
+        return sfnx::adaptive_conc_pass_rows(prompt_len, spilled, pf_rows, conc_pass_rows_, conc_adapt_, conc_pass_explicit_,
+                                             conc_adapt_explicit_);
     }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -614,7 +635,7 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && a.K > 0 && draft_max_slots_ > 0 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, a.eos, fnx::batch_drafts(), cache->suffix);
-        e.warm_graphs(dec ? std::min(draft_max_slots_, fnx::MAXT - 1) : 0);
+        e.warm_graphs(dec ? std::min(eff_draft_max_slots(), fnx::MAXT - 1) : 0);
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -763,7 +784,8 @@ struct Server {
         }
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
-        const bool use_dec = dec && sfnx::use_batch_drafts((int) rows.size(), draft_max_slots_, fnx::MAXT,
+        const int eff_max_slots = eff_draft_max_slots();
+        const bool use_dec = dec && sfnx::use_batch_drafts((int) rows.size(), eff_max_slots, fnx::MAXT,
             std::all_of(rows.begin(), rows.end(), [&](int i) { return slots[(size_t) i].mtp_synced; }));
         if (use_dec) {
             std::vector<fnx::BatchLane*> ls;
@@ -922,7 +944,7 @@ struct Server {
         flush_output();
         // O-14.1: When active concurrency drops back within draft_max_slots_ under MTP, resync all active lanes
         // in a single 1-step batched draft call so speculative drafting resumes on the next window instead of staying locked out.
-        if (mtp_resync_ && dec && !stateless_drafter && !resync_rows.empty() && (int) resync_rows.size() <= draft_max_slots_) {
+        if (mtp_resync_ && dec && !stateless_drafter && !resync_rows.empty() && (int) resync_rows.size() <= eff_max_slots) {
             std::vector<fnx::Engine::DraftReq> rq;
             std::vector<int> rq_slots;
             rq.reserve(resync_rows.size());
@@ -1215,7 +1237,7 @@ struct Server {
         const bool more = !is_eos(tok, a.eos) && r.max_new > 1;
         const int busy_before = (int) std::count_if(slots.begin(), slots.end(), [](const Slot& o) { return o.decoding; });
         const bool mtp_draft = dec && more && fnx::batch_drafts() == fnx::BatchDrafts::mtp && !e.df2_on();
-        sl.mtp_synced = !mtp_draft || busy_before < draft_max_slots_;
+        sl.mtp_synced = !mtp_draft || busy_before < eff_draft_max_slots();
         const int last_prompt_pos = e.lane_pos(sl.lane) - 1;
         if (more && e.df2_on()) {
             // The first target step's tap would otherwise be overwritten by the next lane's step.
@@ -1512,11 +1534,35 @@ int main(int argc, char** argv) {
             throw std::runtime_error("DFlash2 is unavailable in this build");
 #endif
         } else if (a.K > 0) {
-            mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
-            size_t head_bytes = 0;
-            for (const auto& card : mtp->cards)
-                head_bytes += size_t(card.dv1 - card.dv0) * card.head.row_bytes;
-            std::fprintf(stderr, "sfnx: MTP: %zu draft tokens, %zu head bytes across cards\n", mtp->vocab.size(), head_bytes);
+            bool skip_default = false;
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && FNX_NCARD == 2
+            if (m->g.has("general.file_type") && m->g.num("general.file_type") == 15) {
+                const auto* gate = m->g.find("blk.0.ffn_gate_exps.weight");
+                const auto* down = m->g.find("blk.0.ffn_down_exps.weight");
+                const bool mixed_q4 = gate && down && gate->type == fnx::T_Q4_K && down->type == fnx::T_Q5_1;
+                skip_default = sfnx::auto_skip_mtp(mixed_q4, a.batch, a.K, a.lookup, !a.draft_vocab.empty());
+            }
+#endif
+            const bool skip_low_res_mtp = fnx::env_int("FNX_MTP_SKIP_LOW_RESIDENCY", skip_default ? 1 : 0) != 0;
+            const bool explicit_force_mtp = std::getenv("FNX_BATCH_DRAFT_MAX_SLOTS") != nullptr ||
+                                            (std::getenv("FNX_RESIDENCY_DRAFT_GATE") != nullptr &&
+                                             fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 0) == 0);
+            if (skip_low_res_mtp && !explicit_force_mtp && a.batch >= 4) {
+                const double min_res = std::clamp(fnx::env_num("FNX_DRAFT_MIN_RESIDENCY", 0.55), 0.0, 1.0);
+                const double est_res = fnx::Engine::estimate_static_residency(*m);
+                if (est_res < min_res) {
+                    std::fprintf(stderr, "sfnx: FNX_MTP_SKIP_LOW_RESIDENCY=1: batch=%d est_residency=%.3f < %.3f, skipping MTP weights to preserve hot experts\n",
+                                 a.batch, est_res, min_res);
+                    a.K = 0;
+                }
+            }
+            if (a.K > 0) {
+                mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+                size_t head_bytes = 0;
+                for (const auto& card : mtp->cards)
+                    head_bytes += size_t(card.dv1 - card.dv0) * card.head.row_bytes;
+                std::fprintf(stderr, "sfnx: MTP: %zu draft tokens, %zu head bytes across cards\n", mtp->vocab.size(), head_bytes);
+            }
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);

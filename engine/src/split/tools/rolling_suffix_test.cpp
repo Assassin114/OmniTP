@@ -17,18 +17,21 @@ static void add(RollingSuffix& r, Tokens seq) {
     r.append_boundary();
     r.append_tokens(seq.data(), seq.size());
 }
-static void toggle(const char* value) {
+static void set_env(const char* name, const char* value) {
 #ifdef _WIN32
-    _putenv_s("FNX_ROLLING_SUFFIX", value);
+    _putenv_s(name, value);
 #else
-    if (*value) setenv("FNX_ROLLING_SUFFIX", value, 1);
-    else unsetenv("FNX_ROLLING_SUFFIX");
+    if (*value) setenv(name, value, 1);
+    else unsetenv(name);
 #endif
 }
+static void toggle(const char* value) { set_env("FNX_ROLLING_SUFFIX", value); }
 
 // Small histories stay within the tables' associativity. Compare selection
 // and truncation with a linear scan that knows nothing about either hash.
-static void check_reference() {
+static void check_reference(size_t min_match) {
+    set_env("FNX_SUFFIX_MIN_MATCH", std::to_string(min_match).c_str());
+    set_env("FNX_SUFFIX_COLD_CAP", "1");
     std::mt19937 rng(8651);
     RollingSuffix index;
     for (int trial = 0; trial < 100; ++trial) {
@@ -39,16 +42,16 @@ static void check_reference() {
             history.push_back(i % 19 == 0 ? -1 : token);
         }
         add(index, history);
-        for (size_t end = 3; end <= history.size(); ++end) {
+        for (size_t end = min_match; end <= history.size(); ++end) {
             Tokens ctx(history.begin(), history.begin() + end);
             const int lk = static_cast<int>(rng() % 16);
             const int d1 = rng() % 2 ? -1 : base + static_cast<int>(rng() % 12);
             size_t best = 0, pos = 0;
-            for (size_t p = 3; p < history.size(); ++p) {
+            for (size_t p = min_match; p < history.size(); ++p) {
                 if (history[p] < 0 || (d1 >= 0 && history[p] != d1)) continue;
                 size_t n = 0;
                 while (n < std::min({end, p, size_t(64)}) && ctx[end-1-n] >= 0 && ctx[end-1-n] == history[p-1-n]) ++n;
-                if (n >= 3 && n >= best) {
+                if (n >= min_match && n >= best) {
                     best = n;
                     pos = p;
                 }
@@ -59,16 +62,21 @@ static void check_reference() {
             check(index.query(ctx, lk, d1) == expected, "linear reference");
         }
     }
+    set_env("FNX_SUFFIX_MIN_MATCH", "");
 }
 
 int main() {
-    check_reference();
+    check_reference(3);
+    check_reference(4);
     toggle("");
     check(!RollingSuffix::enabled(15), "default toggle");
     toggle("1");
     check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0), "enabled toggle");
     toggle("0");
     check(!RollingSuffix::enabled(15), "disabled toggle");
+
+    // Legacy 3-gram coverage with explicit FNX_SUFFIX_MIN_MATCH=3
+    set_env("FNX_SUFFIX_MIN_MATCH", "3");
     RollingSuffix r;
     add(r, {1,2,3,4,5,6,7,8,9});
     add(r, {4,5,6,42});
@@ -111,12 +119,44 @@ int main() {
     r.record(0, a, a.size(), &next, 1);
     check(r.query(a, 15, -1) == Tokens({24}) && r.query(b, 15, -1).empty(), "interleaved lanes");
 
+    // F-13: Default min_match=4 and residency-aware cold-expert window capping (FNX_SUFFIX_COLD_CAP)
+    set_env("FNX_SUFFIX_MIN_MATCH", "");
+    set_env("FNX_SUFFIX_COLD_CAP", "");
+    check(RollingSuffix::default_min_match() == 4, "default min_match is 4");
+    check(RollingSuffix::cold_cap_enabled(), "default cold_cap is enabled");
+    RollingSuffix rf;
+    add(rf, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35});
+    // 3-gram match is rejected under default min_match=4, while 4-gram match succeeds.
+    check(rf.query({10, 11, 12}, 15, -1, 1.0).empty(), "min_match=4 rejects 3-gram");
+    check(rf.query({10, 11, 12, 13}, 15, -1, 1.0) == Tokens({14, 15, 16, 17}), "min_match=4 accepts 4-gram");
+    // Full 15-token wide window at high residency (>= 0.85) with d1 consensus gate.
+    Tokens long_ctx{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+    check(rf.query(long_ctx, 15, 26, 1.0).size() == 10, "high residency allows wide window up to available/15");
+    check(rf.query(long_ctx, 15, 999, 1.0).empty(), "d1 consensus gate blocks mismatch on wide window");
+    // Exact 15-token cap test using 40-token sequence.
+    add(rf, seq);
+    check(rf.query(ctx, 15, 120, 0.90) == Tokens(seq.begin() + 20, seq.begin() + 35), "residency >=0.85 allows 15");
+    check(rf.query(ctx, 15, 120, 0.75) == Tokens(seq.begin() + 20, seq.begin() + 26), "mid residency [0.65,0.85) caps at 6");
+    check(rf.query(ctx, 5, 120, 0.75) == Tokens(seq.begin() + 20, seq.begin() + 25), "mid residency respects min(lk, 6)");
+    check(rf.query(ctx, 15, 120, 0.42) == Tokens(seq.begin() + 20, seq.begin() + 24), "low residency <0.55 caps >=6 match at 4");
+    check(rf.query(ctx, 3, 120, 0.42) == Tokens(seq.begin() + 20, seq.begin() + 23), "low residency respects min(lk, 4)");
+    // Low residency (< 0.55) requires match >= 6: 4-gram and 5-gram matches must be rejected.
+    check(rf.query({10, 11, 12, 13}, 15, 14, 0.42).empty(), "low residency rejects 4-gram match");
+    check(rf.query({10, 11, 12, 13, 14}, 15, 15, 0.42).empty(), "low residency rejects 5-gram match");
+    check(rf.query({10, 11, 12, 13, 14, 15}, 15, 16, 0.42) == Tokens({16, 17, 18, 19}), "low residency accepts 6-gram up to 4");
+    // Disabling FNX_SUFFIX_COLD_CAP restores full 15-token wide window even at low residency.
+    set_env("FNX_SUFFIX_COLD_CAP", "0");
+    rf.refresh_env();
+    check(rf.query(ctx, 15, 120, 0.42) == Tokens(seq.begin() + 20, seq.begin() + 35), "FNX_SUFFIX_COLD_CAP=0 disables cap");
+    set_env("FNX_SUFFIX_COLD_CAP", "");
+    rf.refresh_env();
+
     constexpr int samples = 100000;
     volatile int checksum = 0;
     RollingSuffix::Draft draft;
     auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < samples; ++i) {
-        auto n = r.query(ctx, 15, (i & 1) ? -1 : 120, draft);
+        auto n = rf.query(ctx, 15, (i & 1) ? -1 : 120, draft, 1.0);
         checksum += draft[n - 1];
     }
     double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / samples;
