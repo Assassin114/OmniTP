@@ -30,7 +30,7 @@ inline int compute_df2_max_drafts(int K, int batch, int max_t, int k_drafts) {
     return std::max(1, std::min({K, k_drafts, per_batch}));
 }
 
-// O-14.2 / F-10: Adaptive concurrent prefill chunking policy (FNX_CONC_ADAPT, default 0).
+// O-14.2 / F-10: Adaptive concurrent prefill chunking policy (FNX_CONC_ADAPT, default on for sm_75 TP2 Flash-Next arena spills).
 // Spilled / low-residency models raise pass rows to pf_rows (4096/8192) to avoid cold-expert thrashing;
 // resident models keep base_pass_rows unless resident_adapt is explicitly enabled (e.g., explicit FNX_CONC_ADAPT=1),
 // in which case they tier by incoming prompt length (512 / 1024 / 2048).

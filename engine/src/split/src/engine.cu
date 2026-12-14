@@ -518,7 +518,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         const long long def_reserve = pf_default_arena_reserve_mib(FNX_ARCH, tot_min, FNX_Q4_35B != 0, lanes);
         const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", def_reserve);
-        if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
+        if (reserve_mib < 0 || reserve_mib > 65536)
+            throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want 0..65536 MiB, got " + std::to_string(reserve_mib));
         arena_reserve = (size_t) reserve_mib << 20;
         const long long step_mib = env_int("FNX_ARENA_STEP_MIB", 64);
         if (step_mib < 0 || step_mib > 65536)
@@ -610,14 +611,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fputc('\n',stderr);
     }
     if (fnx_auto_pick) {
+        const long long single_4k_sw = env_int("FNX_PF_SINGLE_4K", 0);
+        if (single_4k_sw != 0 && single_4k_sw != 1)
+            throw std::runtime_error("FNX_PF_SINGLE_4K: want 0 or 1, got " + std::to_string(single_4k_sw));
+        const bool single_4k = single_4k_sw != 0;
+        const long long arena_rows = env_int("FNX_PF_ARENA_ROWS", 4096);
+        if (arena_rows != 4096 && arena_rows != 8192 && arena_rows != 16384)
+            throw std::runtime_error("FNX_PF_ARENA_ROWS: want 4096, 8192 or 16384, got " + std::to_string(arena_rows));
         const int own_min = extra_pages + 1;
         const int own_pages = m.arena ? (int) std::clamp(env_int("FNX_ARENA_BASE_PAGES", own_min),
                                                         (long long) own_min, (long long) n_pages) : n_pages;
         const size_t reserve = arena_reserve;
         // Account for the raw-key ring separately from the measured prompt buffers.
         const size_t ring_bytes = (size_t) 8192 * QSA_KEY * sizeof(uint16_t);
+        if (!FNX_Q4_35B && m.arena && !m.experts_placed() && !std::getenv("FNX_EXPERT_RAM_GIB") &&
+            env_int("FNX_Q2_DYNAMIC_RAM", 0) != 0) {
+            // Refine dynamic host budget against exact post-dense/post-MTP/post-decode free VRAM so pf_c_ = 4096 fits in 1 pass.
+            const size_t pf_4k_bytes = (size_t) (single_4k ? 1034 : 1314) << 20;
+            double max_spill_gib = 0.0;
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(cb_[c]->dev), "set for dynamic Q2 RAM");
+                size_t free = 0, total = 0;
+                ck(cudaMemGetInfo(&free, &total), "dynamic Q2 RAM");
+                const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
+                const size_t non_exp = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes + pf_4k_bytes + (32ull << 20);
+                size_t tot_exp_c = 0;
+                for (int l = 0; l < NL; ++l)
+                    tot_exp_c += (size_t) NEXP * (m.cards[c].L[(size_t) l].gu_e_stride + m.cards[c].L[(size_t) l].down_e_stride);
+                max_spill_gib = std::max(max_spill_gib, pf_q2_dynamic_ram_gib(free, tot_exp_c, non_exp, NCARD));
+            }
+            m.auto_ram_gib = max_spill_gib;
+            m.ram_extra = 0;
+            m.choose_residency(true);
+            m.plan_experts();
+        }
         size_t budget = SIZE_MAX;
         size_t evict_budget = m.arena ? SIZE_MAX : 0;
+        size_t full_evict_budget = m.arena ? SIZE_MAX : 0;
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set for Flash-Next prompt budget");
             size_t free = 0, total = 0;
@@ -630,6 +660,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 const ExpertCache& ec = m.cards[c].ec;
                 if (ec.arena_pool < 0 || ec.n_slots <= 0) {
                     evict_budget = 0;
+                    full_evict_budget = 0;
                     continue;
                 }
                 // Only allocated pools are missing from free. Keep a working set plus transient space.
@@ -641,9 +672,21 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 const size_t avail = free > SIZE_MAX - alloc_experts ? SIZE_MAX : free + alloc_experts;
                 const size_t floor_margin = margin > SIZE_MAX - min_experts ? SIZE_MAX : margin + min_experts;
                 evict_budget = std::min(evict_budget, pf_free_after_arena(avail, floor_margin));
+                const size_t full_kv = (size_t) n_pages * cb_[c]->pg.page * sizeof(uint16_t);
+                const size_t full_margin = (margin - kv) + std::max(kv, full_kv);
+                const size_t full_floor = full_margin > SIZE_MAX - min_experts ? SIZE_MAX : full_margin + min_experts;
+                full_evict_budget = std::min(full_evict_budget, pf_free_after_arena(avail, full_floor));
             }
         }
-        const PfPick pick = m.arena ? pf_pick_fnx_arena(budget, evict_budget) : pf_pick_fnx(budget, 0);
+        int eff_arena_rows = (int) arena_rows;
+        if (m.arena) {
+            if (eff_arena_rows >= 16384 && (kFnxPfPick16k.mib << 20) > full_evict_budget) eff_arena_rows = 8192;
+            if (eff_arena_rows >= 8192 && (874ull << 20) > full_evict_budget) eff_arena_rows = 4096;
+        }
+        PfPick pick = m.arena ? pf_pick_fnx_arena(budget, evict_budget, eff_arena_rows, single_4k)
+                              : pf_pick_fnx(budget, 0, single_4k);
+        if (single_4k && m.arena && !m.experts_placed() && m.cards.front().L.front().gu_e.type == T_Q2_0)
+            pick = pf_q2_single_floor(pick, full_evict_budget);
         pf_c_ = pick.rows;
         pf_pass_pick_ = pick.pass;
         pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;
@@ -661,7 +704,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (!FNX_Q4_35B && m.arena && m.cards[0].ec.n_slots > 0) {
         size_t prompt_mib = kPfPicks[0].mib;
         const int pass = (int) env_int("FNX_PF_PASS", pf_pass_pick_ ? pf_pass_pick_ : 4);
-        if (fnx_sm75_tp2 && pf_c_ <= 4096 && pass <= 4) {
+        if (fnx_sm75_tp2 && pf_c_ <= 4096 && pass <= PF_PASS) {
+            if (pf_c_ <= kFnxPfPick16k.rows && pass <= kFnxPfPick16k.pass)
+                prompt_mib = std::min(prompt_mib, kFnxPfPick16k.mib);
             for (const PfPick& pick : kFnxPfPicks)
                 if (pick.rows >= pf_c_ && pick.pass >= pass) prompt_mib = std::min(prompt_mib, pick.mib);
         } else {
@@ -785,8 +830,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     if (!m.arena && std::getenv("FNX_KV_EXPAND_RESERVE_MIB")) {
         const long long reserve_mib = env_int("FNX_KV_EXPAND_RESERVE_MIB", 512);
-        if (reserve_mib < 0)
-            throw std::runtime_error("FNX_KV_EXPAND_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
+        if (reserve_mib < 0 || reserve_mib > 65536)
+            throw std::runtime_error("FNX_KV_EXPAND_RESERVE_MIB: want 0..65536 MiB, got " + std::to_string(reserve_mib));
         const size_t reserve = (size_t) reserve_mib << 20;
         int fit_pages = INT32_MAX;
         for (int c = 0; c < NCARD; ++c) {

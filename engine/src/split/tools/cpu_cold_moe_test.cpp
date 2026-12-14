@@ -1,4 +1,5 @@
 #include "cpu_cold_moe.hpp"
+#include "pf_cpu_cold.cuh"
 #include "tensor_convert.hpp"
 #include <array>
 #include <chrono>
@@ -300,6 +301,293 @@ void stress() {
               cycles /
                   std::chrono::duration<double>(Clock::now() - start).count());
 }
+
+void hetero_prefill_three_engine_test() {
+  // 1. Switch resolution: default 0, auto/-1 by quant (XL=4, IQ3=2, Q2_0=0), explicit 1..64, invalid throws.
+  require(pf_resolve_cpu_cold_max_k(nullptr, T_Q4_K) == 0 &&
+              pf_resolve_cpu_cold_max_k("", T_Q4_K) == 0 &&
+              pf_resolve_cpu_cold_max_k("0", T_Q4_K) == 0,
+          "F-28: default FNX_PF_CPU_COLD_MAX_K must be 0");
+  require(pf_resolve_cpu_cold_max_k("auto", T_Q4_K) == 4 &&
+              pf_resolve_cpu_cold_max_k("-1", T_Q5_K) == 4 &&
+              pf_resolve_cpu_cold_max_k("auto", T_IQ4_XS) == 4 &&
+              pf_resolve_cpu_cold_max_k("auto", T_IQ3_XXS) == 2 &&
+              pf_resolve_cpu_cold_max_k("-1", T_IQ3_S) == 2 &&
+              pf_resolve_cpu_cold_max_k("auto", T_Q2_0) == 0 &&
+              pf_resolve_cpu_cold_max_k("2", T_Q2_0) == 2 &&
+              pf_resolve_cpu_cold_max_k("24", T_Q4_K, 64) == 24,
+          "F-28: auto/-1/explicit K resolution mismatch");
+  for (const char *bad : {"-2", "65", "abc", "4x"}) {
+    bool threw = false;
+    try {
+      (void)pf_resolve_cpu_cold_max_k(bad, T_Q4_K, 64);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    require(threw, "F-28: invalid FNX_PF_CPU_COLD_MAX_K was not rejected");
+  }
+
+  // 2. Greedy ascending (1 <= cnt[e] <= K), dynamic shadow watermark sum(150 + 25*cnt) <= 0.85 * T_gpu_window,
+  //    stage_in / gpu_jobs exclusion, and pair_id = t * TOPK + k global mutual exclusivity.
+  constexpr int n_exp = 16, topk = 4, C = 12, P = C * topk;
+  // Experts 0..3 resident (slot >= 0), experts 4..15 cold (slot = -1); expert 11 already staged in VRAM.
+  int slot_of[n_exp];
+  for (int e = 0; e < n_exp; ++e)
+    slot_of[e] = e < 4 ? e : -1;
+  bool already_staged[n_exp] = {};
+  already_staged[11] = true;
+
+  // Build deterministic routing topi[P] with controlled hit counts:
+  //   e=0 (resident): 12, e=1 (resident): 10, e=2 (resident): 6
+  //   e=4 (cold): 0 (unhit), e=5 (cold): 3, e=6 (cold): 1, e=7 (cold): 2,
+  //   e=8 (cold): 4, e=9 (cold): 6 (> K=4, stays on GPU), e=10 (cold): 1,
+  //   e=11 (cold but already_staged): 1 (stays on GPU), e=12 (cold): 2 -> sum = 48 = P.
+  const int target_cnt[n_exp] = {12, 10, 6, 0, 0, 3, 1, 2, 4, 6, 1, 1, 2, 0, 0, 0};
+  std::vector<int> topi;
+  topi.reserve(P);
+  for (int e = 0; e < n_exp; ++e)
+    for (int k = 0; k < target_cnt[e]; ++k)
+      topi.push_back(e);
+  require((int)topi.size() == P, "test routing size");
+  // Shuffle topi deterministically so tokens & topk slots are interleaved realistically.
+  std::mt19937 shuf_rng(42);
+  std::shuffle(topi.begin(), topi.end(), shuf_rng);
+  int cnt_h[n_exp] = {};
+  for (int p = 0; p < P; ++p)
+    ++cnt_h[topi[p]];
+  for (int e = 0; e < n_exp; ++e)
+    require(cnt_h[e] == target_cnt[e], "cnt_h tally");
+
+  // Eligible cold candidates for K=4 (excluding resident 0..3, unhit 4, >K 9, already_staged 11):
+  //   cnt=1: e=6 (175 us), e=10 (175 us)
+  //   cnt=2: e=7 (200 us), e=12 (200 us)
+  //   cnt=3: e=5 (225 us)
+  //   cnt=4: e=8 (250 us)
+  // Set fixed T_gpu_window = 900.0 us -> 0.85 * 900 = 765.0 us:
+  //   e=6 (175) + e=10 (175 -> 350) + e=7 (200 -> 550) + e=12 (200 -> 750 <= 765) accepted!
+  //   Next is e=5 (225 -> 975 > 765) -> stopped by watermark!
+  bool is_cpu[n_exp] = {};
+  int cnt_gpu[n_exp] = {};
+  std::vector<ColdRoute> tasks(P);
+  std::vector<int> uniq_toks(C), pair_ids(P), tok_map(C);
+  const auto sp = pf_plan_hetero_cold_split(
+      n_exp, topk, C, /*max_k=*/4, /*max_cpu_pairs=*/P, slot_of, cnt_h,
+      topi.data(), /*expert_bytes=*/1536 * 1024, is_cpu, cnt_gpu, tasks.data(),
+      uniq_toks.data(), pair_ids.data(), tok_map.data(), already_staged,
+      nullptr, /*fixed_gpu_window_us=*/900.0);
+
+  require(sp.n_cpu_jobs == 4 && sp.n_cpu_pairs == (1 + 1 + 2 + 2) &&
+              std::abs(sp.cpu_est_us - 750.0) < 1e-6 &&
+              sp.cpu_est_us <= 0.85 * sp.gpu_window_us,
+          "F-28: greedy ascending + watermark cap mismatch");
+  require(is_cpu[6] && is_cpu[10] && is_cpu[7] && is_cpu[12] &&
+              !is_cpu[5] && !is_cpu[8] && !is_cpu[9] && !is_cpu[11] &&
+              !is_cpu[0] && !is_cpu[4],
+          "F-28: wrong experts assigned to cpu_jobs");
+
+  // Verify global mutual exclusivity & exact cover of pair_id = t * topk + k across CPU and GPU:
+  std::vector<int> pair_owner(P, 0); // +1 = GPU, +2 = CPU
+  for (int p = 0; p < P; ++p) {
+    const int e = topi[p];
+    if (cnt_gpu[e] > 0)
+      pair_owner[p] += 1;
+  }
+  for (int r = 0; r < sp.n_cpu_pairs; ++r) {
+    const int pid = tasks[r].out;
+    require(pid == pair_ids[r] && pid >= 0 && pid < P, "F-28: invalid pair_id");
+    require(uniq_toks[tasks[r].token] == pid / topk, "F-28: compacted token mapping mismatch");
+    pair_owner[pid] += 2;
+  }
+  for (int p = 0; p < P; ++p)
+    require(pair_owner[p] == 1 || pair_owner[p] == 2,
+            "F-28: pair_id is either missing or written by BOTH CPU and GPU!");
+  for (int e = 0; e < n_exp; ++e)
+    require(is_cpu[e] ? cnt_gpu[e] == 0 : cnt_gpu[e] == cnt_h[e],
+            "F-28: cnt_gpu exclusion mismatch");
+
+  // Also test dynamic physical GPU window estimator (fixed_gpu_window_us = -1.0):
+  const auto sp_dyn = pf_plan_hetero_cold_split(
+      n_exp, topk, C, /*max_k=*/4, /*max_cpu_pairs=*/P, slot_of, cnt_h,
+      topi.data(), /*expert_bytes=*/16 * 1024 * 1024, is_cpu, cnt_gpu,
+      tasks.data(), uniq_toks.data(), pair_ids.data(), tok_map.data(),
+      already_staged, nullptr, -1.0);
+  require(sp_dyn.n_cpu_jobs == 6 && sp_dyn.n_cpu_pairs == 13 &&
+              sp_dyn.cpu_est_us <= 0.85 * sp_dyn.gpu_window_us,
+          "F-28: dynamic GPU window split mismatch");
+
+  // 3. Three-engine numerical precision (< 1e-4) + 2-card concurrent 8-thread dispatch + (l & 1) double buffering
+  //    + sub-batching past cold_max_rows (K = 20 > 16):
+  constexpr int H = 256, F = 64, E = 6, TK = 3, Toks = 24, Pairs = Toks * TK;
+  constexpr size_t gu_blk = 144, dn_blk = 34; // Q4_K gate/up, Q8_0 down
+  constexpr size_t gu_row = (H / 256) * gu_blk, dn_row = (F / 32) * dn_blk;
+  constexpr size_t gu_exp_bytes = 2 * F * gu_row, dn_exp_bytes = H * dn_row;
+
+  std::mt19937 wrng(20261214);
+  std::vector<uint8_t> card_gu[2], card_dn[2];
+  const char *gu_ptrs[2][E]{}, *dn_ptrs[2][E]{};
+  std::vector<ColdLayer> layers[2];
+  for (int c = 0; c < 2; ++c) {
+    card_gu[c].resize(E * gu_exp_bytes);
+    card_dn[c].resize(E * dn_exp_bytes);
+    for (int e = 0; e < E; ++e) {
+      uint8_t *gbase = card_gu[c].data() + e * gu_exp_bytes;
+      for (size_t off = 0; off < gu_exp_bytes; off += gu_blk) {
+        sethalf(gbase + off, 0.0078125f * (1 + (e % 3)));
+        sethalf(gbase + off + 2, 0.00390625f);
+        for (int b = 4; b < 16; ++b)
+          gbase[off + b] = uint8_t(1 + ((e + b + c) & 3));
+        for (size_t b = 16; b < gu_blk; ++b)
+          gbase[off + b] = uint8_t(wrng() & 0x77);
+      }
+      uint8_t *dbase = card_dn[c].data() + e * dn_exp_bytes;
+      for (size_t off = 0; off < dn_exp_bytes; off += dn_blk) {
+        sethalf(dbase + off, 0.0078125f);
+        for (int b = 2; b < 34; ++b)
+          dbase[off + b] = int8_t((int(wrng() % 19) - 9));
+      }
+      gu_ptrs[c][e] = reinterpret_cast<const char *>(gbase);
+      dn_ptrs[c][e] = reinterpret_cast<const char *>(dbase);
+    }
+    // 2 layers to exercise (l & 1) double-buffer rotation
+    layers[c].push_back({gu_ptrs[c], dn_ptrs[c], T_Q4_K, T_Q8_0, gu_row, dn_row});
+    layers[c].push_back({gu_ptrs[c], dn_ptrs[c], T_Q4_K, T_Q8_0, gu_row, dn_row});
+  }
+
+  // Construct two concurrent 8-worker prefill-only pools (mail = nullptr, decode inactive).
+  CpuColdMoE pool0(ColdBuffers{}, layers[0], H, F, 16, 8, 0);
+  CpuColdMoE pool1(ColdBuffers{}, layers[1], H, F, 16, 8, 1);
+  require(!pool0.active() && !pool1.active(), "F-28: prefill pools must stay inactive for decode");
+
+  // Double buffers [l & 1] per card
+  std::vector<ColdWire> pf_cpu_xq[2][2];
+  std::vector<float> pf_cpu_out[2][2];
+  std::vector<ColdRoute> pf_cpu_tasks[2][2];
+  for (int c = 0; c < 2; ++c)
+    for (int buf = 0; buf < 2; ++buf) {
+      pf_cpu_xq[c][buf].resize(Toks * (H / 32));
+      pf_cpu_out[c][buf].resize(Pairs * H);
+      pf_cpu_tasks[c][buf].resize(Pairs);
+    }
+
+  const int slots_e[E] = {0, 1, -1, -1, -1, -1}; // experts 0,1 resident on GPU; 2..5 cold in RAM
+  float max_combine_err = 0.f;
+
+  for (int l = 0; l < 4; ++l) {
+    const int buf = l & 1;
+    std::vector<float> mixed(Toks * H);
+    for (auto &v : mixed)
+      v = (int(wrng() % 511) - 255) * 0.00390625f;
+
+    // Include an expert with cnt = 20 (> cold_max_rows = 16) to test sub-batching, plus smaller long-tail experts.
+    std::vector<int> l_topi(Pairs);
+    float l_topw[Pairs];
+    for (int t = 0; t < Toks; ++t) {
+      l_topi[t * TK + 0] = (t < 20) ? 2 : 0; // e=2 gets 20 hits (cold, tests >16 sub-batch)
+      l_topi[t * TK + 1] = (t % 2 == 0) ? 1 : (3 + (t % 3)); // e=1 (GPU) or e=3,4,5 (cold long-tail, 4 hits each)
+      l_topi[t * TK + 2] = 0; // e=0 (GPU)
+      l_topw[t * TK + 0] = 0.5f;
+      l_topw[t * TK + 1] = 0.3f;
+      l_topw[t * TK + 2] = 0.2f;
+    }
+    int l_cnt[E] = {};
+    for (int p = 0; p < Pairs; ++p)
+      ++l_cnt[l_topi[p]];
+
+    bool cpu_mask[2][E]{};
+    int gpu_cnt[2][E]{};
+    std::vector<int> u_toks[2], p_ids[2], t_map(Toks);
+    PfHeteroSplitSummary split[2];
+    for (int c = 0; c < 2; ++c) {
+      u_toks[c].resize(Toks);
+      p_ids[c].resize(Pairs);
+      split[c] = pf_plan_hetero_cold_split(
+          E, TK, Toks, /*max_k=*/24, Pairs, slots_e, l_cnt, l_topi.data(),
+          32 * 1024 * 1024, cpu_mask[c], gpu_cnt[c], pf_cpu_tasks[c][buf].data(),
+          u_toks[c].data(), p_ids[c].data(), t_map.data(), nullptr, nullptr,
+          /*fixed_gpu_window_us=*/5000.0);
+      require(split[c].n_cpu_jobs == 4 && split[c].n_cpu_pairs == 32,
+              "F-28: expected all 4 cold experts (cnt=20,4,4,4) split to CPU");
+      // Quantize only the compacted unique tokens for this card (simulating k_pf_quantize_sel_q8_1).
+      for (int r = 0; r < split[c].n_uniq_tokens; ++r) {
+        const int src_t = u_toks[c][r];
+        for (int b = 0; b < H / 32; ++b) {
+          const ColdQ8 q = cold_quantize(&mixed[src_t * H + b * 32]);
+          pf_cpu_xq[c][buf][r * (H / 32) + b] = static_cast<const ColdWire &>(q);
+        }
+      }
+    }
+
+    // Dispatch Card 0 (CCD0) and Card 1 (CCD1) concurrently!
+    std::atomic<int> ready_hooks{0};
+    pool0.dispatch_prefill({l & 1, split[0].n_uniq_tokens, split[0].n_cpu_jobs,
+                            split[0].n_cpu_pairs, pf_cpu_xq[0][buf].data(),
+                            pf_cpu_tasks[0][buf].data(), pf_cpu_out[0][buf].data(),
+                            [&] { ready_hooks.fetch_add(1); }});
+    pool1.dispatch_prefill({l & 1, split[1].n_uniq_tokens, split[1].n_cpu_jobs,
+                            split[1].n_cpu_pairs, pf_cpu_xq[1][buf].data(),
+                            pf_cpu_tasks[1][buf].data(), pf_cpu_out[1][buf].data(),
+                            [&] { ready_hooks.fetch_add(1); }});
+
+    // Simulate GPU0 and GPU1 concurrently computing ONLY their non-CPU experts (gpu_cnt[c][e] > 0) into part[c]:
+    auto compute_expert_ref = [&](int c, int e, int tok, float *dst_row) {
+      std::vector<ColdQ8> xq(H / 32), hq(F / 32);
+      for (int b = 0; b < H / 32; ++b)
+        xq[b] = cold_quantize(&mixed[tok * H + b * 32]);
+      std::vector<float> h_f(F);
+      for (int r = 0; r < F; ++r) {
+        const float g = cold_dot(T_Q4_K, gu_ptrs[c][e] + r * gu_row, xq.data(), H, false);
+        const float u = cold_dot(T_Q4_K, gu_ptrs[c][e] + (F + r) * gu_row, xq.data(), H, false);
+        h_f[r] = (g / (1.f + std::exp(-g))) * u;
+      }
+      for (int b = 0; b < F / 32; ++b)
+        hq[b] = cold_quantize(&h_f[b * 32]);
+      for (int col = 0; col < H; ++col)
+        dst_row[col] = cold_dot(T_Q8_0, dn_ptrs[c][e] + col * dn_row, hq.data(), F, false);
+    };
+
+    std::vector<float> part[2] = {std::vector<float>(Pairs * H, -999.f),
+                                  std::vector<float>(Pairs * H, -999.f)};
+    for (int c = 0; c < 2; ++c)
+      for (int p = 0; p < Pairs; ++p) {
+        const int e = l_topi[p];
+        if (!cpu_mask[c][e])
+          compute_expert_ref(c, e, p / TK, &part[c][p * H]);
+      }
+
+    // Wait & scatter CPU outputs into mutually exclusive pair_id rows (simulating ev_cpu_done[l & 1] + k_pf_cpu_scatter).
+    pool0.wait_prefill();
+    pool1.wait_prefill();
+    require(ready_hooks.load() == 2 && !pool0.active() && !pool1.active(),
+            "F-28: wait_input hooks or idle state failed");
+
+    for (int c = 0; c < 2; ++c)
+      for (int r = 0; r < split[c].n_cpu_pairs; ++r) {
+        const int pid = p_ids[c][r];
+        // Verify GPU never touched this pair_id slot (still sentinel -999.f):
+        require(part[c][pid * H] == -999.f, "F-28: race detected on p.part[pair_id]!");
+        std::copy_n(&pf_cpu_out[c][buf][r * H], H, &part[c][pid * H]);
+      }
+
+    // Compare 3-engine combined sum (GPU0 + GPU1 + 16-core CPU) against single-engine full reference:
+    for (int t = 0; t < Toks; ++t) {
+      std::vector<float> hetero_sum(H, 0.f), ref_sum(H, 0.f), tmp_row(H);
+      for (int c = 0; c < 2; ++c)
+        for (int k = 0; k < TK; ++k) {
+          const float w = l_topw[t * TK + k];
+          const int pid = t * TK + k;
+          compute_expert_ref(c, l_topi[pid], t, tmp_row.data());
+          for (int col = 0; col < H; ++col) {
+            hetero_sum[col] += w * part[c][pid * H + col];
+            ref_sum[col] += w * tmp_row[col];
+          }
+        }
+      for (int col = 0; col < H; ++col)
+        max_combine_err = std::max(max_combine_err, std::abs(hetero_sum[col] - ref_sum[col]));
+    }
+  }
+  std::printf("hetero_3engine_prefill=pass max_combine_err=%g\n", max_combine_err);
+  require(max_combine_err < 1e-4f, "F-28: 3-engine heterogeneous prefill error >= 1e-4");
+}
 } // namespace
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -345,4 +633,5 @@ int main() {
   for (int workers : {1, 4, 8})
     for (int t : {1, 4})
       roundtrip(t, workers);
+  hetero_prefill_three_engine_test();
 }

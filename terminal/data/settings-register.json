@@ -71443,7 +71443,7 @@
    "family": "omnitp",
    "status": "default",
    "default": "2048",
-   "values": "0 或正整数（MiB）",
+   "values": "0–262144（MiB）",
    "note": "每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。",
    "where": {
     "engine/src/split/src/model.cpp": "\"FNX_PIN_SLAB_MIB\""
@@ -71534,13 +71534,85 @@
    }
   },
   {
+   "name": "FNX_KV_EXPAND_RESERVE_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "未设置",
+   "values": "0–65536（MiB）",
+   "note": "仅在关闭动态池且显式设置时，按此预留量计算可扩展的 KV 页数。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_KV_EXPAND_RESERVE_MIB\""
+   }
+  },
+  {
+   "name": "FNX_PF_ARENA_ROWS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4096",
+   "values": "4096 / 8192 / 16384",
+   "note": "Flash-Next 自动分块时可借用专家槽位争取的每轮行数。可腾出至少 8 GiB 且满上下文预算允许时才尝试扩展。改变分块可能改变输出。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_ARENA_ROWS\""
+   }
+  },
+  {
+   "name": "FNX_PF_SINGLE_4K",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 自动分块允许 4096 行单块（每卡 1034 MiB）。Q2_0 动态池首次加载前，满窗预算允许时可为此腾出专家槽位。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_SINGLE_4K\""
+   }
+  },
+  {
+   "name": "FNX_Q2_DYNAMIC_RAM",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 未显式指定专家内存量时，按可用显存和预填充预算估算转入内存的专家量。",
+   "where": {
+    "engine/src/split/src/model.cpp": "\"FNX_Q2_DYNAMIC_RAM\""
+   }
+  },
+  {
+   "name": "FNX_PF_FILTER_UNHIT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next 暂存冷专家时按当前分块的路由计数跳过未命中的专家。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_FILTER_UNHIT\""
+   }
+  },
+  {
+   "name": "FNX_PF_CPU_COLD_MAX_K",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / auto / -1 / 1–64（128 行构建可到 128）",
+   "note": "Flash-Next 在支持的 CUDA 构建中按专家命中次数上限分配预填充给 CPU。0 关闭，auto 或 -1 按量化类型选择，不改变解码设置。分流随缓存变化，重复请求的输出可能不同。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_CPU_COLD_MAX_K\""
+   }
+  },
+  {
    "name": "FNX_PF_STAGE_MIB",
    "kind": "env",
    "family": "omnitp",
    "status": "default",
    "default": "借用 512，独立 384",
-   "values": "非负整数（MiB）",
-   "note": "每张卡每份专家暂存区的容量上限，共两份。设为 0 关闭暂存。",
+   "values": "0–16384（MiB）或 auto（仅 Flash-Next）",
+   "note": "每卡有两份专家暂存区。设为 auto 时，Flash-Next 借槽余量充足可放宽到每份 1024 MiB。数值固定上限，0 关闭暂存。",
    "where": {
     "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_MIB\""
    }
@@ -71611,7 +71683,7 @@
    "family": "omnitp",
    "status": "default",
    "default": "512，部分 Flash-Next 配置为 320 或 384",
-   "values": "非负整数（MiB）",
+   "values": "0–65536（MiB）",
    "note": "为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。",
    "where": {
     "engine/src/split/src/engine.cu": "\"FNX_ARENA_RESERVE_MIB\""
@@ -71898,9 +71970,9 @@
    "kind": "env",
    "family": "omnitp",
    "status": "opt-in",
-   "default": "0",
+   "default": "sm_75 双卡 Flash-Next 动态池专家溢出时为 1，其余为 0",
    "values": "0 / 1",
-   "note": "并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。 分块变化可能改变生成结果。",
+   "note": "并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。",
    "where": {
     "engine/src/split/tools/sfnx.cpp": "\"FNX_CONC_ADAPT\""
    }

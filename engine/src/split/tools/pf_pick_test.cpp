@@ -282,6 +282,96 @@ int main() {
               "borrow plan: last-layer cold experts excluded -> 0 slots borrowed");
     }
 
+    // 7. F-25: Auto stage-borrow cap widening (512 -> 1024 MiB when avail_bytes >= 4 * max_layer_cold_bytes) & explicit override
+    {
+        constexpr int L = 2, E = 4, TOT = L * E;
+        const size_t sb = 16 * MiB;
+        int pool_of[L] = {0, 1}; // pool 0 non-arena (layer 0 cold), pool 1 arena_pool (layer 1 warm)
+        // Layer 0 has 4 cold experts * 180 MiB = 720 MiB (> 512 MiB, <= 1024 MiB)
+        size_t layer_eb[L] = {180 * MiB, sb};
+        std::vector<int> slots(TOT, -1);
+        for (int e = 0; e < E; ++e) slots[1 * E + e] = 100 + e; // placed in hot tail of arena_pool
+
+        // Case A: Roomy arena_pool (avail = 256 slots * 16 MiB = 4096 MiB >= 4 * 720 MiB = 2880 MiB):
+        // auto_hi_cap_bytes = 1024 MiB widens single-stage cap and covers all 720 MiB (0 MiB read in place).
+        const auto auto_wide = fnx::pf_plan_stage_borrow(L, E, slots.data(), pool_of, layer_eb, 1, 0, 256, sb, 0,
+                                                         512 * MiB, 1024 * MiB);
+        check(auto_wide.stage_bytes == 720 * MiB && auto_wide.max_cold_bytes == 720 * MiB,
+              "F-25: roomy arena widens auto cap to cover 720 MiB (> 512 MiB)");
+        check((256 - auto_wide.to) * 2 >= 256, "F-25: >= 50% of arena slots remain after double-stage borrow");
+
+        // Explicit FNX_PF_STAGE_MIB=512 (auto_hi_cap_bytes = 0) keeps 512 MiB cap on the exact same layout.
+        const auto explicit_512 = fnx::pf_plan_stage_borrow(L, E, slots.data(), pool_of, layer_eb, 1, 0, 256, sb, 0,
+                                                            512 * MiB, 0);
+        check(explicit_512.stage_bytes == 512 * MiB, "F-25: explicit 512 MiB cap respected without auto-widen");
+
+        // Case B: Tight 128K arena_pool (avail = 160 slots * 16 MiB = 2560 MiB < 4 * 720 MiB = 2880 MiB):
+        // auto_hi_cap_bytes = 1024 MiB stays conservative at 512 MiB.
+        const auto tight_auto = fnx::pf_plan_stage_borrow(L, E, slots.data(), pool_of, layer_eb, 1, 0, 256, sb, 96,
+                                                          512 * MiB, 1024 * MiB);
+        check(tight_auto.stage_bytes == 512 * MiB, "F-25: tight arena (< 4x max_cold) stays at 512 MiB cap");
+
+        // Case C: Cold layer > 1024 MiB (4 * 300 MiB = 1200 MiB) with roomy arena (avail = 512 * 16 MiB = 8192 MiB >= 4800 MiB):
+        // widens up to 1024 MiB cap and stops at 1024 MiB.
+        size_t huge_eb[L] = {300 * MiB, sb};
+        const auto capped_1024 = fnx::pf_plan_stage_borrow(L, E, slots.data(), pool_of, huge_eb, 1, 0, 512, sb, 0,
+                                                           512 * MiB, 1024 * MiB);
+        check(capped_1024.stage_bytes == 1024 * MiB, "F-25: auto-widen caps at 1024 MiB when max_cold > 1024 MiB");
+    }
+
+    // 8. F-26 & F-27: Arena 4096 / 8192 / 16384 rows/pass, single-chunk 4K {4096, 1, 1034}, and Q2_0 dynamic RAM budget
+    {
+        // F-26: Heavy overflow (evict_budget >= 8 GiB, e.g. UD-Q4_K_XL / IQ3 where budget = 0 or 600 MiB)
+        for (size_t budget : {0 * MiB, 256 * MiB, 600 * MiB}) {
+            const auto p4k = fnx::pf_pick_fnx_arena(budget, 8 * GiB, 4096, true);
+            const auto p8k = fnx::pf_pick_fnx_arena(budget, 8 * GiB, 8192, true);
+            const auto p16k = fnx::pf_pick_fnx_arena(budget, 8 * GiB, 16384, true);
+            check(p4k.rows == 2048 && p4k.pass == 2 && p4k.mib == 594, "F-26: target_rows=4096 fallback -> 2048 x 2");
+            check(p8k.rows == 2048 && p8k.pass == 4 && p8k.mib == 874, "F-26: target_rows=8192 -> 2048 x 4");
+            check(p16k.rows == 2048 && p16k.pass == 8 && p16k.mib == 1994, "F-26: target_rows=16384 aggressive -> 2048 x 8");
+        }
+        // Below 8 GiB evictable threshold (e.g. 8 GiB - 1): stays conservative at 4096 rows/pass (2048 x 2).
+        const auto below_8g = fnx::pf_pick_fnx_arena(0, 8 * GiB - 1, 8192, true);
+        const auto below_8g_16k = fnx::pf_pick_fnx_arena(0, 8 * GiB - 1, 16384, true);
+        check(below_8g.rows == 2048 && below_8g.pass == 2, "F-26: < 8 GiB evictable keeps 2048 x 2 at target 8192");
+        check(below_8g_16k.rows == 2048 && below_8g_16k.pass == 2, "F-26: < 8 GiB evictable keeps 2048 x 2 at target 16384");
+
+        // F-27: Single-chunk 4K floor {4096, 1, 1034} & FNX_PF_SINGLE_4K toggle
+        const auto s4k_on = fnx::pf_pick_fnx(margin + 1034 * MiB, margin, true);
+        const auto s4k_off = fnx::pf_pick_fnx(margin + 1034 * MiB, margin, false);
+        check(s4k_on.rows == 4096 && s4k_on.pass == 1 && s4k_on.mib == 1034, "F-27: single_4k=true picks 4096 x 1 at 1034 MiB");
+        check(s4k_off.rows == 2048 && s4k_off.pass == 4 && s4k_off.mib == 874, "F-27: single_4k=false skips pass=1 -> 2048 x 4");
+        // Q2_0 with budget in [1034, 1314) MiB preserves pf_c_ = 4096 even when evict_budget >= 8 GiB at target_rows=8192.
+        const auto small = fnx::pf_pick_fnx_arena(591 * MiB, 12 * GiB, 4096, true);
+        const auto floor = fnx::pf_q2_single_floor(small, 1034 * MiB);
+        check(floor.rows == 4096 && floor.pass == 1, "Q2: single chunk before first upload");
+        check(fnx::pf_q2_single_floor(small, 1034 * MiB - 1).rows == small.rows, "Q2: respect full KV floor");
+        check(fnx::pf_q2_single_floor({4096, 2, 1314}, 12 * GiB).pass == 2, "Q2: preserve larger pass");
+        const auto q2_arena = fnx::pf_pick_fnx_arena(1100 * MiB, 12 * GiB, 8192, true);
+        check(q2_arena.rows == 4096 && q2_arena.pass == 1 && q2_arena.mib == 1034,
+              "F-27: Q2_0 arena preserves 4096 x 1 without degrading pf_c_ to 2048");
+
+        // F-27: Dynamic Q2_0 host RAM formula on 2x 2080 Ti 22 GB (~22016 MiB usable/card, ~16200 MiB/card Q2_0 experts)
+        const size_t free_card = 22016 * MiB;
+        const size_t q2_exp_card = 16200 * MiB; // 31.64 GiB across 2 cards
+        const size_t base_non_exp = (2920 + 1150 + 1034 + 320 + 64 + 32) * MiB; // 5520 MiB (1-lane, no MTP)
+        const double ram_no_mtp = fnx::pf_q2_dynamic_ram_gib(free_card, q2_exp_card, base_non_exp, 2);
+        const double res_no_mtp = 1.0 - (ram_no_mtp * (double) GiB) / (2.0 * (double) q2_exp_card);
+        check(ram_no_mtp == 0.0 || (res_no_mtp >= 0.96 && res_no_mtp <= 1.0), "F-27: 1-lane no-MTP residency >= 96%");
+
+        // Tighter WDDM free VRAM (~21200 MiB/card): verify ~96.8% no-MTP, ~93.6% 1-lane MTP, ~93.8% 16-lane
+        const size_t wddm_free = 21200 * MiB;
+        const double ram_1l_nomtp = fnx::pf_q2_dynamic_ram_gib(wddm_free, q2_exp_card, base_non_exp, 2);
+        const double ram_1l_mtp = fnx::pf_q2_dynamic_ram_gib(wddm_free, q2_exp_card, base_non_exp + 520 * MiB, 2);
+        const double ram_16l = fnx::pf_q2_dynamic_ram_gib(wddm_free, q2_exp_card, base_non_exp + (64 + 15 * 38) * MiB, 2);
+        const double pct_nomtp = 100.0 * (1.0 - (ram_1l_nomtp * (double) GiB) / (2.0 * (double) q2_exp_card));
+        const double pct_mtp = 100.0 * (1.0 - (ram_1l_mtp * (double) GiB) / (2.0 * (double) q2_exp_card));
+        const double pct_16l = 100.0 * (1.0 - (ram_16l * (double) GiB) / (2.0 * (double) q2_exp_card));
+        check(pct_nomtp > 96.0 && pct_nomtp < 97.5, "F-27: WDDM 1-lane no-MTP ~96.8% residency");
+        check(pct_mtp > 93.0 && pct_mtp < 94.5, "F-27: WDDM 1-lane MTP ~93.3%..94.2% residency");
+        check(pct_16l > 92.5 && pct_16l < 94.5, "F-27: WDDM 16-lane ~93.8% residency");
+    }
+
     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

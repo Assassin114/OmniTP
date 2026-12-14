@@ -504,6 +504,10 @@ CpuColdMoE::CpuColdMoE(ColdBuffers b, std::vector<ColdLayer> layers, int n,
   }
 }
 CpuColdMoE::~CpuColdMoE() {
+  try {
+    wait_prefill();
+  } catch (...) {
+  }
   stop_ = true;
   running_ = false;
   wake();
@@ -540,20 +544,62 @@ void CpuColdMoE::barrier() {
       pause_worker();
 }
 
+void CpuColdMoE::dispatch_prefill(PfColdRequest req) {
+  wait_prefill();
+  if (req.count <= 0 || req.jobs <= 0 || req.rows <= 0)
+    return;
+  if (running_.load())
+    throw std::runtime_error("CpuColdMoE: cannot dispatch prefill during an active decode window");
+  const size_t need_in = static_cast<size_t>(req.rows) * static_cast<size_t>(n_ / 32);
+  const size_t need_hid = static_cast<size_t>(req.count) * static_cast<size_t>(ff_ / 32);
+  if (input_.size() < need_in)
+    input_.resize(need_in);
+  if (hidden_.size() < need_hid)
+    hidden_.resize(need_hid);
+  pf_err_ = nullptr;
+  pf_req_ = std::move(req);
+  const unsigned seq = ++pf_seq_;
+  pf_kick_.store(seq, std::memory_order_release);
+  wake();
+}
+
+void CpuColdMoE::wait_prefill() {
+  const unsigned target = pf_seq_;
+  if (target == 0)
+    return;
+  for (int i = 0; i < 64; ++i) {
+    if (pf_done_.load(std::memory_order_acquire) == target)
+      break;
+    pause_worker();
+  }
+  if (pf_done_.load(std::memory_order_acquire) != target) {
+    std::unique_lock<std::mutex> lock(pf_mutex_);
+    pf_cv_.wait(lock, [&] {
+      return pf_done_.load(std::memory_order_acquire) == target;
+    });
+  }
+  if (pf_err_) {
+    std::exception_ptr e = pf_err_;
+    pf_err_ = nullptr;
+    std::rethrow_exception(e);
+  }
+}
+
 void CpuColdMoE::run(int id) {
 #ifdef _WIN32
   if (affinity_)
     pin_worker(card_, id);
 #endif
   using Clock = std::chrono::steady_clock;
-  unsigned seen = 0;
+  unsigned seen = 0, seen_pf = 0;
   for (;;) {
     // GPU system stores cannot signal a host condition variable. Only the
     // leader polls the mapped mailbox during a window. The team waits on
     // cacheable memory, even if the graph has no misses for many layers.
     auto ready = [&] {
       return stop_.load() ||
-             (id == 0 ? running_.load() : epoch_.load() != seen);
+             (id == 0 ? (running_.load() || pf_kick_.load(std::memory_order_acquire) != seen_pf)
+                      : (epoch_.load() != seen || pf_epoch_.load(std::memory_order_acquire) != seen_pf));
     };
     if (spin_ && !ready()) {
       auto deadline = Clock::now() + std::chrono::microseconds(200);
@@ -570,7 +616,36 @@ void CpuColdMoE::run(int id) {
     }
     if (stop_.load())
       return;
+    if (id == 0 && pf_kick_.load(std::memory_order_acquire) != seen_pf) {
+      seen_pf = pf_kick_.load(std::memory_order_acquire);
+      if (pf_req_.wait_input) {
+        try {
+          pf_req_.wait_input();
+        } catch (...) {
+          pf_err_ = std::current_exception();
+        }
+      }
+      if (pf_err_) {
+        {
+          std::lock_guard<std::mutex> lock(pf_mutex_);
+          pf_done_.store(seen_pf, std::memory_order_release);
+        }
+        pf_cv_.notify_all();
+        continue;
+      }
+      pf_epoch_.store(seen_pf, std::memory_order_release);
+      wake();
+      compute_prefill(id, seen_pf);
+      continue;
+    }
+    if (id != 0 && pf_epoch_.load(std::memory_order_acquire) != seen_pf) {
+      seen_pf = pf_epoch_.load(std::memory_order_acquire);
+      compute_prefill(id, seen_pf);
+      continue;
+    }
     if (id == 0) {
+      if (!b_.mail)
+        continue;
       polling_ = true;
       while (running_.load() && !stop_.load()) {
         const unsigned req = acquire(&b_.mail->request);
@@ -588,10 +663,68 @@ void CpuColdMoE::run(int id) {
         pause_worker();
       }
       polling_ = false;
-    } else {
+    } else if (epoch_.load() != seen) {
       seen = epoch_.load();
       compute(id, seen);
     }
+  }
+}
+
+void CpuColdMoE::compute_prefill(int id, unsigned seq) {
+  const auto &layer = layers_[pf_req_.layer];
+  const int groups = pf_req_.jobs, rows = pf_req_.rows;
+  const int blocks = ff_ / 32, chunks = n_ / 32;
+  const ColdRoute *tasks = pf_req_.tasks;
+  float *dst = pf_req_.out;
+  for (int task; (task = next_.fetch_add(8)) < rows * chunks;)
+    for (int i = task; i < std::min(task + 8, rows * chunks); ++i)
+      input_[i] = expand(pf_req_.x[i]);
+  barrier();
+  const ColdQ8 *x[cold_max_rows];
+  float gate[cold_max_rows], up[cold_max_rows], h[cold_max_rows][32];
+  for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
+    const ColdJob job = tasks[task / blocks].job;
+    const int block = task % blocks;
+    const char *base = layer.gu[job.e] + 32 * block * layer.gu_row;
+    for (int off = 0; off < job.n; off += cold_max_rows) {
+      const int sub = std::min(cold_max_rows, job.n - off);
+      for (int i = 0; i < sub; ++i)
+        x[i] = input_.data() + tasks[job.start + off + i].token * chunks;
+      for (int j = 0; j < 32; ++j) {
+        cold_dot_batch(layer.gu_type, base + j * layer.gu_row, x, n_, sub, gate,
+                       vectorize_);
+        cold_dot_batch(layer.gu_type, base + (ff_ + j) * layer.gu_row, x, n_,
+                       sub, up, vectorize_);
+        for (int i = 0; i < sub; ++i)
+          h[i][j] = (gate[i] / (1.f + std::exp(-gate[i]))) * up[i];
+      }
+      for (int i = 0; i < sub; ++i)
+        hidden_[(job.start + off + i) * blocks + block] = cold_quantize(h[i]);
+    }
+  }
+  barrier();
+  for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
+    const ColdJob job = tasks[task / chunks].job;
+    const int r = 32 * (task % chunks);
+    for (int off = 0; off < job.n; off += cold_max_rows) {
+      const int sub = std::min(cold_max_rows, job.n - off);
+      for (int i = 0; i < sub; ++i)
+        x[i] = hidden_.data() + (job.start + off + i) * blocks;
+      for (int j = r; j < r + 32; ++j) {
+        cold_dot_batch(layer.down_type, layer.down[job.e] + j * layer.down_row,
+                       x, ff_, sub, gate, vectorize_);
+        for (int i = 0; i < sub; ++i)
+          dst[(job.start + off + i) * n_ + j] = gate[i];
+      }
+    }
+  }
+  barrier();
+  if (id == 0) {
+    {
+      std::lock_guard<std::mutex> lock(pf_mutex_);
+      pf_done_.store(seq, std::memory_order_release);
+    }
+    pf_cv_.notify_all();
   }
 }
 void CpuColdMoE::compute(int id, unsigned req) {

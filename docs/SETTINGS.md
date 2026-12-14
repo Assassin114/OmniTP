@@ -767,7 +767,7 @@ The engine flags named here are provisional until the engine's own list is final
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
 | `FNX_SINGLE_PASS_LOAD` | `1` | 0 / 1 | 一次算出专家池预算，确定分配后再用异步 DMA 上传。设为 0 恢复旧加载方式。 |
-| `FNX_PIN_SLAB_MIB` | `2048` | 0 或正整数（MiB） | 每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。 |
+| `FNX_PIN_SLAB_MIB` | `2048` | 0–262144（MiB） | 每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。 |
 | `FNX_HOST_Q8S_CONVERT` | `1` | 0 / 1 | 在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。 |
 | `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB） | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
 | `FNX_CONVERT_THREADS` | `auto` | auto / 0 / 1–256 | 并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。 |
@@ -791,13 +791,19 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |
 | `FNX_PF_STAGE_ROWS` | `64 / 2048` | >= 0 | 暂存门槛（词元数）。FNX_PF_SHORT_STAGE=1 时默认 64，否则默认 2048。低于门槛时原位读取专家。 |
-| `FNX_PF_STAGE_MIB` | `借用 512，独立 384` | 非负整数（MiB） | 每张卡每份专家暂存区的容量上限，共两份。设为 0 关闭暂存。 |
+| `FNX_KV_EXPAND_RESERVE_MIB` | `未设置` | 0–65536（MiB） | 仅在关闭动态池且显式设置时，按此预留量计算可扩展的 KV 页数。 |
+| `FNX_PF_ARENA_ROWS` | `4096` | 4096 / 8192 / 16384 | Flash-Next 自动分块时可借用专家槽位争取的每轮行数。可腾出至少 8 GiB 且满上下文预算允许时才尝试扩展。改变分块可能改变输出。 |
+| `FNX_PF_SINGLE_4K` | `0` | 0 / 1 | Flash-Next 自动分块允许 4096 行单块（每卡 1034 MiB）。Q2_0 动态池首次加载前，满窗预算允许时可为此腾出专家槽位。 |
+| `FNX_Q2_DYNAMIC_RAM` | `0` | 0 / 1 | Flash-Next 未显式指定专家内存量时，按可用显存和预填充预算估算转入内存的专家量。 |
+| `FNX_PF_FILTER_UNHIT` | `0` | 0 / 1 | Flash-Next 暂存冷专家时按当前分块的路由计数跳过未命中的专家。 |
+| `FNX_PF_CPU_COLD_MAX_K` | `0` | 0 / auto / -1 / 1–64（128 行构建可到 128） | Flash-Next 在支持的 CUDA 构建中按专家命中次数上限分配预填充给 CPU。0 关闭，auto 或 -1 按量化类型选择，不改变解码设置。分流随缓存变化，重复请求的输出可能不同。 |
+| `FNX_PF_STAGE_MIB` | `借用 512，独立 384` | 0–16384（MiB）或 auto（仅 Flash-Next） | 每卡有两份专家暂存区。设为 auto 时，Flash-Next 借槽余量充足可放宽到每份 1024 MiB。数值固定上限，0 关闭暂存。 |
 | `FNX_PF_STAGE_SLICE_MIB` | `4` | 0–4096（MiB） | 每次向显卡搬运专家数据的分片上限。设为 0 不限制分片大小。 |
 | `FNX_PF_STREAM_PRIO` | `1` | 0 / 1 | 在 CUDA 上提高通信流优先级。设为 0 使用普通优先级。 |
 | `FNX_PF_STAGE_STAGGER` | `HostRing 且启用流优先级时为 1，否则为 0` | 0 / 1 | 将下一层的专家搬运分成两批错开提交。 |
 | `FNX_Q4_PF_ARENA` | `1` | 0 / 1 | Qwen4 自动选择预填充参数时，允许动态池移出冷专家以容纳一轮 4096 词。 |
 | `FNX_ARENA_STEP_MIB` | `64` | 0–65536（MiB） | 显存不足时，在缺口之外额外腾出的空间。单次上传规划首轮至少留 64 MiB。 |
-| `FNX_ARENA_RESERVE_MIB` | `512，部分 Flash-Next 配置为 320 或 384` | 非负整数（MiB） | 为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。 |
+| `FNX_ARENA_RESERVE_MIB` | `512，部分 Flash-Next 配置为 320 或 384` | 0–65536（MiB） | 为计算图、工作区和页表预留显存。sm_75 上最小卡容量为 20480–23552 MiB 时，Flash-Next 单路预留 320 MiB，多路预留 384 MiB。 |
 | `FNX_IQ4_GU_GROUP` | `auto` | auto / 16 / 32 | 指定 Qwen4 IQ4_XS 门控和上投影的归约线程数。sm_75 双卡、上下文上限至少 512K、每次解码不超过 12 行时，自动模式对 NVLink 和 HostRing 单路使用 32，对启用对等通信的无草稿多路也使用 32。其他情况默认 16。改变归约宽度可能改变输出。 |
 | `FNX_QSA_PAR_SELECT` | `auto` | auto / 0 / 1 | Qwen4 sm_75 双卡解码时，auto 在本步最长活跃序列达到 131072 个词元时启用 QSA 并行选择。其他配置默认关闭。0 强制关闭，1 全程启用。 |
 | `FNX_QSA_COALESCED_SCORE` | `1` | 0 / 1 | 解码时对 QSA 评分使用合并访存。设为 0 恢复原访存方式。 |
@@ -821,7 +827,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_MTP_GRAPH_CHAIN` | `0` | 0 / 1 | 贪心多步草稿共用一次图启动。需词表和显存满足条件。 |
 | `FNX_MTP_GRAPH_CHAIN_MAX_VOCAB` | `131072` | 至少 1024 | 大于此词数的草稿跳过链式图。 |
 | `FNX_MTP_RESYNC` | `0` | 0 / 1 | 并发解码时重新同步失步的草稿状态。 |
-| `FNX_CONC_ADAPT` | `0` | 0 / 1 | 并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。 分块变化可能改变生成结果。 |
+| `FNX_CONC_ADAPT` | `sm_75 双卡 Flash-Next 动态池专家溢出时为 1，其余为 0` | 0 / 1 | 并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。 |
 | `FNX_PRECAP` | `NVIDIA 为 0，AMD 为 1` | 0 / 1 | 预捕获常用多路验证图。 |
 | `FNX_CAPTURE_AFTER` | `NVIDIA 为 0，AMD 为 2` | 非负整数 | 延迟捕获新布局，减少一次性图。 |
 | `FNX_PRECAP_GRAPHS` | `64` | 正整数 | 多路预捕获图缓存上限。 |

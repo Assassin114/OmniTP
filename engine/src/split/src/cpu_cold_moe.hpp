@@ -2,6 +2,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -77,6 +79,17 @@ void cold_dot_batch(int type, const char *row, const ColdQ8 *const *x, int cols,
                     int n, float *out, bool vectorize);
 ColdQ8 cold_quantize(const float *x);
 
+struct PfColdRequest {
+  int layer = 0;
+  int rows = 0;  // unique input activation rows in x
+  int jobs = 0;  // ColdJob descriptors in tasks[0..jobs-1].job
+  int count = 0; // routed pairs in tasks[0..count-1]
+  const ColdWire *x = nullptr;
+  const ColdRoute *tasks = nullptr;
+  float *out = nullptr; // [count][n] contiguous output rows
+  std::function<void()> wait_input;
+};
+
 class CpuColdMoE {
 public:
   CpuColdMoE(ColdBuffers buffers, std::vector<ColdLayer> layers, int n, int ff,
@@ -85,6 +98,9 @@ public:
   void begin_window();
   void end_window();
   bool active() const { return running_.load(); }
+  void dispatch_prefill(PfColdRequest req);
+  void wait_prefill();
+  int workers() const { return workers_; }
 
 private:
   ColdBuffers b_;
@@ -102,9 +118,18 @@ private:
   alignas(64) std::atomic<int> next_{0};
   alignas(64) std::atomic<int> arrived_{0};
   std::atomic<unsigned> phase_{0};
+  PfColdRequest pf_req_{};
+  std::exception_ptr pf_err_{};
+  unsigned pf_seq_ = 0;
+  std::mutex pf_mutex_;
+  std::condition_variable pf_cv_;
+  alignas(64) std::atomic<unsigned> pf_kick_{0};
+  alignas(64) std::atomic<unsigned> pf_epoch_{0};
+  alignas(64) std::atomic<unsigned> pf_done_{0};
   void wake();
   void barrier();
   void run(int worker);
   void compute(int worker, unsigned req);
+  void compute_prefill(int worker, unsigned seq);
 };
 } // namespace fnx

@@ -422,8 +422,8 @@ bool single_pass_load_enabled() {
 
 size_t pin_slab_unit_bytes() {
     const long long mib = env_int("FNX_PIN_SLAB_MIB", 2048);
-    if (mib < 0)
-        throw std::runtime_error("FNX_PIN_SLAB_MIB: want MiB >= 0, got " + std::to_string(mib));
+    if (mib < 0 || mib > 262144)
+        throw std::runtime_error("FNX_PIN_SLAB_MIB: want 0..262144 MiB, got " + std::to_string(mib));
     return (size_t) mib << 20;
 }
 
@@ -2234,7 +2234,72 @@ void Model::choose_residency(bool log) {
                 score[i] = (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes[(size_t) l];
             }
         }
-        if (!ram_s && !FNX_Q4_35B && env_int("FNX_AUTO_RAM_GIB", 0)) {
+        const long long q2_dyn_sw = FNX_Q4_35B ? 0 : env_int("FNX_Q2_DYNAMIC_RAM", 0);
+        if (q2_dyn_sw != 0 && q2_dyn_sw != 1)
+            throw std::runtime_error("FNX_Q2_DYNAMIC_RAM: want 0 or 1, got " + std::to_string(q2_dyn_sw));
+        if (!ram_s && !FNX_Q4_35B && q2_dyn_sw != 0) {
+            if (auto_ram_gib < 0) {
+                constexpr double gib = 1ull << 30;
+                const double expert_bytes = std::accumulate(bytes.begin(), bytes.end(), 0.0) * NEXP;
+                size_t free_min = SIZE_MAX, tot_min = SIZE_MAX;
+                for (const CardW& card : cards) {
+                    ck(cudaSetDevice(card.dev), "expert budget device");
+                    size_t free = 0, total = 0;
+                    ck(cudaMemGetInfo(&free, &total), "expert budget memory");
+                    free_min = std::min(free_min, free);
+                    tot_min = std::min(tot_min, total);
+                }
+                int cli_lanes = 1, cli_spec = 6;
+                bool cli_has_mtp = false, cli_df2 = false;
+                if (const char* d = std::getenv("FNX_DRAFT"); d && !std::strcmp(d, "dflash2")) cli_df2 = true;
+                std::vector<std::string> args;
+#ifdef _WIN32
+                if (const char* cl = GetCommandLineA()) {
+                    std::istringstream iss(cl);
+                    std::string tok;
+                    while (iss >> tok) args.push_back(tok);
+                }
+#else
+                if (std::ifstream cmd("/proc/self/cmdline", std::ios::binary); cmd) {
+                    std::string tok;
+                    while (std::getline(cmd, tok, '\0'))
+                        if (!tok.empty()) args.push_back(tok);
+                }
+#endif
+                for (size_t ai = 0; ai + 1 < args.size(); ++ai) {
+                    if (args[ai] == "--batch") cli_lanes = std::max(1, std::atoi(args[++ai].c_str()));
+                    else if (args[ai] == "--spec") cli_spec = std::atoi(args[++ai].c_str());
+                    else if (args[ai] == "--mtp") cli_has_mtp = !args[++ai].empty();
+                    else if (args[ai] == "--draft") cli_df2 = args[++ai] == "dflash2";
+                }
+                const bool with_mtp = !cli_df2 && cli_spec > 0 && cli_has_mtp;
+                const long long s4k = env_int("FNX_PF_SINGLE_4K", 0);
+                const size_t pf_mib = s4k != 0 ? 1034ull : 1314ull;
+                const size_t tot_mib = tot_min >> 20;
+                const long long def_res = (FNX_ARCH == 75 && tot_mib >= 20480 && tot_mib <= 23552)
+                                              ? (cli_lanes <= 1 ? 320 : 384) : 512;
+                const long long res_mib = std::clamp(env_int("FNX_ARENA_RESERVE_MIB", def_res), 0ll, 65536ll);
+                const long long step_mib = std::clamp(env_int("FNX_ARENA_STEP_MIB", 64), 0ll, 65536ll);
+                const size_t extra_lanes_mib = (size_t) std::max(cli_lanes - 1, 0) * (with_mtp ? 41ull : 38ull);
+                size_t pending_card = 0;
+                if (!cards.front().bytes) {
+                    // Dense GPU weights (replicated HC/router/QSA/PLE + split projections/head) + decode state/snap + drafter.
+                    const size_t dense_mib = 2920ull, decode_mib = 1150ull;
+                    const size_t draft_mib = with_mtp ? 520ull : (cli_df2 ? 100ull : 0ull);
+                    pending_card = (dense_mib + decode_mib + draft_mib) << 20;
+                }
+                const size_t non_expert_need = pending_card +
+                    ((pf_mib + (size_t) res_mib + (size_t) step_mib + extra_lanes_mib + 32ull) << 20);
+                const size_t expert_per_card = (size_t) (expert_bytes / NCARD);
+                const size_t avail_exp = free_min > non_expert_need ? free_min - non_expert_need : 0;
+                const size_t spill_card = expert_per_card > avail_exp ? expert_per_card - avail_exp : 0;
+                auto_ram_gib = (double) spill_card * (double) NCARD / gib;
+                if (log)
+                    std::fprintf(stderr, "fnx: dynamic Q2 expert RAM %.2f GiB (lanes=%d, mtp=%d, target pf_c=4096)\n",
+                                 auto_ram_gib, cli_lanes, int(with_mtp));
+            }
+            ram_gib = auto_ram_gib;
+        } else if (!ram_s && !FNX_Q4_35B && env_int("FNX_AUTO_RAM_GIB", 0)) {
             if (auto_ram_gib < 0) {
                 constexpr double gib = 1ull << 30;
                 const double expert_bytes = std::accumulate(bytes.begin(), bytes.end(), 0.0) * NEXP;
@@ -2262,7 +2327,7 @@ void Model::choose_residency(bool log) {
         // Adjust only the fixed, whole-model 3 GiB target. The engine's
         // free-memory probe includes the savings already. Keep slack for
         // allocation granularity and leave the prompt staging reserve intact.
-        if (!ram_s && !env_int("FNX_AUTO_RAM_GIB", 0) && arena && single_pass_load &&
+        if (!ram_s && !q2_dyn_sw && !env_int("FNX_AUTO_RAM_GIB", 0) && arena && single_pass_load &&
             residency_ready_ && env_flag("FNX_DENSE_RESIDENCY_AUTO")) {
             size_t credit = SIZE_MAX;
             int width = 0;

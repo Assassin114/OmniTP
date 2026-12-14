@@ -536,7 +536,12 @@ struct Server {
     const int low_res_draft_slots_ = env_int_range("FNX_LOW_RES_DRAFT_SLOTS", 1, 0, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
     const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
+    // Keep resident, non-arena and unmeasured builds on their existing policy.
+#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP && FNX_ARCH == 75 && FNX_NCARD == 2
+    const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", m.arena && e.has_spilled_experts()) != 0;
+#else
     const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", 0) != 0;
+#endif
     const bool conc_adapt_explicit_ = std::getenv("FNX_CONC_ADAPT") != nullptr;
     const bool mtp_resync_ = fnx::env_int("FNX_MTP_RESYNC", 0) != 0;
     const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", 2, 1, MAX_SLOTS);
