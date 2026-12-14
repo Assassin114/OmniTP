@@ -3,6 +3,7 @@
 
     python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
+    python tools/dflash2_pack.py --build-vocab-64k draft_vocab_qwen_64k.bin [--source terminal/data/draft_vocab.bin]
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
 the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines: "cfg <key> <value>", "t <name> <dtype> <rows>
@@ -21,7 +22,7 @@ if sys.platform == "win32":
 
 import json
 import struct
-import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -263,7 +264,45 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
     return new_base + off
 
 
+def build_vocab_64k(source, output):
+    """Rebuild the Qwen 248320 bilingual subset from the English + CJK draft_vocab.bin."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
+        raise ValueError("refusing to overwrite the source vocabulary")
+    if source.stat().st_size != 106299 * 4:
+        raise ValueError("expected 106299 little-endian int32 token IDs")
+    ids = np.fromfile(source, dtype="<i4")
+    if ids.min() < 0 or ids.max() >= 248320 or np.unique(ids).size != 106299:
+        raise ValueError("invalid or duplicate Qwen token IDs")
+
+    # The reference file appends CJK IDs in ascending order to its English/code
+    # prefix. These two ID bands reproduce the published Chinese selection for
+    # this tokenizer. Keep the English specials, then fill by ascending ID.
+    english, cjk = ids[:40525], ids[40525:]
+    keep = ((95726 <= cjk) & (cjk <= 107667)) | ((107670 <= cjk) & (cjk <= 110047))
+    if not np.all(cjk[1:] > cjk[:-1]) or keep.sum() != 13999:
+        raise ValueError("expected the Qwen English + CJK draft vocabulary")
+    chosen = np.zeros(248320, dtype=bool)
+    chosen[english] = True
+    chosen[cjk[keep]] = True
+    chosen[np.flatnonzero(~chosen)[:64000 - chosen.sum()]] = True
+    output.write_bytes(np.flatnonzero(chosen).astype("<i4").tobytes())
+
+
 def main():
+    if sys.argv[1:2] == ["--build-vocab-64k"]:
+        import argparse
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --build-vocab-64k", description=build_vocab_64k.__doc__)
+        parser.add_argument("output", nargs="?", default="draft_vocab_qwen_64k.bin")
+        parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "data/draft_vocab.bin",
+                            help="original 106299-row English + CJK vocabulary")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            build_vocab_64k(args.source, args.output)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(f"Wrote 64000 Qwen token IDs to {args.output}")
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--convert-selector":
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return

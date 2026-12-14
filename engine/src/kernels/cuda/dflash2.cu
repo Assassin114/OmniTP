@@ -12,7 +12,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "../../split/src/df2_tp2_head.cuh"
-#if !defined(__HIPCC__) && !defined(FNX_DF2_PEER)
+#include "../../split/src/df2_bridge.hpp"
+#if !defined(__HIPCC__) && !FNX_DF2_PEER
 #define DF2_MAPPED_TRANSPORT
 #include "../../split/src/df2_tp2_head.cu"
 #undef DF2_MAPPED_TRANSPORT
@@ -1119,7 +1120,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
-// Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
+// Clean-room MIT sm_75 / sm_80+ INT8 Tensor Core DFlash2 GEMM.
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
 // and splits the 16 K-blocks across 4 warps with 16-byte coalesced uint4 loads on Q4_0 weights (exact signed q - 8,
@@ -1154,10 +1155,17 @@ __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                       const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_TC_SM80
-    __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
-    __shared__ float s_xd[8][16];                 //   512 B
-    __shared__ float s_out[4][16][8];             // 2,048 B (total 6,656 B -> max occupancy)
+#if STRATA_DF2_TC_SM80 || __CUDA_ARCH__ == 750
+    // Turing: skew by four banks per column. Each of the eight groups
+    // reads four consecutive words, while int4 stores stay aligned.
+#if __CUDA_ARCH__ == 750
+    constexpr int skew = 16;
+#else
+    constexpr int skew = 0;
+#endif
+    __shared__ alignas(16) int8_t s_xq[8][512 + skew];
+    __shared__ float s_xd[8][16];
+    __shared__ float2 s_out[4][16][4];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1193,7 +1201,8 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
         if (tid < ncols * 16) {
             const int c = tid >> 4;
             const int bi = tid & 15;
-            s_xd[c][bi] = __ldg(xd + (size_t) c * nb + st * 16 + bi);
+            // Spread the four even (or odd) columns across distinct banks.
+            s_xd[c][bi ^ (skew ? c >> 1 : 0)] = __ldg(xd + (size_t) c * nb + st * 16 + bi);
         }
         __syncthreads();
 
@@ -1228,12 +1237,12 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
             int32_t d[4] = {0, 0, 0, 0};
             df2_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
             if (t0 < ncols) {
-                const float dx0 = s_xd[t0][bi];
+                const float dx0 = s_xd[t0][bi ^ (skew ? tig : 0)];
                 acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
                 acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
             }
             if (t1 < ncols) {
-                const float dx1 = s_xd[t1][bi];
+                const float dx1 = s_xd[t1][bi ^ (skew ? tig : 0)];
                 acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
                 acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
             }
@@ -1241,17 +1250,22 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
         __syncthreads();
     }
 
-    s_out[warp][g][t0] = acc[0];
-    s_out[warp][g][t1] = acc[1];
-    s_out[warp][8 + g][t0] = acc[2];
-    s_out[warp][8 + g][t1] = acc[3];
+    // XOR the pair index with row bits 2..3 so both access orders
+    // touch all sixteen float2 bank pairs in each half warp.
+    s_out[warp][g][tig ^ (g >> 2)] = make_float2(acc[0], acc[1]);
+    s_out[warp][8 + g][tig ^ ((8 + g) >> 2)] = make_float2(acc[2], acc[3]);
     __syncthreads();
 
-    const int r = tid >> 3;
-    const int c = tid & 7;
+    // Two warps reduce pairs, with consecutive lanes writing consecutive rows.
+    const int r = tid & 15;
+    const int pair = tid >> 4;
+    const int c = 2 * pair;
     if (c < ncols) {
-        const float sum = (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
-        sg.y[(size_t) c * sg.n_out + row0 + r] = sum;
+        const int p = pair ^ (r >> 2);
+        const float2 a = s_out[0][r][p], b = s_out[1][r][p];
+        const float2 u = s_out[2][r][p], v = s_out[3][r][p];
+        sg.y[(size_t) c * sg.n_out + row0 + r] = (a.x + b.x) + (u.x + v.x);
+        if (c + 1 < ncols) sg.y[(size_t) (c + 1) * sg.n_out + row0 + r] = (a.y + b.y) + (u.y + v.y);
     }
 #else
     (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
@@ -1440,20 +1454,25 @@ __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __re
 }
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
-// One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
-__global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
+// Keep the same 32 partial sums (including their FMA order) with either 32 or 8 physical warps.
+template<int Warps>
+__global__ void __launch_bounds__(Warps * 32) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                                               float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
                                                               float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
-    float v[3];
-    float ss = 0.0f;
+    // A 256-thread CTA keeps the row in shared memory instead of holding
+    // twelve live residual values per thread across the reduction.
+    __shared__ float cache[Warps == 8 ? 3072 : 1];
+    float v[3] = {};
+#pragma unroll 1
+    for (int w = warp; w < 32; w += Warps) {
+        float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int blk = warp + j * 32;
-        v[j] = 0.0f;
-        if (blk < nb) {
+        for (int j = 0; j < 3; ++j) {
+            const int blk = w + j * 32;
+            if (blk >= nb) continue;
             const int c = blk * 32 + lane;
             float acc = 0.0f;
 #pragma unroll
@@ -1462,26 +1481,30 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
                 const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
                 acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
             }
-            v[j] = h[(size_t) b * H + c] + acc;
-            h[(size_t) b * H + c] = v[j];
-            ss += v[j] * v[j];
+            const float residual = h[(size_t) b * H + c] + acc;
+            h[(size_t) b * H + c] = residual;
+            if constexpr (Warps == 8) cache[c] = residual;
+            else v[j] = residual;
+            ss += residual * residual;
         }
+        ss = df2_wave_sum(ss);
+        if (lane == 0) red[w] = ss;
     }
-    ss = df2_wave_sum(ss);
-    if (lane == 0) red[warp] = ss;
     __syncthreads();
     float tot = 0.0f;
     for (int w = 0; w < 32; ++w) tot += red[w];
     const float scale = rsqrtf(tot / (float) H + eps);
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int blk = warp + j * 32;
-        if (blk < nb) {
-            const int c = blk * 32 + lane;
-            const float y = v[j] * scale * gamma[c];
-            if (xn) xn[(size_t) b * H + c] = y;
-            quant_block(y, blk, b, H, xq, xd);
-        }
+#pragma unroll 3
+    for (int j = 0; j < 3072 / (32 * Warps); ++j) {
+        const int blk = warp + j * Warps;
+        if (blk >= nb) break;
+        const int c = blk * 32 + lane;
+        float residual;
+        if constexpr (Warps == 8) residual = cache[c];
+        else residual = v[j];
+        const float y = residual * scale * gamma[c];
+        if (xn) xn[(size_t) b * H + c] = y;
+        quant_block(y, blk, b, H, xq, xd);
     }
 }
 
@@ -1857,7 +1880,11 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream) {
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    conv_rms_quant_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    static const bool tune = fnx::df2::enabled("FNX_DF2_SMALL_TUNE", false);
+    if (tune)
+        conv_rms_quant_kernel<8><<<rows, 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    else
+        conv_rms_quant_kernel<32><<<rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
     check("conv_rms_quant");
 }
 
@@ -1898,6 +1925,26 @@ void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
 void df2_gemm_variant(int v) { g_gemm_variant = v; }
 void df2_attention_variant(int v) { g_attn_variant = v; }
 
+#if !defined(__HIPCC__)
+static bool df2_sm75(int dev) {
+    int major = 0, minor = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 7 &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && minor == 5;
+}
+
+template<bool Batch, bool Q4>
+static bool df2_sm75_gemm(int dev) {
+    static core::PerDeviceFlag<> supported;
+    return supported.get(dev, [](int d) {
+        cudaFuncAttributes attr{};
+        if (!df2_sm75(d)) return false;
+        const auto status = Batch ? cudaFuncGetAttributes(&attr, gemm_batch_tc_kernel<Q4>)
+                                  : cudaFuncGetAttributes(&attr, gemm_tc_kernel<Q4>);
+        return status == cudaSuccess && attr.ptxVersion == 75;
+    });
+}
+#endif
+
 // The Q4_0 variant by matrix size (rows = all the launch's output rows).  17 (two warps a block, two rows a warp, unroll 2): dflash2_gemm_bench q4 best on l620 (sm_120,
 // 110 SMs) for every matrix, within 0-2 us of the best on a 188-SM RTX PRO 6000.  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
@@ -1913,6 +1960,21 @@ static int df2_q4_auto(int rows) {
                (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
     });
     if (rdna34) return rows <= 640 ? 31 : 26;
+#elif !defined(__HIPCC__)
+    static const bool tune75 = fnx::df2::enabled("FNX_DF2_SM75_Q4_TUNE", false);
+    if (tune75) {
+        static core::PerDeviceFlag<> turing68;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("df2: device query failed");
+        if (turing68.get(dev, [](int d) {
+            int count = 0;
+            return df2_sm75(d) && cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && count == 68;
+        })) {
+            // Experimental: one row/warp for small launches, four warps/CTA
+            // once there are at least eight full waves of 68 such CTAs.
+            return rows <= 1024 ? 34 : rows >= 8 * 68 * 8 ? 11 : 17;
+        }
+    }
 #endif
     (void) rows;
     return 17;
@@ -1935,18 +1997,16 @@ void df2_gemm_impl(const Df2Mat* mats, int n, const void* xq, const float* xd, i
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
 #if !defined(__HIPCC__)
+    static core::PerDeviceFlag<> sm80;
+    auto arch = [](int d) {
+        int major = 0;
+        return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && major >= 8;
+    };
     if (ncols > 8 || (batch && ncols == 8)) {
-        static core::PerDeviceFlag<> sm80, sm75;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("df2: device query failed");
-        auto arch = [](int d) {
-            int major = 0;
-            return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && major >= 8;
-        };
-        const bool use_tc = (ncols > 8 && sm80.get(dev, arch)) || (batch && sm75.get(dev, [](int) {
-            cudaFuncAttributes attr{};
-            return cudaFuncGetAttributes(&attr, gemm_batch_tc_kernel<false>) == cudaSuccess && attr.ptxVersion == 75;
-        }));
+        const bool use_tc = (ncols > 8 && sm80.get(dev, arch)) ||
+                            (batch && (mats[0].q4 ? df2_sm75_gemm<true, true>(dev) : df2_sm75_gemm<true, false>(dev)));
         if (use_tc) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
@@ -1974,18 +2034,21 @@ void df2_gemm_impl(const Df2Mat* mats, int n, const void* xq, const float* xd, i
         return;
     }
 #if !defined(__HIPCC__)
-    static const bool tc_gemm_ok = [] {
+    static const bool tc80 = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
+        return e && *e && *e != '0';
     }();
-    if (tc_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+    static const bool tc75 = fnx::df2::enabled("FNX_DF2_SM75_TC_GEMM", false);
+    const bool try75 = tc75 && ncols >= 4 && rows >= 640;
+    const bool try80 = tc80 && ncols >= 2 && rows >= 1024;
+    bool use_tc = false;
+    if (g_gemm_variant == 0 && (rows & 15) == 0 && (try75 || try80)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("df2: device query failed");
+        use_tc = (try80 && sm80.get(dev, arch)) ||
+                 (try75 && (mats[0].q4 ? df2_sm75_gemm<false, true>(dev) : df2_sm75_gemm<false, false>(dev)));
+    }
+    if (use_tc) {
         if (mats[0].q4) {
             gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc");

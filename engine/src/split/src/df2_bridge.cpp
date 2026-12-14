@@ -144,6 +144,10 @@ public:
 #endif
     }
     bool launch(int rows, std::string& err) override {
+        if (rows < 1 || rows > max_cols) {
+            err = "dflash2: parallel head row count out of range";
+            return false;
+        }
         try {
             check(cudaSetDevice(primary + 1));
             if (!exec[rows]) {
@@ -282,8 +286,9 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         if (!I.d.back()->clone_alloc(parent, err)) return false;
     }
     size_t local_rows = vocab.size();
-    // SM75: only the single-lane Qwen4 path passed both speed and token parity.
-    const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", lanes == 1 && parent.n_embd() == 2048 && !(dual && *dual && *dual != '0'));
+    // Single-lane Qwen4 and Flash-Next. The kernel also checks the device and compiled image.
+    const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", lanes == 1 && (parent.n_embd() == 2048 || parent.n_embd() == 2560) &&
+                                                    !(dual && *dual && *dual != '0'));
     for (auto& dr : I.d) dr->set_sm75_attention(tc);
     if (head_type == 8 && enabled("FNX_DF2_TILED_HEAD"))
         head_type = kTiledQ8;

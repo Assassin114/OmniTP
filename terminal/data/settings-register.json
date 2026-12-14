@@ -71766,9 +71766,9 @@
    "kind": "env",
    "family": "omnitp",
    "status": "default",
-   "default": "Qwen4 单槽 1，其余 0",
+   "default": "单槽且满足条件时为 1，其余 0",
    "values": "0 / 1",
-   "note": "在具备对应内核的 SM75 上用张量核心计算草稿注意力。仅 Qwen4 单槽且未启用双份草稿时默认开启。多槽可能降速，Flash-Next 可能改变输出。",
+   "note": "SM75 使用张量核心计算 DFlash2 草稿注意力。隐藏宽度为 2048 或 2560、单槽且未启用双卡草稿时默认开启。",
    "where": {
     "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_SM75_TC_ATTN\""
    }
@@ -71850,11 +71850,11 @@
    "kind": "env",
    "family": "omnitp",
    "status": "default",
-   "default": "1",
+   "default": "满足条件时为 1，其余 0",
    "values": "0 / 1",
-   "note": "Qwen4 外置 GGUF 草稿优先使用可用的 64000 词表，显式指定词表优先。",
+   "note": "Qwen4 外置 GGUF 默认开启。Flash-Next 仅 SM75 双卡 NVLink 单槽混合 Q4 默认开启（GGUF 类型 15，首层门控专家为 Q4_K、下投影为 Q5_1）。主模型词表为 248320 行时，MTP 自动查找有效的 64000 行中英双语词表，允许替换超过 65536 行的目录默认词表。显式 --draft-vocab 优先。",
    "where": {
-    "engine/src/split/tools/sfnx.cpp": "\"FNX_MTP_AUTO_VOCAB\""
+    "engine/src/split/tools/draft_vocab_auto.hpp": "\"FNX_MTP_AUTO_VOCAB\""
    }
   },
   {
@@ -72239,6 +72239,54 @@
    "note": "Flash-Next 双卡。SM75 上将显式缓存计划或统计合入低比特共享专家路由。",
    "where": {
     "engine/src/split/src/engine.cu": "\"FNX_ROUTE_SHARED75\""
+   }
+  },
+  {
+   "name": "FNX_DF2_SM75_TC_GEMM",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "SM75 使用 INT8 张量核心计算符合尺寸要求的 DFlash2 矩阵乘法。",
+   "where": {
+    "engine/src/kernels/cuda/dflash2.cu": "\"FNX_DF2_SM75_TC_GEMM\""
+   }
+  },
+  {
+   "name": "FNX_DF2_SM75_Q4_TUNE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "在具有 68 个 SM 的 SM75 上调整 DFlash2 的 Q4 矩阵乘法分段。",
+   "where": {
+    "engine/src/kernels/cuda/dflash2.cu": "\"FNX_DF2_SM75_Q4_TUNE\""
+   }
+  },
+  {
+   "name": "FNX_DF2_SMALL_TUNE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "DFlash2 的卷积、归一化与量化融合核使用 256 个线程。",
+   "where": {
+    "engine/src/kernels/cuda/dflash2.cu": "\"FNX_DF2_SMALL_TUNE\""
+   }
+  },
+  {
+   "name": "FNX_DF2_AUTO_VOCAB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。",
+   "where": {
+    "engine/src/split/tools/draft_vocab_auto.hpp": "\"FNX_DF2_AUTO_VOCAB\""
    }
   }
  ]

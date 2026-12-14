@@ -31,7 +31,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -55,6 +54,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "draft_vocab_auto.hpp"
 #include "../src/peer_probe.hpp"
 
 namespace {
@@ -103,53 +103,6 @@ template <typename Eng>
 int query_pf_pass_rows(const Eng& eng) {
     if constexpr (HasPfPassRows<Eng>::value) return eng.pf_pass_rows();
     return (int) std::clamp<long long>(fnx::env_int("FNX_PF_ROWS", 4096), 512, 8192);
-}
-
-bool ends_with_ci(const std::string& s, const char* suffix) {
-    const size_t n = std::strlen(suffix);
-    if (s.size() < n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        char a = s[s.size() - n + i], b = suffix[i];
-        if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
-        if (a != b) return false;
-    }
-    return true;
-}
-
-// O-13.1: Auto-select Qwen 64K draft vocab when loading an external MTP .gguf for a 248320-vocab Qwen model
-// unless --draft-vocab was explicitly supplied or FNX_MTP_AUTO_VOCAB=0.
-std::string resolve_auto_mtp_vocab(const std::string& mtp_path, int model_vocab, const char* argv0) {
-    if (fnx::env_int("FNX_MTP_AUTO_VOCAB", 1) == 0) return {};
-    if (!FNX_Q4_35B || model_vocab != 248320 || !ends_with_ci(mtp_path, ".gguf")) return {};
-    namespace fs = std::filesystem;
-    std::vector<fs::path> cands;
-    cands.emplace_back("data/draft_vocab_qwen_64k.bin");
-    if (argv0 && *argv0) {
-        std::error_code ec;
-        const fs::path exe_dir = fs::path(argv0).parent_path();
-        if (!exe_dir.empty()) {
-            cands.push_back(exe_dir / "data" / "draft_vocab_qwen_64k.bin");
-            cands.push_back(exe_dir.parent_path() / "data" / "draft_vocab_qwen_64k.bin");
-        }
-        (void) ec;
-    }
-    {
-        const fs::path mtp_dir = fs::path(mtp_path).parent_path();
-        if (!mtp_dir.empty()) {
-            cands.push_back(mtp_dir / "draft_vocab_qwen_64k.bin");
-            cands.push_back(mtp_dir / "data" / "draft_vocab_qwen_64k.bin");
-        }
-    }
-    cands.emplace_back("engine/src/split/data/draft_vocab_qwen_64k.bin");
-#ifdef FNX_DIR
-    cands.push_back(fs::path(FNX_DIR) / "data" / "draft_vocab_qwen_64k.bin");
-#endif
-    for (const fs::path& p : cands) {
-        std::error_code ec;
-        if (fs::is_regular_file(p, ec)) return p.string();
-    }
-    return {};
 }
 
 struct Args {
@@ -268,7 +221,6 @@ Args parse_args(int argc, char** argv) {
         // or FNX_DRAFT_ADAPT=0 still overrides it cleanly.
         if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && (!a.draft_conf.empty() || std::getenv("FNX_DF2_CONF") ||
             !fnx::env_int("FNX_DRAFT_MARGINAL", 0))) set_env_var("FNX_DRAFT_ADAPT", "0");
-        if (a.draft_vocab.empty() && !a.mtp_dir.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
         if (!a.draft_conf.empty()) {
             set_env_var("FNX_DF2_CONF", a.draft_conf);
         }
@@ -1517,6 +1469,30 @@ int main(int argc, char** argv) {
     int df2_k_eff = 0;
     try {
         m.emplace(a.gguf.c_str());
+        if (a.draft_vocab.empty() && a.K > 0) {
+            const bool is_mtp = a.draft == "mtp";
+            const auto& hint = is_mtp ? a.mtp_dir : a.draft_model;
+            bool auto_vocab = false;
+#if FNX_Q4_35B
+            // Keep the existing external GGUF default. A directory still needs an explicit opt-in.
+            auto_vocab = is_mtp && sfnx::is_gguf_path(hint);
+#elif !FNX_27B && FNX_ARCH == 75 && FNX_NCARD == 2 && !FNX_HOSTRING
+            // Only this mixed Q4 layout gained consistently in both run orders.
+            if (is_mtp && a.batch == 1 && m->g.has("general.file_type") && m->g.num("general.file_type") == 15) {
+                const auto* gate = m->g.find("blk.0.ffn_gate_exps.weight");
+                const auto* down = m->g.find("blk.0.ffn_down_exps.weight");
+                auto_vocab = gate && down && gate->type == fnx::T_Q4_K && down->type == fnx::T_Q5_1;
+            }
+#endif
+            a.draft_vocab = sfnx::resolve_auto_draft_vocab(hint, m->vocab, argc > 0 ? argv[0] : nullptr,
+                                                            is_mtp, {}, auto_vocab);
+            if (!a.draft_vocab.empty()) {
+                std::fprintf(stderr, "sfnx: %s auto vocab: using %s for vocab=%d\n",
+                             is_mtp ? "MTP" : "DFlash2", a.draft_vocab.c_str(), m->vocab);
+            } else if (!is_mtp && !a.mtp_dir.empty()) {
+                a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+            }
+        }
         if (a.draft == "dflash2") {
 #if FNX_DF2
             df2_k_eff = fnx::df2::kDrafts;
@@ -1536,15 +1512,11 @@ int main(int argc, char** argv) {
             throw std::runtime_error("DFlash2 is unavailable in this build");
 #endif
         } else if (a.K > 0) {
-            if (a.draft_vocab.empty()) {
-                const std::string auto_vocab = resolve_auto_mtp_vocab(a.mtp_dir, m->vocab, argc > 0 ? argv[0] : nullptr);
-                if (!auto_vocab.empty()) {
-                    a.draft_vocab = auto_vocab;
-                    std::fprintf(stderr, "sfnx: MTP auto vocab (FNX_MTP_AUTO_VOCAB=1): using %s for vocab=%d\n",
-                                 a.draft_vocab.c_str(), m->vocab);
-                }
-            }
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+            size_t head_bytes = 0;
+            for (const auto& card : mtp->cards)
+                head_bytes += size_t(card.dv1 - card.dv0) * card.head.row_bytes;
+            std::fprintf(stderr, "sfnx: MTP: %zu draft tokens, %zu head bytes across cards\n", mtp->vocab.size(), head_bytes);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);

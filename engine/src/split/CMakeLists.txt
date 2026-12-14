@@ -132,7 +132,7 @@ endforeach()
 # must be configured with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared (the engine links the shared runtime so the no-peer check can read its symbols)
 set(_sp_df2 OFF)
 if(NOT _fnx_hip)
-  set_property(SOURCE ${_sp}/src/df2_tp2_head.cu APPEND PROPERTY COMPILE_OPTIONS -Xptxas=-v)
+  set_property(SOURCE ${_sp}/../kernels/cuda/dflash2.cu ${_sp}/src/df2_tp2_head.cu APPEND PROPERTY COMPILE_OPTIONS -Xptxas=-v)
 endif()
 if(NOT TARGET strata_kernels AND NOT _fnx_hip AND STRATA_SPLIT_ARCH GREATER_EQUAL 70)
   # The standalone split wrapper has no main-engine libraries. Link the same drafter sources.
@@ -236,6 +236,19 @@ endif()
 
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
+  add_executable(draft_vocab_auto_test ${_sp}/tools/draft_vocab_auto_test.cpp)
+  target_compile_features(draft_vocab_auto_test PRIVATE cxx_std_17)
+  add_test(NAME draft_vocab_auto_test COMMAND draft_vocab_auto_test)
+
+  if(NOT _fnx_hip AND STRATA_SPLIT_ARCH EQUAL 75)
+    add_executable(df2_sm75_parity ${_sp}/tools/df2_sm75_parity.cu)
+    target_include_directories(df2_sm75_parity PRIVATE ${_sp_quant})
+    target_compile_options(df2_sm75_parity PRIVATE --use_fast_math)
+    set_target_properties(df2_sm75_parity PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17)
+    add_test(NAME df2_sm75_parity COMMAND df2_sm75_parity)
+    set_tests_properties(df2_sm75_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
+
   find_package(Threads REQUIRED)
   add_executable(cpu_cold_moe_test ${_cold_cpu} ${_sp}/tools/cpu_cold_moe_test.cpp)
   target_include_directories(cpu_cold_moe_test PRIVATE ${_sp}/src)

@@ -762,7 +762,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（68）
+## OmniTP 模型加载、预填充、解码与显存设置（72）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -794,14 +794,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DF2_PINNED_ANCHOR` | `0` | 0 / 1 | 用锁页内存暂存每路锚点词向量。 |
 | `FNX_DF2_ASYNC_DEFER` | `0` | 0 / 1 | 多路解码异步回传暂存的隐藏状态，由事件保证读取顺序。 |
 | `FNX_DF2_FP16_KV` | `0` | 0 / 1 | 拆分引擎以半精度保存草稿环形键值缓存，不改变主模型缓存。 |
-| `FNX_DF2_SM75_TC_ATTN` | `Qwen4 单槽 1，其余 0` | 0 / 1 | 在具备对应内核的 SM75 上用张量核心计算草稿注意力。仅 Qwen4 单槽且未启用双份草稿时默认开启。多槽可能降速，Flash-Next 可能改变输出。 |
+| `FNX_DF2_SM75_TC_ATTN` | `单槽且满足条件时为 1，其余 0` | 0 / 1 | SM75 使用张量核心计算 DFlash2 草稿注意力。隐藏宽度为 2048 或 2560、单槽且未启用双卡草稿时默认开启。 |
 | `FNX_DF2_TRACE` | `0` | 0 / 1 | 跟踪草稿请求、实际合批槽数与耗时。 |
 | `FNX_DF2_DUAL_GPU` | `0` | 0 / 1 | 双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。 |
 | `FNX_DF2_COST_V2` | `0` | 0 / 1 | 按固定开销和新增路数估算多路草稿成本。 |
 | `FNX_DF2_PER_LANE_MS` | `0.5` | 毫秒 | 初始估计每增加一路的草稿成本。 |
 | `FNX_DF2_LAYOUT_CUTOFF` | `0` | 0 / 1 | 按验证行布局提前截断低收益草稿。 |
 | `FNX_DRAFT_MARGINAL` | `0` | 0 / 1 | 按单路草稿的预期增益决定长度。显式置信度或禁用自适应时无效。 |
-| `FNX_MTP_AUTO_VOCAB` | `1` | 0 / 1 | Qwen4 外置 GGUF 草稿优先使用可用的 64000 词表，显式指定词表优先。 |
+| `FNX_MTP_AUTO_VOCAB` | `满足条件时为 1，其余 0` | 0 / 1 | Qwen4 外置 GGUF 默认开启。Flash-Next 仅 SM75 双卡 NVLink 单槽混合 Q4 默认开启（GGUF 类型 15，首层门控专家为 Q4_K、下投影为 Q5_1）。主模型词表为 248320 行时，MTP 自动查找有效的 64000 行中英双语词表，允许替换超过 65536 行的目录默认词表。显式 --draft-vocab 优先。 |
 | `FNX_MTP_GRAPH_CHAIN` | `0` | 0 / 1 | 贪心多步草稿共用一次图启动。需词表和显存满足条件。 |
 | `FNX_MTP_GRAPH_CHAIN_MAX_VOCAB` | `131072` | 至少 1024 | 大于此词数的草稿跳过链式图。 |
 | `FNX_MTP_RESYNC` | `0` | 0 / 1 | 并发解码时重新同步失步的草稿状态。 |
@@ -834,4 +834,8 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_HC_POLICY75` | `0` | 0 / 1 / 2 | Flash-Next 双卡。SM75 上选择 HC 分窗策略。0 沿用原策略，1 仅单行拆分，2 不拆分。 |
 | `FNX_HOSTRING_TILE75` | `1` | 0 / 1 | Flash-Next 双卡。SM75 双卡合并 HostRing 半精度消息。其他配置默认关闭。 |
 | `FNX_ROUTE_SHARED75` | `0` | 0 / 1 | Flash-Next 双卡。SM75 上将显式缓存计划或统计合入低比特共享专家路由。 |
+| `FNX_DF2_SM75_TC_GEMM` | `0` | 0 / 1 | SM75 使用 INT8 张量核心计算符合尺寸要求的 DFlash2 矩阵乘法。 |
+| `FNX_DF2_SM75_Q4_TUNE` | `0` | 0 / 1 | 在具有 68 个 SM 的 SM75 上调整 DFlash2 的 Q4 矩阵乘法分段。 |
+| `FNX_DF2_SMALL_TUNE` | `0` | 0 / 1 | DFlash2 的卷积、归一化与量化融合核使用 256 个线程。 |
+| `FNX_DF2_AUTO_VOCAB` | `0` | 0 / 1 | 主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。 |
 
