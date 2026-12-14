@@ -17,6 +17,9 @@
 #include "kernels.hpp"
 #include "owned.hpp"
 #include "pf_ring_plan.hpp"
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+#include "env.hpp"
+#endif
 
 #ifndef FNX_ZERO_DEV
 #define FNX_ZERO_DEV(p, bytes) cudaMemset((p), 0, (bytes))
@@ -117,10 +120,44 @@ template <typename T> T* ppalloc(size_t n) { return palloc<T>(n); }
 inline unsigned grid_for(size_t n) { return (unsigned) std::min<size_t>(4096, (n + 255) / 256); }
 
 // the split Q8_0 layout (int8 rows, f16 scale per 32) to f16, d * q as ggml's dequantization to f16 rounds it
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+inline bool pf_q8_vec() {
+    static const bool on = env_int("FNX_PF_Q8_VEC", FNX_NCARD == 2 ? 1 : 0) != 0;
+    return on;
+}
+__device__ __forceinline__ uint4 pf_q8_unpack8(const int8_t* q, const uint16_t* d, size_t i) {
+    const int lane = threadIdx.x & 3;
+    const unsigned mask = 15u << (threadIdx.x & 28);
+    const float scale = __shfl_sync(mask, lane ? 0.f : __half2float(__ushort_as_half(d[i/4])), 0, 4);
+    const uint2 v = reinterpret_cast<const uint2*>(q)[i];
+    unsigned packed[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned word = (j < 2 ? v.x : v.y) >> (16*(j%2));
+        const float a = float(int8_t(word)), b = float(int8_t(word >> 8));
+        const __half2 h = __floats2half2_rn(scale * a, scale * b);
+        packed[j] = __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
+    }
+    return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+}
+static __global__ void k_q8s_vec75(const int8_t* q, const uint16_t* d, size_t n8, __half* out) {
+    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n8; i += size_t(gridDim.x)*blockDim.x)
+        reinterpret_cast<uint4*>(out)[i] = pf_q8_unpack8(q, d, i);
+}
+#endif
 static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, __half* __restrict__ out) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
 }
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+inline void pf_unpack_q8(const int8_t* q, const uint16_t* d, size_t n, __half* out, cudaStream_t s) {
+    if (pf_q8_vec() && n % 32 == 0 && !(uintptr_t(q) & 7) && !(uintptr_t(out) & 15)) {
+        k_q8s_vec75<<<grid_for(n/8), 256, 0, s>>>(q, d, n/8, out);
+        return;
+    }
+    k_q8s_f16<<<grid_for(n), 256, 0, s>>>(q, d, n, out);
+}
+#endif
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
 }
@@ -303,6 +340,36 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
     auto wait = [&](int step) {
         cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
     };
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    // One hop. Pack into the receiver's inbox. Round again only after
+    // adding its local f32. Store the same half2 into both gather buffers.
+    if (r.sm_direct && !r.dma_check) {
+        const int send2 = rows(g) * N / 2, recv2 = rows(fin_part) * N / 2;
+        if (send2)
+            k_pfr_pack<<<grid_for(send2), 256, 0, s>>>((const float2*)(x + size_t(r0(g)) * N),
+                                                      send2, (__half2*)r.nin[0][set], err);
+        signal(0);
+        wait(0);
+        const size_t off = size_t(r0(fin_part)) * N;
+        if (recv2) {
+            const auto in = (const __half2*)r.in[0][set];
+            const auto local = (const float2*)(x + off);
+            if (own_out) {
+                k_pfr_add<<<grid_for(recv2), 256, 0, s>>>(in, local, recv2, (__half2*)(r.ag[set] + off), err);
+                k_pfr_out<<<grid_for(recv2), 256, 0, s>>>((const __half2*)(r.ag[set] + off), (float2*)(x + off), recv2);
+            } else {
+                PfGatherDst dst{{(__half2*)(r.ag[set] + off), (__half2*)(r.nag[set] + off)}, 0};
+                k_pfr_add_gather<<<grid_for(recv2), 256, 0, s>>>(in, local, recv2, dst, err);
+            }
+        }
+        if (!own_out) {
+            signal(1);
+            wait(1);
+            k_pfr_out<<<grid_for(size_t(C) * N / 2), 256, 0, s>>>((const __half2*)r.ag[set], (float2*)x, C * N / 2);
+        }
+        return;
+    }
+#endif
     auto copy = [&](__half* dst, const __half* src, int nrows) {
         if (r.send_kernel) {   // FNX_PF_SEND=kernel: the sender's device -> host copy by a kernel (its stores are done when the kernel is)
             if (nrows > 0)

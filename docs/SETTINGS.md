@@ -775,6 +775,15 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_PF_MOE_TILE75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。 |
 | `FNX_PF_MOE_UNPACK75` | `Q4_K 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家使用低寄存器占用的 Q2_0、IQ3_XXS 和 Q4_K 解包。显式设置同时覆盖这三种类型。 |
 | `FNX_PF_ATTN_SMEM75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充注意力复用共享内存，每块从 43456 字节减至 26816 字节。 |
+| `FNX_PF_ROUTE_SCAN` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。按专家计数和前缀和生成路由任务。 |
+| `FNX_PF_HC_UP_MIX` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合超连接的上投影与混合计算。 |
+| `FNX_PF_HC_EPILOGUE` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合下投影与激活，裁剪末层计算并保留草稿所需的残差。可能改变输出。 |
+| `FNX_PF_RING_DIRECT_NK1` | `双卡 HostRing 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。只有一个分块时在原计算流上执行环形规约。 |
+| `FNX_PF_NVLINK_SM_RING` | `-1` | -1 / 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 通过计算单元直接写入对端显存。-1 仅在单分块时启用，0 关闭，1 也用于多分块。开启 DMA 校验时不走直写。 |
+| `FNX_PF_HC_PIPE75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 在单分块且至少 2048 行时尝试分段执行超连接投影。可能改变输出。 |
+| `FNX_PF_Q8_VEC` | `双卡为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。向量化读取并反量化 Q8 权重。 |
+| `FNX_PF_Q8_IMMA75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。实验性分块 INT8 矩阵乘法，量化激活值可能改变输出。 |
+| `FNX_PF_F16ACC_SCOPE` | `-1` | -1 / 0–7 | 仅限 Flash-Next 的 CUDA SM75 引擎。-1 沿用 FNX_PF_F16ACC，0 禁用半精度累加。位掩码 1 为稠密层、2 为共享专家、4 为超连接，可相加。累加结果超出半精度范围时可能溢出。 |
 | `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |
