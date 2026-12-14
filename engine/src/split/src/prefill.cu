@@ -650,6 +650,27 @@ void pf_dense_xh(Engine::Pf& p, const DW& w, int rows, int cols, int C, float* o
         pf_gemm(p,p.wh,count,cols,p.xh,C,out+first,ldo,s);
     }
 }
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+// A mixed QKV/gate pair used to be one Q8 matrix. Preserve its GEMM
+// shape and slice boundaries even when the two dictionaries differ.
+void pf_compact_qkvz(Engine::Pf& p, const DW& qkv, const DW& z, int C, cudaStream_t s) {
+    constexpr int slice = int(PF_WH / N / 128) * 128;
+    const int rows = qkv.n_out + z.n_out;
+    auto unpack = [&](const DW& w, int first, int count, __half* dst) {
+        if (!count) return;
+        if (!w.s.q) return dense_quant_f16(w, first, count, dst, s);
+        const size_t off = size_t(first) * N;
+        pf_unpack_q8(w.s.q + off, w.s.d + off / 32, size_t(count) * N, dst, s);
+    };
+    for (int first = 0; first < rows; first += slice) {
+        const int count = std::min(slice, rows - first);
+        const int head = std::clamp(qkv.n_out - first, 0, count);
+        unpack(qkv, first, head, p.wh);
+        unpack(z, std::max(0, first - qkv.n_out), count - head, p.wh + size_t(head) * N);
+        pf_gemm(p, p.wh, count, N, p.xh, C, p.qkvz + first, rows, s);
+    }
+}
+#endif
 void pf_dense(Engine::Pf& p, const DW& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
 #if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
     bool reuse = false, start_qkv = false;
@@ -2333,6 +2354,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     if (L.qkvz.s.q || L.qkvz.p) pf_dense_xh(p, L.qkvz, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+                    else if ((L.qkv.p && L.qkv.s.d) || (L.z.p && L.z.s.d))
+                        pf_compact_qkvz(p, L.qkv, L.z, C, s);
+#endif
                     else {
                         pf_dense_xh(p,L.qkv,L.qkv.n_out,N,C,p.qkvz,rs_qkvz,s);
                         pf_dense_xh(p,L.z,L.z.n_out,N,C,p.qkvz+L.qkv.n_out,rs_qkvz,s);

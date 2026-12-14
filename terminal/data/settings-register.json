@@ -72566,6 +72566,42 @@
    "where": {
     "engine/src/split/src/prefill.cu": "\"FNX_PF_F16ACC_SCOPE\""
    }
+  },
+  {
+   "name": "FNX_DENSE_IMMA_LOWQ",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。直接读取 Q3_K 和 IQ4_XS 稠密权重，跳过 Q8 重量化，可能改变输出。",
+   "where": {
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_IMMA_LOWQ\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_Q8_COMPACT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。以无损码表压缩稠密 Q8，优先于 FNX_DENSE_IMMA_LOWQ。",
+   "where": {
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_Q8_COMPACT\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_RESIDENCY_AUTO",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。",
+   "where": {
+    "engine/src/split/src/model.cpp": "\"FNX_DENSE_RESIDENCY_AUTO\""
+   }
   }
  ]
 }

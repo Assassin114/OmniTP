@@ -784,6 +784,9 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_PF_Q8_VEC` | `双卡为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。向量化读取并反量化 Q8 权重。 |
 | `FNX_PF_Q8_IMMA75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。实验性分块 INT8 矩阵乘法，量化激活值可能改变输出。 |
 | `FNX_PF_F16ACC_SCOPE` | `-1` | -1 / 0–7 | 仅限 Flash-Next 的 CUDA SM75 引擎。-1 沿用 FNX_PF_F16ACC，0 禁用半精度累加。位掩码 1 为稠密层、2 为共享专家、4 为超连接，可相加。累加结果超出半精度范围时可能溢出。 |
+| `FNX_DENSE_IMMA_LOWQ` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。直接读取 Q3_K 和 IQ4_XS 稠密权重，跳过 Q8 重量化，可能改变输出。 |
+| `FNX_DENSE_Q8_COMPACT` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。以无损码表压缩稠密 Q8，优先于 FNX_DENSE_IMMA_LOWQ。 |
+| `FNX_DENSE_RESIDENCY_AUTO` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。 |
 | `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |

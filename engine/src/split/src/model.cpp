@@ -1164,6 +1164,58 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 }
 #endif
 
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+}  // namespace
+
+// Loaded trunk weights, including HC, shared FFN and the output head.
+// Excludes routed experts, vmap, KV, scratch, allocator overhead and draft.
+// Use the descriptors (also restored by the holder), never process globals.
+static size_t dense_account(const CardW& c, bool savings) {
+    size_t bytes = 0;
+    auto add = [&](const DW& w) {
+        if (!w.p && !w.s.q) return;
+        const bool packed = w.p && w.s.d && !w.s.q;
+        const size_t prefix = packed ? uintptr_t(w.p)-uintptr_t(w.s.d) : 0;
+        const size_t actual = prefix+size_t(w.n_out)*w.row_bytes;
+        const size_t baseline = size_t(w.n_out)*w.n_in/32*34;
+        if (!savings) bytes += actual;
+        else if (packed && baseline > actual) bytes += baseline-actual;
+    };
+    auto floats = [&](const void* p, size_t n, size_t width=4) {
+        if (!savings && p) bytes += n*width;
+    };
+    auto hc = [&](const Q8S& s) { floats(s.q, size_t(D)*LR/(c.hc_tp2 ? 2 : 1)/32, 34); };
+    for (const LayerW& w : c.L) {
+        for (auto d : {&w.qkvz,&w.qkv,&w.z,&w.ssm_out,&w.wq,&w.wk,&w.wv,&w.wo,&w.sh_gu,&w.sh_down}) add(*d);
+        if (savings) continue;
+        for (int h=0; h<2; ++h) {
+            hc(w.hc_down[h]); hc(w.hc_up[h]);
+            floats(w.hc_norm[h],D); floats(w.hc_inj[h],size_t(HC)*D,2);
+        }
+        floats(w.router,(NEXP+1)*N);
+        floats(w.ab,2*c.nv()*N); floats(w.conv,4*c.conv_ch());
+        floats(w.ssm_a,c.nv()); floats(w.dt_bias,c.nv()); floats(w.ssm_norm,HS);
+        floats(w.q_norm,HD); floats(w.k_norm,HD);
+        floats(w.idx_wq,N*QSA_HEADS*QSA_KEY,2); floats(w.idx_wk,N*QSA_KEY,2);
+        floats(w.idx_qn,QSA_KEY); floats(w.idx_kn,QSA_KEY);
+    }
+    add(c.out); add(c.ple_key); add(c.ple_value);
+    hc(c.head_down); hc(c.head_up); floats(c.head_norm,D);
+    floats(c.ple_norm_key,D); floats(c.ple_norm_query,D); floats(c.ple_norm_conv,D); floats(c.ple_conv,4*D);
+    return bytes;
+}
+size_t dense_vram_bytes(const CardW& card) { return dense_account(card,false); }
+
+// Apply once to a Q8-based estimate only. cudaMemGetInfo after loading
+// already reflects the savings. Never reduce the prefill staging reserve.
+size_t dense_residency_credit(const CardW& card) {
+    return env_flag("FNX_DENSE_RESIDENCY_AUTO") ? dense_account(card,true) : 0;
+}
+bool dense_compact_wired();
+
+namespace {
+#endif
+
 // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
@@ -1210,6 +1262,42 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks);
     return;
 #endif
+    auto projection = [&](const Tensor& t, const std::vector<int>& indices, bool columns=false,
+                          const Tensor* other=nullptr, const std::vector<int>* tail=nullptr) {
+        auto legacy = [&](const Tensor& a, const Tensor* b) {
+            if (b) return up.dense(up.rows2(a,indices,*b,*tail));
+            return up.dense(columns ? up.cols(a,indices) : up.rows(a,indices));
+        };
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+        const auto mode = conv::dense_mode(t.type);
+        if (mode != conv::DenseMode::off) {
+            if (!dense_compact_wired()) throw std::runtime_error("fnx: compact dense dispatch not linked");
+            const int cols = columns ? int(indices.size())*32 : int(t.ne[0]);
+            const int rows = columns ? int(t.ne[1]) : int(indices.size()+(tail ? tail->size() : 0));
+            conv::DensePack pack(t.type,cols,mode);
+            pack.data.reserve(rows*pack.stride);
+            if (pack.slice(t,indices,columns) && (!other || pack.slice(*other,*tail,false)) &&
+                pack.bytes() < size_t(rows)*cols/32*34) {
+                // A single allocation. s.q stays null (dispatch via native DW).
+                // s.d marks the allocation base; p follows the dictionary,
+                // equal to s.d for native codes. Both relocate with the holder.
+                const size_t prefix = pack.prefix();
+                pack.tables.resize(prefix);
+                pack.tables.insert(pack.tables.end(),pack.data.begin(),pack.data.end());
+                auto* base = up.put<uint8_t>(pack.tables.data(),pack.tables.size());
+                DW w{base+prefix,t.type,cols,rows,pack.stride};
+                w.s.d = reinterpret_cast<uint16_t*>(base);
+                return w;
+            }
+            Tensor a=t, b;
+            std::vector<uint8_t> qa, qb;
+            conv::convert(a,T_Q8_0,qa);
+            if (other) { b=*other; conv::convert(b,T_Q8_0,qb); }
+            return legacy(a,other ? &b : nullptr);
+        }
+#endif
+        return legacy(t,other);
+    };
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
@@ -1236,13 +1324,13 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
         w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
             const auto &qkv = L(l, "attn_qkv.weight"), &gate = L(l, "attn_gate.weight");
-            if (qkv.type == gate.type) w.qkvz = up.dense(up.rows2(qkv, conv_rows, gate, zrows));
+            if (qkv.type == gate.type) w.qkvz = projection(qkv,conv_rows,false,&gate,&zrows);
             else {
-                w.qkv = up.dense(up.rows(qkv, conv_rows));
-                w.z = up.dense(up.rows(gate, zrows));
+                w.qkv = projection(qkv,conv_rows);
+                w.z = projection(gate,zrows);
             }
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
-            w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+            w.ssm_out = projection(L(l, "ssm_out.weight"),vblocks,true);
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -1253,10 +1341,10 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
-            w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
-            w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+            w.wq = projection(L(l, "attn_q.weight"),qrows_all);
+            w.wk = projection(L(l, "attn_k.weight"),kvrows_all);
+            w.wv = projection(L(l, "attn_v.weight"),kvrows_all);
+            w.wo = projection(L(l, "attn_output.weight"),woblocks,true);
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -1286,8 +1374,8 @@ void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector
             if (pv.ne[0] != N || pv.ne[1] != N)
                 throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
-            c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
-            c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
+            c.ple_key = projection(pk, range(0, (int) pk.ne[1]));
+            c.ple_value = projection(pv, range(0, (int) pv.ne[1]));
             c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
             c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
             c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
@@ -2064,6 +2152,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+    if (how == Load::PLAIN && (env_flag("FNX_DENSE_Q8_COMPACT") || env_flag("FNX_DENSE_IMMA_LOWQ") ||
+                               env_flag("FNX_EXPERT_PLACEMENT_STATS"))) {
+        for (const CardW& card : cards)
+            std::fprintf(stderr, "fnx: dense card %d: %zu bytes, saved %zu bytes\n",
+                         card.dev, dense_vram_bytes(card), dense_account(card, true));
+    }
+#endif
     if (pin_arena_) {
         for (const auto& card : pin_arena_->cards) {
             size_t allocated = 0, used = 0;
@@ -2162,6 +2258,24 @@ void Model::choose_residency(bool log) {
             }
             ram_gib = auto_ram_gib;
         }
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+        // Adjust only the fixed, whole-model 3 GiB target. The engine's
+        // free-memory probe includes the savings already. Keep slack for
+        // allocation granularity and leave the prompt staging reserve intact.
+        if (!ram_s && !env_int("FNX_AUTO_RAM_GIB", 0) && arena && single_pass_load &&
+            residency_ready_ && env_flag("FNX_DENSE_RESIDENCY_AUTO")) {
+            size_t credit = SIZE_MAX;
+            int width = 0;
+            for (const CardW& card : cards) width += card.ff1 - card.ff0;
+            for (const CardW& card : cards) {
+                const size_t saved = dense_residency_credit(card);
+                constexpr size_t slack = 32ull << 20;
+                const size_t usable = saved > slack ? saved - slack : 0;
+                credit = std::min(credit, usable * width / (card.ff1 - card.ff0));
+            }
+            ram_gib = std::max(0.0, ram_gib - double(credit) / (1ull << 30));
+        }
+#endif
         const double want = ram_gib * (1ull << 30);
         auto plan = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
         resident = std::move(plan.resident);
@@ -2232,6 +2346,14 @@ void Model::plan_experts() {
 
 void Model::place_experts_single_pass(const size_t* card_free, const size_t* card_base_need, size_t step_bytes,
                                       const std::function<size_t(int)>& stage_bytes_fn) {
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+    // Engine has already picked and allocated the prompt buffers. Revisit
+    // the fixed RAM target now, before the first upload. The loop below
+    // still checks actual free memory and can trim the proposed slot count.
+    if (!std::getenv("FNX_EXPERT_RAM_GIB") && !env_int("FNX_AUTO_RAM_GIB", 0) &&
+        dense_residency_credit(cards.front()))
+        choose_residency();
+#endif
     // Pool geometry is fixed by the layers; only the slot counts change.
     const int n_pools = cards[0].ec.n_pools;
     std::vector<std::vector<size_t>> slot_bytes(NCARD);

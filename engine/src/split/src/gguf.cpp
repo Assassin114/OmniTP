@@ -172,7 +172,9 @@ Gguf::Gguf(const std::string& first, bool native_q2_down) {
         load_shard(first, true);
     }
     split_merged_tensors();
+#ifndef FNX_DENSE_SCAN_RAW
     convert_small_tensors(native_q2_down);
+#endif
 }
 
 // Qwen4-35B-A3B GGUFs fuse output-adjacent projections (llama.cpp's create_merged): attn_qkv_gate -> attn_qkv | attn_gate,
@@ -235,6 +237,14 @@ static bool native_dense_enabled() {
 
 static uint32_t wanted_type(const Tensor& t) {
     const auto legacy = conv::wanted_type(t.name);
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+    const bool compact = env_flag("FNX_DENSE_Q8_COMPACT") || env_flag("FNX_DENSE_IMMA_LOWQ");
+    if (compact) {
+        // Only the trunk DW projections below have the packed dispatch.
+        if (legacy != T_Q8_0 || conv::dense_mode(t.type) == conv::DenseMode::off || t.ne[0]%256 ||
+            t.name.compare(0,4,"blk.") || std::atoi(t.name.c_str()+4) >= NL) return legacy;
+    } else
+#endif
     if (legacy != T_Q8_0 || !native_dense_enabled() || !native_dense_type(t.type)) return legacy;
     const int block = type_info(t.type).block;
     if (t.ne[0] % block) return legacy;

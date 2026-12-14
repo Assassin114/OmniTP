@@ -9,6 +9,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -811,5 +813,149 @@ inline void repack_small_iq_to_q4_0(Tensor& t, uint32_t expected, std::vector<ui
 inline void repack_iq2_xxs_to_q4_0(Tensor& t, std::vector<uint8_t>& out) { repack_small_iq_to_q4_0(t, T_IQ2_XXS, out); }
 inline void repack_iq2_xs_to_q4_0(Tensor& t, std::vector<uint8_t>& out) { repack_small_iq_to_q4_0(t, T_IQ2_XS, out); }
 
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+// Rows are independent, so both prefill slices and mixed GDN projections can
+// address them directly. Each 16-byte vector holds 2/4 consecutive groups of
+// 16 indices; Q3 adds one more plane (eight groups/vector). Within a group,
+// bytes 0..3 and 4..7 interleave even and odd elements, likewise for 8..15.
+enum class DenseMode { off, native, exact };
+
+inline DenseMode dense_mode(uint32_t type) {
+    if (type != T_Q3_K && type != T_IQ4_XS && type != T_Q2_0) return DenseMode::off;
+    if (env_flag("FNX_DENSE_Q8_COMPACT")) return DenseMode::exact;
+    if (type != T_Q2_0 && env_flag("FNX_DENSE_IMMA_LOWQ")) return DenseMode::native;
+    return DenseMode::off;
+}
+
+struct DensePack {
+    using Table = std::array<uint8_t,16>;
+    struct Hash {
+        size_t operator()(const Table& k) const {
+            uint64_t lo, hi;
+            std::memcpy(&lo, k.data(), 8);
+            std::memcpy(&hi, k.data()+8, 8);
+            return (lo ^ (hi * 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
+        }
+    };
+    std::unordered_map<Table, uint16_t, Hash> ids;
+    std::vector<uint8_t> tables, data;
+    const uint32_t type;
+    const int cols, bits;
+    const bool exact;
+    const size_t codes, stride;
+
+    DensePack(uint32_t q, int n, DenseMode mode)
+        : type(q), cols(n), bits(q == T_Q3_K ? 3 : q == T_IQ4_XS ? 4 : 2),
+          exact(mode == DenseMode::exact), codes(size_t(n)*bits/8),
+          stride((codes + (exact ? n/16 + (bits == 3 ? n/8 : n/16)
+                                 : n/128 + (bits == 3 ? n/16 : n/32)) + 15) & ~size_t(15)) {
+        if (n <= 0 || n % 256 || mode == DenseMode::off ||
+            (q != T_Q3_K && q != T_IQ4_XS && !(q == T_Q2_0 && exact)))
+            throw std::runtime_error("unsupported compact dense shape or format");
+    }
+
+    // The Q8 scale spans two Q3 subgroups. Use a dictionary ID per
+    // subgroup, so distinct scales never force a fourth index bit.
+    bool append(const uint8_t* src) {
+        const size_t off = data.size();
+        data.resize(off+stride);
+        auto* row = data.data()+off;
+        auto* d = row+codes;
+        auto* scales = d+(exact ? cols/16 : cols/128);
+        const int width = bits == 3 ? 16 : 32;
+        const int bytes = bits == 3 ? 110 : bits == 4 ? 136 : 72;
+        for (int k = 0; k < cols; k += 256, src += bytes) {
+            float x[256];
+            uint8_t q8[8*34];
+            if (exact) {
+                dequantize(type, src, 256, x);
+                quantize_q8_0(x, 256, q8);
+            } else std::memcpy(d+k/128, src+(bits == 3 ? 108 : 0), 2);
+            for (int i = 0; i < 256; i += width) {
+                const int g = i/width, b = i/32;
+                int scale = 1;
+                if (bits == 3)
+                    scale = ((src[96+g%8] >> (4*(g/8))) & 15) + 16*((src[104+g%4] >> (2*(g/4))) & 3) - 32;
+                if (bits == 4)
+                    scale = ((src[4+g/2] >> (4*(g%2))) & 15) + 16*((src[2+g/4] >> (2*(g%4))) & 3) - 32;
+                const int group = (k+i)/width;
+                if (!exact) scales[group] = uint8_t(scale);
+                Table lut{};
+                if (exact) {
+                    std::memcpy(d+(k+i)/32*2, q8+b*34, 2);
+                    // Fill unused entries too, so different subsets of a
+                    // palette can share an ID. Actual bytes below win even
+                    // at a rounding tie in the reference quantizer.
+                    float peak = 0;
+                    for (int j=0; j<32; ++j) peak = std::max(peak, std::fabs(x[b*32+j]));
+                    uint16_t dh;
+                    std::memcpy(&dh, src+(bits == 3 ? 108 : bits == 4 ? 0 : i/64*18), 2);
+                    const float unit = h2f(dh)*scale, inv = peak ? 1.f/(peak/127.f) : 0.f;
+                    for (int j=0; j<(1<<bits); ++j) {
+                        const int v = bits == 4 ? kvalues_iq4nl()[j] : j-(bits == 3 ? 4 : 1);
+                        lut[j] = uint8_t(std::lround(std::clamp(unit*v*inv,-127.f,127.f)));
+                    }
+                }
+                for (int j=0; j<width; ++j) {
+                    const int l = i+j, a = l%32;
+                    int v;
+                    if (bits == 3)
+                        v = ((src[32+l/128*32+a] >> (2*(b%4))) & 3) | (((src[a] >> b) & 1) << 2);
+                    else if (bits == 4)
+                        v = (src[8+b*16+j%16] >> (4*(j/16))) & 15;
+                    else v = (src[l/64*18+2+l%64/4] >> (2*(l%4))) & 3;
+                    const int h = (k+l)/16, z = (j&8) + (j&1)*4 + (j%8)/2;
+                    if (bits == 4) row[h/2*16+z] |= v << (4*(h%2));
+                    else row[h/4*16+z] |= (v&3) << (2*(h%4));
+                    if (bits == 3) row[cols/4+h/8*16+z] |= (v>>2) << (h%8);
+                    if (exact) lut[v] = q8[b*34+2+a];
+                }
+                if (exact) {
+                    auto found = ids.emplace(lut, uint16_t(ids.size()));
+                    if (found.second) {
+                        if (ids.size() > 65536) return false;
+                        tables.insert(tables.end(), lut.begin(), lut.begin()+(1<<bits));
+                    }
+                    std::memcpy(scales+group*2, &found.first->second, 2);
+                }
+            }
+        }
+        return true;
+    }
+
+    size_t prefix() const { return (tables.size()+15) & ~size_t(15); }
+    size_t bytes() const { return prefix()+data.size(); }
+
+    bool slice(const Tensor& t, const std::vector<int>& indices, bool columns) {
+        const auto ti = type_info(type);
+        const size_t rb = t.row_bytes();
+        if (t.type != type || t.ne[0] % ti.block ||
+            (columns ? int(indices.size()*32) : t.ne[0]) != cols)
+            throw std::runtime_error(t.name + ": invalid compact dense slice");
+        if (!columns) {
+            for (int r : indices)
+                if (!append(checked_row_of(t,r,rb))) return false;
+            return true;
+        }
+        const int step = ti.block/32;
+        std::vector<uint8_t> buf(cols/ti.block*ti.bytes);
+        for (int i=0; i<cols/32; ++i)
+            if (indices[i]<0 || indices[i]>=t.ne[0]/32 || indices[i]!=indices[i-i%step]+i%step || indices[i]%step!=i%step)
+                throw std::runtime_error(t.name + ": split compact dense block");
+        for (int r=0; r<t.ne[1]; ++r) {
+            for (int i=0; i<cols/32; i+=step)
+                std::memcpy(buf.data()+i/step*ti.bytes, t.data+r*rb+indices[i]/step*ti.bytes, ti.bytes);
+            if (!append(buf.data())) return false;
+        }
+        return true;
+    }
+};
+#endif
+
 }  // namespace conv
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+struct CardW;
+size_t dense_vram_bytes(const CardW& card);
+size_t dense_residency_credit(const CardW& card);
+#endif
 }  // namespace fnx

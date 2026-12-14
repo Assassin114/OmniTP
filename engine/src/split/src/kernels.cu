@@ -2134,9 +2134,11 @@ void copy_many(const CopyJob* jobs, int n, void* st) {
 #endif
 
 #if FNX_KPART == 0
+#define FNX_DENSE_COMPACT_DISPATCH 1
 #include "dense_quant.cuh"
 
 void dense_quant_gemv(const DW& w, const void* y, float* out, int stride, int T, void* st) {
+    if (dense_packed75(w)) return dense_gemv75(w, y, out, stride, T, st);
     dispatch_dense(w.type,[&](auto format) {
         constexpr auto Q = decltype(format)::value;
         dim3 grid((w.n_out+3)/4,(T+3)/4);
@@ -2148,6 +2150,7 @@ void dense_quant_gemv(const DW& w, const void* y, float* out, int stride, int T,
 }
 
 void dense_quant_f16(const DW& w, int first, int rows, void* dst, void* st) {
+    if (dense_packed75(w)) return dense_f1675(w, first, rows, dst, st);
     size_t n = size_t(rows)*w.n_in;
     dispatch_dense(w.type,[&](auto format) {
         constexpr auto Q = decltype(format)::value;

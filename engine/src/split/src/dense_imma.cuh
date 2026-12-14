@@ -86,6 +86,64 @@ __device__ __forceinline__ float4 q8s_imma_lane_sum(const float4 (&acc)[Count]) 
         return q8s_imma_sum(acc[0], acc[1]);
 }
 
+#if FNX_KPART == 0
+// Eight K warps, 8 rows x 8 or 16 tokens. Each warp keeps the same two
+// 32-element blocks (and the two halves of each) as the Q8S XOR tree.
+template<int B, bool EXACT, int PANELS>
+__global__ void k_dense_imma75(Dense75 m, int rows, const block_q8_1* y, float* out, int stride, int T) {
+    const int lane = threadIdx.x%32, warp = threadIdx.x/32;
+    const int group = lane/4, word = lane%4;
+    const int base = blockIdx.x*8;
+    __shared__ int4 sh[8*32];
+    __shared__ float scales[8][33];
+    __shared__ float4 partial[PANELS][8][32];
+    float4 acc[PANELS][2]{};
+    for (int k=0; k<m.cols/16; k+=32) {
+        if (k+lane<m.cols/16) {
+            float dw;
+            const int4 v = unpack75<B,EXACT>(m,min(base+warp,rows-1),k+lane,dw);
+            sh[q8s_imma_slot(warp,lane,32)] = v;
+            scales[warp][lane] = dw;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i=0; i<2; ++i) {
+            const int h = (warp+i*8)*2;
+            if (k+h>=m.cols/16) break;
+            int w0,w1,w2,w3;
+            q8s_imma_weights<false>(sh,lane,h,32,w0,w1,w2,w3);
+            const float lo = scales[group][h], hi = scales[group][h+1];
+#pragma unroll
+            for (int panel=0; panel<PANELS; ++panel) {
+                int a0,a1;
+                float da;
+                const int tok = min(panel*8+group,T-1);
+                q8s_imma_a<false>(y,nullptr,nullptr,m.cols,tok,(k+h)/2,word,a0,a1,da);
+                const float d0 = __shfl_sync(0xffffffffu,da,word*8);
+                const float d1 = __shfl_sync(0xffffffffu,da,word*8+4);
+                int x=0, z=0, u=0, v=0;
+                q8s_mma(w0,a0,x,z);
+                q8s_mma(w1,a1,u,v);
+                auto& a = acc[panel][i];
+                a.x = fmaf(lo*d0,float(x),a.x);
+                a.y = fmaf(lo*d1,float(z),a.y);
+                a.z = fmaf(hi*d0,float(u),a.z);
+                a.w = fmaf(hi*d1,float(v),a.w);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int p=0; p<PANELS; ++p) partial[p][warp][lane] = q8s_imma_lane_sum(acc[p]);
+    __syncthreads();
+    if (warp>=PANELS || base+group>=rows) return;
+    auto pair = [&](int w) { return q8s_imma_sum(partial[warp][w][lane],partial[warp][w+4][lane]); };
+    const auto sum = q8s_imma_sum(q8s_imma_sum(pair(0),pair(2)),q8s_imma_sum(pair(1),pair(3)));
+    const int t = warp*8+word*2;
+    if (t<T) out[t*stride+base+group] = sum.x+sum.z;
+    if (t+1<T) out[(t+1)*stride+base+group] = sum.y+sum.w;
+}
+#else
 struct Q8ImmaF32 {
     const float* w = nullptr;
     const float* x = nullptr;
@@ -215,5 +273,6 @@ void q8s_imma_run(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int 
     ck_launch("q8s_imma");
 }
 
+#endif  // FNX_KPART
 }  // namespace
 #endif
