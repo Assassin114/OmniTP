@@ -33,7 +33,7 @@
 namespace fnx {
 #if !FNX_HIP
 void moe_split_plan(const ExpertCache&, int, int*, const Job*, const Job*, const int*, int, int*,
-                    bool, bool, bool, bool, const int* const*, const int*, const int*, unsigned long long*, cudaStream_t);
+                    bool, bool, bool, bool, bool, const int* const*, const int*, const int*, unsigned long long*, cudaStream_t);
 void moe_split_copy(const ExpertCache&, int, const int*, int, cudaStream_t);
 #endif
 namespace {
@@ -1557,7 +1557,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             // ring_tag, and their lane table distinguishes step from verify_rows.
             const bool batched = unsigned(h_.ctl[1]) != tag_ || h_.ctl[0] != pos_;
             moe_split_plan(w.ec, l, b.cache_list, b.jobs_gu, b.jobs_dn, b.njobs, P, split,
-                           cold, automatic, overlap, protect, batched ? b.lane_rows[T] : nullptr,
+                           cold, automatic, overlap, protect, probation, batched ? b.lane_rows[T] : nullptr,
                            b.seg_row0[T], b.row_pos, b.ec_stats, b.st);
         }
 #endif

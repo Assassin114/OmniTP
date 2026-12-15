@@ -762,31 +762,15 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（82）
+## OmniTP 模型加载、预填充、解码与显存设置（104）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
 | `FNX_SINGLE_PASS_LOAD` | `1` | 0 / 1 | 一次算出专家池预算，确定分配后再用异步 DMA 上传。设为 0 恢复旧加载方式。 |
 | `FNX_PIN_SLAB_MIB` | `2048` | 0–262144（MiB） | 每张卡按需锁定路由专家内存时的目标块大小。设为 0 则逐次分配。 |
 | `FNX_HOST_Q8S_CONVERT` | `1` | 0 / 1 | 在主机将稠密 Q8_0 权重直接转为 Q8S，再上传一次。设为 0 关闭。 |
-| `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB） | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
+| `FNX_CONVERT_CHUNK_KIB` | `64` | 0 或正整数（KiB），超过 1048576 按 1048576 处理 | 按 L1 缓存分块转换张量，在支持的处理器上使用 AVX2 和 F16C。设为 0 使用整张量标量转换。 |
 | `FNX_CONVERT_THREADS` | `auto` | auto / 0 / 1–256 | 并发转换线程数。auto 最多使用 32 个线程，0 恢复旧调度（最多 8 个线程）。未设置时兼容 STRATA_CONVERT_THREADS。 |
-| `FNX_PF_MOE_HMMA75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家矩阵乘法使用 HMMA.1688 和 ldmatrix。 |
-| `FNX_PF_MOE_TILE75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。 |
-| `FNX_PF_MOE_UNPACK75` | `Q4_K 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家使用低寄存器占用的 Q2_0、IQ3_XXS 和 Q4_K 解包。显式设置同时覆盖这三种类型。 |
-| `FNX_PF_ATTN_SMEM75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充注意力复用共享内存，每块从 43456 字节减至 26816 字节。 |
-| `FNX_PF_ROUTE_SCAN` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。按专家计数和前缀和生成路由任务。 |
-| `FNX_PF_HC_UP_MIX` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合超连接的上投影与混合计算。 |
-| `FNX_PF_HC_EPILOGUE` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合下投影与激活，裁剪末层计算并保留草稿所需的残差。可能改变输出。 |
-| `FNX_PF_RING_DIRECT_NK1` | `双卡 HostRing 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。只有一个分块时在原计算流上执行环形规约。 |
-| `FNX_PF_NVLINK_SM_RING` | `-1` | -1 / 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 通过计算单元直接写入对端显存。-1 仅在单分块时启用，0 关闭，1 也用于多分块。开启 DMA 校验时不走直写。 |
-| `FNX_PF_HC_PIPE75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 在单分块且至少 2048 行时尝试分段执行超连接投影。可能改变输出。 |
-| `FNX_PF_Q8_VEC` | `双卡为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。向量化读取并反量化 Q8 权重。 |
-| `FNX_PF_Q8_IMMA75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。实验性分块 INT8 矩阵乘法，量化激活值可能改变输出。 |
-| `FNX_PF_F16ACC_SCOPE` | `-1` | -1 / 0–7 | 仅限 Flash-Next 的 CUDA SM75 引擎。-1 沿用 FNX_PF_F16ACC，0 禁用半精度累加。位掩码 1 为稠密层、2 为共享专家、4 为超连接，可相加。累加结果超出半精度范围时可能溢出。 |
-| `FNX_DENSE_IMMA_LOWQ` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。直接读取 Q3_K 和 IQ4_XS 稠密权重，跳过 Q8 重量化，可能改变输出。 |
-| `FNX_DENSE_Q8_COMPACT` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。以无损码表压缩稠密 Q8，优先于 FNX_DENSE_IMMA_LOWQ。 |
-| `FNX_DENSE_RESIDENCY_AUTO` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。 |
 | `FNX_PF_STAGE_BORROW` | `1` | 0 / 1 | 预填充时借用动态池中的冷专家槽位，结束后归还。设为 0 使用独立的双缓冲。 |
 | `FNX_PF_STAGE_TRIM_LAST` | `1` | 0 / 1 | 暂存容量统计和搬运跳过最后一层。设为 0 包含最后一层。 |
 | `FNX_PF_SHORT_STAGE` | `1` | 0 / 1 | 默认从 64 词开始暂存，短于 1024 词时只搬运命中的专家。设为 0 恢复 2048 词门槛。 |
@@ -846,15 +830,15 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_CPU_COLD_SPIN` | `0` | 0 / 1 | 冷专家线程休眠前自旋等待约 200 微秒。 |
 | `FNX_CPU_COLD_AVX2` | `1` | 0 / 1 | 处理器支持时使用 AVX2 冷专家内核。 |
 | `FNX_DRAFT_NO_EVICT` | `0` | 0 / 1 | 验证时仅草稿行需要的缺失专家不挤占缓存。 |
-| `FNX_GPU_COLD_OVERLAP` | `auto` | 0 / 1 / auto | Flash-Next 双卡。用第二条 CUDA 流搬运和计算缺失专家。0 关闭，1 开启，auto 仅在专家驻留不足 55%、4～8 行且不处于 MTP 验证时开启。仅 SM75 双卡默认 auto，其他配置默认 0。 |
+| `FNX_GPU_COLD_OVERLAP` | `Flash-Next CUDA SM75 双卡为 auto，其余为 0` | 0 / 1 / auto | 用第二条 CUDA 流搬运和计算缺失专家。0 关闭，1 开启，auto 仅在 Flash-Next 专家驻留不足 55%、4～8 行且未进行 MTP 验证时开启。 |
 | `FNX_GDN_CONV_SLIDE` | `0` | 0 / 1 | Flash-Next 双卡。GDN 卷积使用滑动窗口。 |
 | `FNX_PLE_CONV_SLIDE` | `0` | 0 / 1 | Flash-Next 双卡。PLE 卷积使用滑动窗口。 |
-| `FNX_MOE_DOWN_TREE_REDUCE` | `1` | 0 / 1 | Flash-Next 双卡。Q2_0、Q4_0、IQ4_NL 专家下投影统一采用树形归约，减少不同验证长度间的舍入差异。 |
-| `FNX_LOWQ_UNIFORM_T` | `1` | 0 / 1 | Flash-Next 双卡。统一 IQ3_XXS 单行解码和多行验证的计算分组。 |
-| `FNX_GPU_SPLIT_DOWN` | `1` | 0 / 1 | Flash-Next 双卡。双流模式下将专家下投影也分到两条流执行。 |
-| `FNX_DRAFT_PROBATION` | `0` | 0 / 1 | Flash-Next 双卡。仅草稿行命中的新专家以试用状态进入缓存，淘汰时优先回收。 |
+| `FNX_MOE_DOWN_TREE_REDUCE` | `1` | 0 / 1 | Flash-Next CUDA（非 HIP）单卡和双卡均适用。Q2_0、Q4_0、IQ4_NL 专家下投影统一采用树形归约，减少不同验证长度间的舍入差异。 |
+| `FNX_LOWQ_UNIFORM_T` | `1` | 0 / 1 | Flash-Next CUDA（非 HIP）单卡和双卡均适用。统一 IQ3_XXS 单行解码和多行验证的计算分组。 |
+| `FNX_GPU_SPLIT_DOWN` | `1` | 0 / 1 | Flash-Next CUDA（非 HIP）单卡和双卡均适用。双流模式下将专家下投影也分到两条流执行。 |
+| `FNX_DRAFT_PROBATION` | `0` | 0 / 1 | Flash-Next CUDA（非 HIP）单卡和双卡均适用。仅草稿行命中的新专家以试用状态进入缓存，淘汰时优先回收。 |
 | `FNX_HC_POLICY75` | `0` | 0 / 1 / 2 | Flash-Next 双卡。SM75 上选择 HC 分窗策略。0 沿用原策略，1 仅单行拆分，2 不拆分。 |
-| `FNX_HOSTRING_TILE75` | `1` | 0 / 1 | Flash-Next 双卡。SM75 双卡合并 HostRing 半精度消息。其他配置默认关闭。 |
+| `FNX_HOSTRING_TILE75` | `Flash-Next CUDA SM75 双卡 HostRing 为 1，其余为 0` | 0 / 1 | 单跳 HostRing 合并半精度消息，FP32 规约不启用。 |
 | `FNX_ROUTE_SHARED75` | `0` | 0 / 1 | Flash-Next 双卡。SM75 上将显式缓存计划或统计合入低比特共享专家路由。 |
 | `FNX_DF2_SM75_TC_GEMM` | `0` | 0 / 1 | SM75 使用 INT8 张量核心计算符合尺寸要求的 DFlash2 矩阵乘法。 |
 | `FNX_DF2_SM75_Q4_TUNE` | `0` | 0 / 1 | 在具有 68 个 SM 的 SM75 上调整 DFlash2 的 Q4 矩阵乘法分段。 |
@@ -870,4 +854,20 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_SUFFIX_MIN_MATCH` | `4` | 3 … 64 | 滚动后缀至少匹配的词元数。 |
 | `FNX_SUFFIX_COLD_CAP` | `1` | 0 / 1 | 仅用于滚动后缀。驻留率低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。 |
 | `FNX_WINDOW_SUBMIT75` | `0` | 0 / 1 | 每 200 个图执行窗口报告提交、显卡计算、卡间耗时差、唤醒间隔和窗口间隔的均值。 |
+| `FNX_PF_MOE_HMMA75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家矩阵乘法使用 HMMA.1688 和 ldmatrix。 |
+| `FNX_PF_MOE_TILE75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。 |
+| `FNX_PF_MOE_UNPACK75` | `Q4_K 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家使用低寄存器占用的 Q2_0、IQ3_XXS 和 Q4_K 解包。显式设置同时覆盖这三种类型。 |
+| `FNX_PF_ATTN_SMEM75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充注意力复用共享内存，每块从 43456 字节减至 26816 字节。 |
+| `FNX_PF_ROUTE_SCAN` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。按专家计数和前缀和生成路由任务。 |
+| `FNX_PF_HC_UP_MIX` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合超连接的上投影与混合计算。 |
+| `FNX_PF_HC_EPILOGUE` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。融合下投影与激活，裁剪末层计算并保留草稿所需的残差。可能改变输出。 |
+| `FNX_PF_RING_DIRECT_NK1` | `双卡 HostRing 为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。只有一个分块时在原计算流上执行环形规约。 |
+| `FNX_PF_NVLINK_SM_RING` | `-1` | -1 / 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 通过计算单元直接写入对端显存。-1 仅在单分块时启用，0 关闭，1 也用于多分块。开启 DMA 校验时不走直写。 |
+| `FNX_PF_HC_PIPE75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。双卡 NVLink 在单分块且至少 2048 行时尝试分段执行超连接投影。可能改变输出。 |
+| `FNX_PF_Q8_VEC` | `双卡为 1，其余为 0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。向量化读取并反量化 Q8 权重。 |
+| `FNX_PF_Q8_IMMA75` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。实验性分块 INT8 矩阵乘法，量化激活值可能改变输出。 |
+| `FNX_PF_F16ACC_SCOPE` | `-1` | -1 / 0–7 | 仅限 Flash-Next 的 CUDA SM75 引擎。-1 沿用 FNX_PF_F16ACC，0 禁用半精度累加。位掩码 1 为稠密层、2 为共享专家、4 为超连接，可相加。累加结果超出半精度范围时可能溢出。 |
+| `FNX_DENSE_IMMA_LOWQ` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。直接读取 Q3_K 和 IQ4_XS 稠密权重，跳过 Q8 重量化，可能改变输出。 |
+| `FNX_DENSE_Q8_COMPACT` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。以无损码表压缩稠密 Q8，优先于 FNX_DENSE_IMMA_LOWQ。 |
+| `FNX_DENSE_RESIDENCY_AUTO` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。 |
 

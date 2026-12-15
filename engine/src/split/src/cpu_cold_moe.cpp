@@ -559,7 +559,8 @@ void CpuColdMoE::dispatch_prefill(PfColdRequest req) {
   pf_err_ = nullptr;
   pf_req_ = std::move(req);
   const unsigned seq = ++pf_seq_;
-  pf_kick_.store(seq, std::memory_order_release);
+  // Pair both prefill publications with the seq_cst waiting_ check in wake().
+  pf_kick_.store(seq, std::memory_order_seq_cst);
   wake();
 }
 
@@ -598,8 +599,8 @@ void CpuColdMoE::run(int id) {
     // cacheable memory, even if the graph has no misses for many layers.
     auto ready = [&] {
       return stop_.load() ||
-             (id == 0 ? (running_.load() || pf_kick_.load(std::memory_order_acquire) != seen_pf)
-                      : (epoch_.load() != seen || pf_epoch_.load(std::memory_order_acquire) != seen_pf));
+             (id == 0 ? (running_.load() || pf_kick_.load(std::memory_order_seq_cst) != seen_pf)
+                      : (epoch_.load() != seen || pf_epoch_.load(std::memory_order_seq_cst) != seen_pf));
     };
     if (spin_ && !ready()) {
       auto deadline = Clock::now() + std::chrono::microseconds(200);
@@ -616,8 +617,8 @@ void CpuColdMoE::run(int id) {
     }
     if (stop_.load())
       return;
-    if (id == 0 && pf_kick_.load(std::memory_order_acquire) != seen_pf) {
-      seen_pf = pf_kick_.load(std::memory_order_acquire);
+    if (id == 0 && pf_kick_.load(std::memory_order_seq_cst) != seen_pf) {
+      seen_pf = pf_kick_.load(std::memory_order_seq_cst);
       if (pf_req_.wait_input) {
         try {
           pf_req_.wait_input();
@@ -633,13 +634,13 @@ void CpuColdMoE::run(int id) {
         pf_cv_.notify_all();
         continue;
       }
-      pf_epoch_.store(seen_pf, std::memory_order_release);
+      pf_epoch_.store(seen_pf, std::memory_order_seq_cst);
       wake();
       compute_prefill(id, seen_pf);
       continue;
     }
-    if (id != 0 && pf_epoch_.load(std::memory_order_acquire) != seen_pf) {
-      seen_pf = pf_epoch_.load(std::memory_order_acquire);
+    if (id != 0 && pf_epoch_.load(std::memory_order_seq_cst) != seen_pf) {
+      seen_pf = pf_epoch_.load(std::memory_order_seq_cst);
       compute_prefill(id, seen_pf);
       continue;
     }

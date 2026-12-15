@@ -101,7 +101,7 @@ __global__ void k_bf16_f32(const uint16_t* __restrict__ x, size_t n, float* __re
 // xn = R' * w_norm * rs as f16 (the down mix's input); with w_inj (bf16 rows of D) also inject_out[t][r] = w_inj[r] . xn
 // from the same f32 xn while it is in registers (k_hcb_mixinj then needs no second pass over R)
 constexpr int HCB_THREADS = 256, HCB_PER = N / HCB_THREADS;
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 #include "pf_hc_fuse.cuh"
 #endif
 static_assert(N % HCB_THREADS == 0, "stream elements per thread");
@@ -256,7 +256,7 @@ __global__ void k_pf_jobbase(const int* __restrict__ cnt, int* __restrict__ jbas
 // in index order, so a pair always lands in the same job: the expert kernel splits the k-range of small jobs, so which
 // job a pair's row is in decides its summation order. A block per expert scans the pairs, a ballot prefix sum per pass
 constexpr int PF_FILL_THREADS = 256;
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 // Preserve the count copy and both hot/cold enqueue sites. A CTA owns
 // eight experts. Each warp counts four 32-pair blocks. Then one warp
 // per expert scans the 32 counts in input order, carrying across tiles.
@@ -315,11 +315,11 @@ __device__ __forceinline__ void pf_scan_jobs(const int* topi, int P, const int* 
 #endif
 __global__ void __launch_bounds__(PF_FILL_THREADS) k_pf_fill(const int* __restrict__ topi, int P, const int* __restrict__ cnt,
                                                              const int* __restrict__ jbase, BigJob* __restrict__ gu, BigJob* __restrict__ dn
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
                                                              , bool scan = pf_route_scan()
 #endif
                                                              ) {
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     if (scan) return pf_scan_jobs(topi, P, cnt, jbase, gu, dn);
 #endif
     const int e = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -368,7 +368,7 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     bool sm_direct = false;
 #endif
     __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
@@ -547,7 +547,7 @@ struct Engine::Pf {
 
 namespace {
 // out[t * ldo + r] = W[r] . X[t] for t < C: W f16 [rows][cols], X f16 [C][cols]
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 #include "pf_q8_imma.cuh"
 enum PfAccScope { PfDense = 1, PfShared = 2, PfHC = 4 };
 inline bool pf_f16acc(const Engine::Pf& p, PfAccScope scope) {
@@ -562,7 +562,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
         static std::set<std::tuple<int, int, int, int>> seen;
         if (seen.insert({rows, cols, C, ldo}).second) std::fprintf(stderr, "pf_gemm: rows %d cols %d C %d ldo %d\n", rows, cols, C, ldo);
     }
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     if (pf_f16acc(p, out == p.lo32 ? PfHC : X == p.shh || out == p.shg ? PfShared : PfDense)) {
 #else
     if (p.f16acc) {
@@ -570,7 +570,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
         // f16 accumulation and output (llama.cpp's COMPUTE_16F on a V100), then to f32
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         __half* tmp = reinterpret_cast<__half*>(p.up32);
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
         // draft fc_hid writes up32. Its xf input has been converted to xh,
         // so use xf for staging to avoid an overlapping half->float expand.
         if (out == p.up32) tmp = reinterpret_cast<__half*>(p.xf);
@@ -585,7 +585,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
     }
 }
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s, bool qkv = false) {
 #else
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
@@ -593,7 +593,7 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
     auto measure=p.timing.scope("dense_q8",s);
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     // The shared expert retains its own accumulation policy. For non-QKV
     // shapes wh is free: stage 32 codes and one float per activation block.
     if (pf_imma75() && out != p.shg && !(uintptr_t(w.q) & 15)) {
@@ -614,7 +614,7 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
         pf_unpack_q8(w.q + size_t(r0)*cols, w.d + size_t(r0)*cols/32, size_t(nr)*cols, p.wh, s);
 #else
         k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, p.wh);
@@ -627,7 +627,7 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 void pf_dense_xh(Engine::Pf& p, const DW& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s, bool start_qkv = false) {
     bool qkv = false;
     // Main: pf_dense(Q), then pf_dense_xh(K,V). Draft: pf_dense(K,V).
@@ -672,7 +672,7 @@ void pf_compact_qkvz(Engine::Pf& p, const DW& qkv, const DW& z, int C, cudaStrea
 }
 #endif
 void pf_dense(Engine::Pf& p, const DW& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     bool reuse = false, start_qkv = false;
     if (x == p.mixed && cols == N) {
         // The draft indexer does not overwrite HC's xh. A pending attention
@@ -822,7 +822,7 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
 #if !FNX_HIP && !FNX_HOSTRING && FNX_NCARD == 2
 // Reassemble immutable HC weights into the existing f16 workspace. Keeping the
 // full GEMM dimensions preserves its reduction order and needs no peer wait.
-#if !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 __global__ void k_hc_q8s_vec75(Q8S first, Q8S second, size_t shard8, size_t total8, uint4* out) {
     for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < total8; i += size_t(gridDim.x)*blockDim.x) {
         const size_t part = i / shard8;
@@ -842,7 +842,7 @@ __global__ void k_hc_q8s_f16(Q8S first, Q8S second, size_t shard, size_t total, 
 }
 #endif
 
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 // Full-row prep on both cards preserves R and injection for unsplit consumers
 // (including DFlash2 taps). Project only the owned half. Each up tile releases
 // its mixed rows to ag_st immediately. The two halves may differ by one row.
@@ -877,7 +877,7 @@ void pf_hc_pipe75(Engine::Pf& p, int C, float* mixed, cudaStream_t s, Project pr
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const LayerW& weights, int half,
                 float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr,
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
                 const LayerW* peer = nullptr, bool pipe = false) {
 #else
                 const LayerW* peer = nullptr) {
@@ -890,7 +890,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         if (remote) {
             const Q8S first = p.dev == 0 ? local : *remote;
             const Q8S second = p.dev == 0 ? *remote : local;
-#if !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
             if (pf_q8_vec() && shard % 32 == 0 && !((uintptr_t(first.q) | uintptr_t(second.q)) & 7)) {
                 constexpr size_t total8 = size_t(LR)*D/8;
                 k_hc_q8s_vec75<<<grid_for(total8), 256, 0, s>>>(first, second, shard/8, total8, (uint4*)p.wh);
@@ -903,17 +903,17 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
 #else
         (void)remote; (void)shard;
 #endif
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
         pf_unpack_q8(local.q, local.d, (size_t) LR * D, p.wh, s);
 #else
         k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(local.q, local.d, (size_t) LR * D, p.wh);
 #endif
     };
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     const bool half_acc = pf_f16acc(p, PfHC);
     int first = 0, nr = C;
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     if (pipe) {
         const auto part = pf_hc_partition75(C, p.dev);
         first = part.first;
@@ -958,7 +958,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         }
         k_hcb_mixinj<<<count, HCM_THREADS, 0, s>>>(residual, w_norm, rs, p.up32, dst, dsth, nullptr, nullptr);
     };
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     if (pipe) pf_hc_pipe75(p, C, mixed, s, project);
     else
 #endif
@@ -1960,7 +1960,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
 #endif
     };
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     // Multi-chunk passes already hide transfers behind the next chunk.
     static const auto sm_ring = env_int("FNX_PF_NVLINK_SM_RING", -1);
     for (int c = 0; c < NCARD; ++c)
@@ -2215,7 +2215,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // chunk's FFN half, so there is a next chunk to compute meanwhile
     auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows, bool own = false) {
         if (m) k_pfr_addend<<<grid_for((size_t) rows * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
         static const bool direct = env_int("FNX_PF_RING_DIRECT_NK1", FNX_HOSTRING && NCARD == 2 ? 1 : 0) != 0;
         // All consumers are on b.st. Waits on done see only an earlier
         // (already joined) pass or an unrecorded event.
@@ -2230,7 +2230,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (p.rccl) p.post.push_back([&p, done] { ckc(cudaEventRecord(done, p.ring_st), "ring done"); });   // after the sum's conversion, once the group is closed
         else ckc(cudaEventRecord(done, p.ring_st), "ring done");
     };
-#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     // Bind the policy only to this pass's full reads. Split reads and the
     // standalone draft layer continue to use the regular entry point.
     static const bool pipe75 = env_flag("FNX_PF_HC_PIPE75") && !std::getenv("FNX_PF_HC_CHECK");
@@ -2295,7 +2295,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             auto Q0 = [&](int q) { return hs_full == 2 ? q * (C / 2) : r0; };
             auto QN = [&](int q) { return hs_full == 2 ? (q == 0 ? C / 2 : C - C / 2) : nr; };
             ckc(cudaStreamWaitEvent(s, p.ev_ra[j], 0), "attention sum");
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
             for (int q = 0; q < nq; ++q) {
                 if (pf_hc_epilogue()) {
                     pf_hc_residual75(p.R, p.bo_a, p.inj_a, Q0(q), QN(q), s);
@@ -2489,7 +2489,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             if (l == NL - 1) {
                 // the draft layer's source: R with the last attention write folded in, as a window's FFN-half read leaves it
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
-#if !FNX_HIP && !FNX_Q4_35B && FNX_ARCH == 75
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
                     if (pf_hc_epilogue()) return pf_hc_residual75(p.R, p.bo_a, p.inj_a, 0, C, b.st);
 #endif
                     const LayerW& L = w.L[l];

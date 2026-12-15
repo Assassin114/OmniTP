@@ -1901,6 +1901,13 @@ static void check_supported(const Gguf& g) {
     }
 }
 
+static bool single_4k_enabled() {
+    const long long value = env_int("FNX_PF_SINGLE_4K", 0);
+    if (value != 0 && value != 1)
+        throw std::runtime_error("FNX_PF_SINGLE_4K: want 0 or 1, got " + std::to_string(value));
+    return value != 0;
+}
+
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path, native_q2_down()) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
@@ -1915,6 +1922,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         check_cards();
     }
     check_supported(g);
+#if !FNX_Q4_35B && !FNX_27B
+    (void) single_4k_enabled();  // Reject invalid prompt geometry before reading the embeddings.
+#endif
 #if FNX_27B
     const std::string p = "qwen35.";
     // block_count holds the draft (nextn) layer too
@@ -2273,8 +2283,7 @@ void Model::choose_residency(bool log) {
                     else if (args[ai] == "--draft") cli_df2 = args[++ai] == "dflash2";
                 }
                 const bool with_mtp = !cli_df2 && cli_spec > 0 && cli_has_mtp;
-                const long long s4k = env_int("FNX_PF_SINGLE_4K", 0);
-                const size_t pf_mib = s4k != 0 ? 1034ull : 1314ull;
+                const size_t pf_mib = single_4k_enabled() ? 1034ull : 1314ull;
                 const size_t tot_mib = tot_min >> 20;
                 const long long def_res = (FNX_ARCH == 75 && tot_mib >= 20480 && tot_mib <= 23552)
                                               ? (cli_lanes <= 1 ? 320 : 384) : 512;
@@ -2416,7 +2425,7 @@ void Model::place_experts_single_pass(const size_t* card_free, const size_t* car
     // the fixed RAM target now, before the first upload. The loop below
     // still checks actual free memory and can trim the proposed slot count.
     if (!std::getenv("FNX_EXPERT_RAM_GIB") && !env_int("FNX_AUTO_RAM_GIB", 0) &&
-        dense_residency_credit(cards.front()))
+        !env_int("FNX_Q2_DYNAMIC_RAM", 0) && dense_residency_credit(cards.front()))
         choose_residency();
 #endif
     // Pool geometry is fixed by the layers; only the slot counts change.

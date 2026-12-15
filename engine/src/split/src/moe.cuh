@@ -936,14 +936,11 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
 #if !FNX_HIP && FNX_KPART == 0
 } // enclosing anonymous namespace in kernels.cu
 void moe_split_plan(const ExpertCache& ec, int layer, int* list, const Job* gu, const Job* dn, const int* njobs,
-                    int pairs, int* scratch, bool cpu, bool automatic, bool overlap, bool protect,
+                    int pairs, int* scratch, bool cpu, bool automatic, bool overlap, bool protect, bool probation,
                     const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats, cudaStream_t st) {
-#if !FNX_Q4_35B && !FNX_27B
-    static const bool probation = env_flag("FNX_DRAFT_PROBATION");
-#endif
     k_moe_split_plan<<<1, 32, 0, st>>>(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap, protect,
 #if !FNX_Q4_35B && !FNX_27B
-                                       probation && pairs > TOPK,
+                                       probation,
 #endif
                                        lanes, first, row_pos, stats);
     ck_launch("moe_split_plan");

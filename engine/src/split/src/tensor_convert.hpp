@@ -613,7 +613,7 @@ inline uint32_t wanted_type(const std::string& name) {
 inline size_t convert_chunk_bytes() {
     const long long kib = env_int("FNX_CONVERT_CHUNK_KIB", 64);
     if (kib < 0) throw std::runtime_error("FNX_CONVERT_CHUNK_KIB: want KiB >= 0, got " + std::to_string(kib));
-    return (size_t) kib * 1024;
+    return (size_t) std::min(kib, 1048576ll) * 1024;
 }
 
 inline size_t validate_convert_size(const Tensor& t, uint32_t target, size_t& out_bytes) {

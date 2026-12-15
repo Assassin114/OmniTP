@@ -379,6 +379,32 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
         }
     }
     pf_cpu_cold_ck(cudaSetDevice(cc.dev), "setDevice");
+    if (!b.cold) {
+        auto resolve_table = [&](const std::vector<const char*>& mapped, bool gu, std::vector<const char*>& cpu) {
+            if (mapped.size() < (size_t) NL * NEXP) return false;
+            cpu.resize(mapped.size());
+            for (int l = 0; l < NL; ++l) {
+                cudaPointerAttributes attr{};
+                const size_t base = (size_t) l * NEXP;
+                if (cudaPointerGetAttributes(&attr, mapped[base]) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                if (!attr.hostPointer) return false;
+                const size_t stride = gu ? w.L[(size_t) l].gu_e_stride : w.L[(size_t) l].down_e_stride;
+                for (int e = 0; e < NEXP; ++e) {
+                    const size_t off = (size_t) e * stride;
+                    if (uintptr_t(mapped[base + e]) != uintptr_t(mapped[base]) + off) return false;
+                    cpu[base + e] = static_cast<const char*>(attr.hostPointer) + off;
+                }
+            }
+            return true;
+        };
+        if (!resolve_table(w.ec_host_gu, true, cc.host_gu) || !resolve_table(w.ec_host_dn, false, cc.host_dn)) {
+            cc.supported = false;
+            return false;
+        }
+    }
     cc.max_cpu_pairs = std::min(pf_c * TOPK, std::max(2048, NEXP * std::max(max_k, 4)));
     cc.tok_map.assign((size_t) pf_c, -1);
 
@@ -405,21 +431,6 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
     if (b.cold) {
         cc.pool = b.cold.get();
     } else {
-        auto resolve_table = [&](const std::vector<const char*>& mapped, bool gu) {
-            std::vector<const char*> cpu(mapped.size());
-            for (int l = 0; l < NL; ++l) {
-                cudaPointerAttributes attr{};
-                const size_t base = (size_t) l * NEXP;
-                pf_cpu_cold_ck(cudaPointerGetAttributes(&attr, mapped[base]), "cold expert host alias");
-                const char* hbase = attr.hostPointer ? static_cast<const char*>(attr.hostPointer) : mapped[base];
-                const size_t stride = gu ? w.L[(size_t) l].gu_e_stride : w.L[(size_t) l].down_e_stride;
-                for (int e = 0; e < NEXP; ++e)
-                    cpu[base + (size_t) e] = hbase + (size_t) e * stride;
-            }
-            return cpu;
-        };
-        cc.host_gu = resolve_table(w.ec_host_gu, true);
-        cc.host_dn = resolve_table(w.ec_host_dn, false);
         std::vector<ColdLayer> layers;
         layers.reserve(NL);
         for (int l = 0; l < NL; ++l) {
