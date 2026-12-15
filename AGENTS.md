@@ -12,7 +12,7 @@
 - 读 [README.md](README.md) 或 [README_EN.md](README_EN.md) 查看使用步骤与平台验证状态，
   读 [OMNITP.md](OMNITP.md) 查看引擎设计与维护流程。
 - 引用 Qwen4 / HostRing DFlash2、`--batch 4 --spec 0`、`--kv-expand-reserve-mib` 和 Flash-Next 预填充时，核对 [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)。绿色包用 `scripts/dflash2_pack.py` 转换草稿，Qwen4 词表为 `data/draft_vocab_qwen_64k.bin`。
-- v0.2.0 报告 C 至 E 分开记录默认顺序接入和预读补测，引用时注明协议，禁止用尾速替代全重叠吞吐。F 列出十五项优化的默认状态，G 列出构建指纹和离线冒烟。
+- v0.2.0 报告 B 为默认顺序接入，C 为原生预读补测，引用时注明协议，禁止用尾速替代全重叠吞吐。E 单列显式调优，F 区分首轮 O-01 至 O-15 和 Flash-Next 第二轮 F-01 至 F-28。G 记录加固后的交付指纹、等价抽测和离线冒烟。
 - 引用 v0.1.0 实测时，核对 [实测报告](docs/BENCHMARKS_V010_2080TI.md)
   与 [60 项并发实测 CSV](docs/benchmarks/v010-conc-matrix.csv)。首页图表用 `python tools/render_readme_charts.py` 重绘。
 - 同步 Strata 时，在单独分支运行 `git fetch upstream --no-tags`。自 `v0.1.0` 起的本仓标签专用于 OmniTP 发布。

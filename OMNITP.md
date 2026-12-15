@@ -8,7 +8,9 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 
 ## v0.2.0 新增实测
 
-[实测报告](docs/BENCHMARKS_V020_2080TI.md)覆盖构建 `32048b9d8` 的启动驻留、Qwen4 长上下文与 Q8_0、Flash-Next 三种量化、十五项消融及绿色包验证。默认顺序接入和原生预读分别计量。引用百万输入全重叠结果时须注明 `prefix64`。发布前核对入口和四个引擎指纹，并从独立解压目录运行本地 HTTP 冒烟。
+[实测报告](docs/BENCHMARKS_V020_2080TI.md)的 A 至 E 节记录第二轮矩阵 `8f10fa014`。B 为默认顺序接入，C 为原生预读补测，百万输入全重叠须注明 `prefix64`。D 为任务样本，E 为显式调优及输出差异。F 节先列 O-01 至 O-15，再列 Flash-Next 的解码与草稿（F-01 至 F-14）、预填充与稠密压缩（F-15 至 F-24）、暂存与分流（F-25 至 F-28）。开关见[设置表](docs/SETTINGS.md)。
+
+发布时按 G 节区分矩阵构建和加固后的交付构建。复核入口和四个引擎指纹、HostRing 导入和代表性用例的逐词结果，再从独立解压目录清空 CUDA 工具链环境，运行本地 HTTP 推理。
 
 配置 `args` 支持 `--batch 4 --spec 0`，扩池可加 `--kv-expand-reserve-mib 1024`。使用 Qwen4 DFlash2 时，先用包内 `scripts/dflash2_pack.py` 转换草稿权重，再指定 `--draft dflash2 --draft-model ./out.pack --draft-vocab ./data/draft_vocab_qwen_64k.bin --spec 6`。两种传输都可用。
 
