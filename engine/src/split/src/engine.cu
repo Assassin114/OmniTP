@@ -404,10 +404,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if !FNX_HIP
             if (q4_auto_pick || fnx_auto_pick) {
                 const bool s4k = !FNX_Q4_35B && env_int("FNX_PF_SINGLE_4K", 0) != 0;
-                const bool dyn_p = env_int("FNX_PF_DYN_PASS", 0) != 0;
                 const bool is_q2 = !FNX_Q4_35B && !w.L.empty() && w.L.front().gu_e.type == T_Q2_0;
                 const bool auto_full = !FNX_Q4_35B && env_int("FNX_RESIDENCY_AUTO_FULL", 0) != 0;
-                if (m.arena && !s4k && (dyn_p || (auto_full && is_q2))) {
+                if (m.arena && !s4k && auto_full && is_q2) {
                     est_pf_c = 2048;
                 } else if (!s4k) {
                     size_t fr_now = 0, tot_now = 0;
@@ -453,6 +452,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->state_layer_floats = (size_t) w.nv() * HS * HS;
             const size_t row = b->state_layer_floats * n_rec;
             const int phys_rows = row > 0 ? (int) std::max<size_t>(1, alloc_snap_bytes / (row * sizeof(float))) : 1;
+            if (snap_trim_sw && row && phys_rows < PF_VERIFY_ROWS)
+                throw std::runtime_error("snap trim: insufficient physical rows for warm verify");
             b->state_base = dalloc<float>(row);
             b->state_ref = dalloc<float*>(1);
             ck(cudaMemcpy(b->state_ref, &b->state_base, sizeof(float*), cudaMemcpyHostToDevice), "GDN live pointer");
@@ -616,7 +617,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long q4_arena_sw = env_int("FNX_Q4_PF_ARENA", 1);
         if (q4_arena_sw != 0 && q4_arena_sw != 1)
             throw std::runtime_error("FNX_Q4_PF_ARENA: want 0 or 1, got " + std::to_string(q4_arena_sw));
-        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 1);
         if (kv_guard_sw != 0 && kv_guard_sw != 1)
             throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
         const long long kv_guard_pos = env_int("FNX_Q8_KV_GUARD_POS", 4096);
@@ -640,7 +641,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                                                           (long long)(extra_pages+1),(long long)n_pages) : n_pages;
             const ExpertCache& ec=m.cards[c].ec;
             const int guard_pages = explicit_base_pages ? own_pages
-                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0, m.arena, ec.arena_full, lanes,
+                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0 && !m.cards[c].L.empty() &&
+                                           m.cards[c].L.front().gu_e.type == T_Q8_0, m.arena, ec.arena_full, lanes,
                                            extra_pages, n_pages, (int) kv_guard_pos, KVP_POS);
             if (guard_pages > own_pages) any_full_guard = true;
             const size_t kv_c=(size_t)std::max(own_pages,extra_pages+1)*cb_[c]->pg.page*sizeof(uint16_t);
@@ -684,10 +686,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const PfPick guarded = pf_pick_q4(guard_budget, 0, saved);
             if (guarded.rows >= 2048 && guarded.rows * guarded.pass >= 4096) pick = guarded;
             else if (pick.rows == 2048 && pick.pass > 2) pick = pf_pick_q4(523ull << 20, 0, saved);
-        }
-        if (m.arena && dyn_pass_sw != 0 && (pick.rows > 2048 || (pick.rows == 2048 && pick.pass > 2))) {
-            const PfPick cap2k = pf_pick_q4(523ull << 20, 0, saved);
-            if (cap2k.rows == 2048 && cap2k.pass == 2) pick = cap2k;
         }
         if (q4_pf_arena && m.experts_placed() && m.cards[0].ec.n_slots>0) {
             const size_t need=(pick.mib+128)<<20;
@@ -733,7 +731,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
         if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
             throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
-        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 1);
         if (kv_guard_sw != 0 && kv_guard_sw != 1)
             throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
         const long long kv_guard_pos = env_int("FNX_Q8_KV_GUARD_POS", 4096);
@@ -791,7 +789,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaMemGetInfo(&free, &total), "Flash-Next prompt budget");
             const ExpertCache& ec = m.cards[c].ec;
             const int guard_pages = (explicit_base_pages || q2_auto_full) ? own_pages
-                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0, m.arena, ec.arena_full, lanes,
+                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0 && !m.cards[c].L.empty() &&
+                                           m.cards[c].L.front().gu_e.type == T_Q8_0, m.arena, ec.arena_full, lanes,
                                            extra_pages, n_pages, (int) kv_guard_pos, KVP_POS);
             if (guard_pages > own_pages) any_full_guard = true;
             const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
@@ -836,8 +835,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         if (single_4k && m.arena && !m.experts_placed() && is_q2_model) {
             pick = pf_q2_single_floor(pick, full_evict_budget);
-        } else if (m.arena && !explicit_arena_rows && (q2_auto_full || dyn_pass_sw != 0)) {
-            const int cap_pass = dyn_pass_sw != 0 ? 2 : (int) q2_max_pass;
+        } else if (m.arena && !explicit_arena_rows && q2_auto_full) {
+            const int cap_pass = (int) q2_max_pass;
             pick = pf_cap_fnx_resident_pick(pick, 2048, cap_pass, single_4k);
         }
         pf_c_ = pick.rows;
@@ -1252,10 +1251,7 @@ void Engine::arena_set(int w) {
     const long long refill_sw = env_int("FNX_PF_STAGE_REFILL", 0);
     if (refill_sw != 0 && refill_sw != 1)
         throw std::runtime_error("FNX_PF_STAGE_REFILL: want 0 or 1, got " + std::to_string(refill_sw));
-    const long long guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
-    if (guard_sw != 0 && guard_sw != 1)
-        throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(guard_sw));
-    const bool cold_pick = (refill_sw != 0 || guard_sw != 0) && m_.score.size() == (size_t) NL * NEXP;
+    const bool cold_pick = refill_sw != 0 && m_.score.size() == (size_t) NL * NEXP;
     const auto t0 = std::chrono::steady_clock::now();
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];

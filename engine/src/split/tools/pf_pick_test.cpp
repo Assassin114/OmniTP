@@ -408,16 +408,15 @@ int main() {
         const size_t fnx_trim_mtp1 = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, fnx_borrow, 8, true, true);
         const size_t fnx_trim_off = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, fnx_borrow, 0, false, true);
         const size_t fnx_rb_only = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, 0, 8, true, true);
-        check(fnx_full - fnx_trim_spec0 >= 330 * MiB, "V3-01: Flash-Next --spec 0 trims >= 330 MiB/card");
-        check(fnx_trim_mtp1 == fnx_trim_spec0 && fnx_full - fnx_rb_only == 378 * MiB,
-              "V3-01: 1-lane MTP/DF2 rollback floor is 432 MiB (378 MiB below 810 MiB)");
+        check(fnx_trim_spec0 == 16 * fnx_row && fnx_trim_mtp1 == fnx_trim_spec0 && fnx_rb_only == fnx_trim_spec0,
+              "SNAP_TRIM: warm verify needs 16 physical rows even for spec 0");
         check(fnx_trim_off == fnx_full, "V3-01: FNX_SNAP_TRIM=0 keeps full 810 MiB");
 
         const size_t q4_row = 30 * MiB, q4_full = 15 * q4_row;
         const auto g_q4 = fnx::pf_default_borrow_geom(2048, true, 2, 65536);
         const size_t q4_borrow = fnx::pf_prefill_borrow_bytes(g_q4, q4_full);
         const size_t q4_trim_spec0 = fnx::pf_snap_trim_bytes(q4_full, q4_row, q4_borrow, 0, true, true);
-        check(q4_trim_spec0 < q4_full && q4_trim_spec0 >= 2 * q4_row, "V3-01: Qwen4 --spec 0 trims snap_block safely >= 2 rows");
+        check(q4_trim_spec0 == 16 * q4_row, "SNAP_TRIM: Qwen4 warm verify floor");
 
         // Resident Pf convergence to 2048x2 (594 MiB) & Q2_0 1-4 lane 100% residency check
         const auto cap_2 = fnx::pf_cap_fnx_resident_pick({4096, 4, 2110}, 2048, 2, false);
@@ -496,6 +495,20 @@ int main() {
         size_t d_eb[DL] = {dsb, dsb, dsb, dsb};
         std::vector<int> d_slots(DTOT);
         for (int i = 0; i < DTOT; ++i) d_slots[i] = 1000 + i; // all 100% resident in arena_pool 0
+
+        const size_t extra4 = fnx::pf_extra_pass_chunk_bytes(4096, 10240, 2560, 4, 16, true, false);
+        auto plan4 = [&](size_t rem, int cap, int limit = 0) {
+            return fnx::pf_plan_dyn_pass_borrow(rem, 1, cap, 4096, limit, true, DL, DE, d_slots.data(), d_pool_of,
+                                                d_eb, 0, 0, 4000, dsb, 0, 128, extra4, 512 * MiB, 0, 320);
+        };
+        for (size_t rem : {0, 4095, 4096}) {
+            const auto short_plan = plan4(rem, 8);
+            check(short_plan.pass_cur == 1 && short_plan.to == short_plan.from, "4K: no dynamic slots");
+        }
+        check(plan4(16383, 8).pass_cur == 4 && plan4(16383, 8).extra_chunk_bytes == 3 * extra4 &&
+              plan4(16383, 3).pass_cur == 3 && plan4(16383, 2).pass_cur == 2, "4K: try 4/3/2 chunks");
+        check(plan4(4097, 8).pass_cur == 2 && plan4(8193, 8).pass_cur == 3 &&
+              plan4(16383, 8, 8192).pass_cur == 1, "4K: respect prompt size and explicit row limit");
 
         const auto p_4k = fnx::pf_plan_dyn_pass_borrow(4096, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
                                                        d_eb, 0, 0, 4000, dsb, 0, 32, one_extra, 512 * MiB, 0, 320);

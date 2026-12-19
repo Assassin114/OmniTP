@@ -2316,8 +2316,7 @@ void Model::choose_residency(bool log) {
                         const size_t pf_borrow = pf_prefill_borrow_bytes(bg, full_snap);
                         const int max_rb = pf_max_rollback_rows(cli_lanes, hints.spec, hints.lookup, hints.is_df2, hints.serve_mode, MAXT);
                         const size_t trimmed = pf_snap_trim_bytes(full_snap, row_b, pf_borrow, max_rb, true, true);
-                        const size_t saved_mib = (full_snap > trimmed) ? ((full_snap - trimmed) >> 20) : 0;
-                        decode_mib = decode_mib > saved_mib ? decode_mib - saved_mib : 340ull;
+                        decode_mib = decode_mib - (full_snap >> 20) + (trimmed >> 20);
                     }
                     const size_t draft_mib = with_mtp ? 520ull : (hints.is_df2 ? 100ull : 0ull);
                     pending_card = (dense_mib + decode_mib + draft_mib) << 20;

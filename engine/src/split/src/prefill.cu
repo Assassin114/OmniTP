@@ -1459,12 +1459,7 @@ void Engine::prefill_alloc() {
 #if !FNX_HIP
             hcs_wanted = NCARD == 2 && !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0 && env_int("FNX_PF_HCSPLIT", 1) != 0;
 #endif
-            const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
-            if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
-                throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
-            const int def_pass = (dyn_pass_sw != 0 && pf_c_ == 2048)
-                ? 2
-                : (pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2));
+            const int def_pass = pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2);
             const long long pass = env_int("FNX_PF_PASS", def_pass);   // with an ExpertCache, staging amortizes over more
             if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
             p->pass = (int) pass;
@@ -1708,7 +1703,7 @@ struct PfV3EngineCtx {
     int future_kv_lent[NCARD] = {};
     bool stage_refill_on = false;
     double refill_weight = 1.0;
-    bool q8_kv_guard_on = false;
+    bool q8_kv_guard_on = true;
     bool dyn_pass_on = false;
     bool xpass_prefetch_on = false;
     int hcs_force = -1;
@@ -1918,7 +1913,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (refill_sw != 0 && refill_sw != 1)
         throw std::runtime_error("FNX_PF_STAGE_REFILL: want 0 or 1, got " + std::to_string(refill_sw));
     const double refill_w = pf_env_double_bounded("FNX_PF_REFILL_WEIGHT", 1.0, 0.0, 1000.0);
-    const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+    const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 1);
     if (kv_guard_sw != 0 && kv_guard_sw != 1)
         throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
     const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
@@ -1950,7 +1945,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     }
     v3.stage_refill_on = refill_sw != 0;
     v3.refill_weight = refill_w;
-    v3.q8_kv_guard_on = kv_guard_sw != 0;
+    v3.q8_kv_guard_on = kv_guard_sw != 0 && !m_.cards[0].L.empty() &&
+                        m_.cards[0].L.front().gu_e.type == T_Q8_0;
     v3.dyn_pass_on = dyn_pass_sw != 0;
     v3.xpass_prefetch_on = xpass_sw != 0;
     v3.hcs_force = (int) hcs_force_sw;
@@ -2085,16 +2081,19 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         ~OuterBorrowScope() { fn(std::uncaught_exceptions() > uncaught0); }
     } outer_scope{release_outer_borrow};
 
-    const bool can_dyn_pass = v3.dyn_pass_on && staging && pf_[0]->stage_borrow && pf_c_ == 2048 &&
-                              chunk_cap == pf_c_ && base_K <= 2 && std::getenv("FNX_PF_PASS") == nullptr;
+    const bool can_dyn_pass = v3.dyn_pass_on && staging && pf_[0]->stage_borrow && pass_rows_ == 0 &&
+                              (pf_c_ == 2048 || pf_c_ == 4096) && chunk_cap == pf_c_ &&
+                              std::getenv("FNX_PF_PASS") == nullptr;
+    auto target_pass = [&](size_t rem) {
+        if (!can_dyn_pass || rem <= 4096 || rem <= (size_t) pf_c_ * base_K) return base_K;
+        return (rem <= 8192 ? 8192 : (rem <= 12288 ? 12288 : 16384)) / pf_c_;
+    };
     auto choose_pass_k = [&](size_t rem_tokens) -> int {
-        if (!can_dyn_pass || rem_tokens <= 4096) return base_K;
-        if (v3.borrow_active) {
-            const int want = rem_tokens <= 8192 ? 4 : (rem_tokens <= 12288 ? 6 : 8);
-            return std::max(base_K, std::min(want, v3.active_pass_cur));
-        }
+        const int want = target_pass(rem_tokens);
+        if (want <= base_K) return base_K;
+        if (v3.borrow_active) return std::max(base_K, std::min(want, v3.active_pass_cur));
         const bool auto_stage_cap = pf_stage_auto();
-        const bool have_score = m_.score.size() == (size_t) NL * NEXP;
+        const bool have_score = v3.stage_refill_on && m_.score.size() == (size_t) NL * NEXP;
         PfDynBorrowPlan plans[NCARD] = {};
         std::vector<int> owners[NCARD];
         std::vector<unsigned char> refs[NCARD];
@@ -2138,7 +2137,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             }
             return std::max(base_K, agreed);
         };
-        int agreed = plan_for_max(PF_PASS);
+        int agreed = plan_for_max(std::min(want, (int) PF_PASS));
         bool mismatch = false;
         for (int c = 0; c < NCARD; ++c) mismatch = mismatch || (plans[c].pass_cur != agreed);
         if (mismatch) agreed = plan_for_max(agreed);
@@ -2178,10 +2177,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         size_t cov = 0;
         for (const PfChunk& c : ch) cov += c.tokens.size();
         const size_t next_rem = nt - (i + cov);
-        const int next_k = next_rem > 0
-            ? (can_dyn_pass ? (next_rem <= 4096 ? base_K : std::min((int) ch.size(), next_rem <= 8192 ? 4 : (next_rem <= 12288 ? 6 : 8)))
-                            : base_K)
-            : base_K;
+        const int next_k = std::max(base_K, std::min((int) ch.size(), target_pass(next_rem)));
         std::vector<PfChunk> next = next_rem > 0 ? chunks_of(i + cov, (int) ((k + 1) & 1), next_k) : std::vector<PfChunk>{};
         v3.keep_borrow_next = !next.empty() && pass_rows_ == 0 && (int) next.size() <= (int) ch.size();
         prefill_pass(ch, staging, [&] { embed(i + cov, next); });
@@ -2626,6 +2622,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     PfLayerStageTrack<NEXP> od_layer_track[NCARD];
     const bool short_od = pf_[0]->short_stage && rows < 1024;
     const bool lookahead_on = staging && v3.lookahead_filter_on && pf_cpu_cold_k == 0 && !short_od && pf_[0]->stage_bytes > 0;
+    if (env_int("FNX_PF_PASS_TRACE", 0) != 0) {
+        for (int c = 0; c < NCARD; ++c)
+            std::fprintf(stderr, "fnx: pass card=%d rows=%d pf_c=%d chunks=%d hcs=%d arena_w=%d borrow=%d slots=[%d,%d) refill=%d\n",
+                         c, (int) rows, pf_c_, nk, (int) hs, arena_w_, (int) v3.borrow_active,
+                         pf_[c]->borrow_from, pf_[c]->borrow_to, (int) v3.stage_refill_on);
+    }
     const bool on_demand = staging && !lookahead_on && (filter_unhit_sw != 0 || pf_cpu_cold_k > 0 || short_od);
     if (staging)
         each([&](int c, CardBuf& b, const CardW& w, Pf& p) {

@@ -484,16 +484,15 @@ inline PfBorrowGeom pf_default_borrow_geom(int pf_c, bool is_q4, int ncard, int 
     return g;
 }
 
-// Compute trimmed snap_block bytes = min(full_snap_bytes, max(prefill_phase_borrow_bytes, max_rollback_rows_bytes)),
-// keeping at least 2 state rows when pointer rollback is enabled so warm_graphs() row-0 commit(1) and scratch writes
-// stay disjoint.
+// Warm verify needs a full window even with speculation disabled. The legacy
+// rollback block has only 15 rows, so the opt-in allocation can grow by one.
+constexpr int PF_VERIFY_ROWS = 16;
 inline size_t pf_snap_trim_bytes(size_t full_snap_bytes, size_t row_bytes, size_t prefill_borrow_bytes,
                                  int max_rollback_rows, bool trim_on, bool rotate_on) {
     if (!trim_on || !rotate_on || full_snap_bytes == 0 || row_bytes == 0) return full_snap_bytes;
     const size_t rb = (size_t) std::max(0, max_rollback_rows) * row_bytes;
-    const size_t min_safe = std::min(full_snap_bytes, 2 * row_bytes);
-    const size_t want = std::max({prefill_borrow_bytes, rb, min_safe});
-    return std::min(full_snap_bytes, pf_align256(want));
+    const size_t want = std::min(full_snap_bytes, pf_align256(std::max(prefill_borrow_bytes, rb)));
+    return std::max(want, PF_VERIFY_ROWS * row_bytes);
 }
 
 // Converge resident Engine::Pf pick to at most max_rows x max_pass (default 2048 x 2 = 594 MiB on Flash-Next)
@@ -757,27 +756,20 @@ inline PfDynBorrowPlan pf_plan_dyn_pass_borrow(
         return solve_candidate(cand_pass, stage_cap_bytes);
     };
 
-    // Determine candidate pass counts in descending preference order.
-    std::vector<int> cands;
-    if (dyn_pass_on && pf_c == 2048 && eff_base <= 2 && max_pass > eff_base && per_extra_chunk_bytes > 0) {
-        int row_cap_pass = max_pass;
-        if (pass_rows_limit > 0) row_cap_pass = std::max(1, std::min(max_pass, pass_rows_limit / pf_c));
-        if (nt_rem > 8192) {
-            if (nt_rem > 12288 && 8 <= row_cap_pass) cands.push_back(8);
-            if (6 <= row_cap_pass) cands.push_back(6);
-            if (4 <= row_cap_pass) cands.push_back(4);
-        } else if (nt_rem > 4096) {
-            if (4 <= row_cap_pass) cands.push_back(4);
-        }
-    }
-
-    for (int cand : cands) {
+    // Keep the native chunk size. Try 16K, 12K and 8K windows, bounded by
+    // the remaining prompt and the resident pass already paid for.
+    if (!dyn_pass_on || pass_rows_limit != 0 || (pf_c != 2048 && pf_c != 4096) ||
+        nt_rem <= 4096 || per_extra_chunk_bytes == 0)
+        return best;
+    for (int rows : {16384, 12288, 8192}) {
+        const int cand = rows / pf_c;
+        if (nt_rem <= (size_t) (rows - 4096) || cand > max_pass || cand <= eff_base) continue;
         const PfDynBorrowPlan pl = solve_with_auto_cap(cand);
         if (pl.pass_cur < 0) continue;
         const int borrowed = pl.to - kv_lent_slots;
         const int remain_after_future_kv = avail_after_kv - borrowed;
         // Require generous slot headroom for dynamic expansion so 128K extremes fall back cleanly to 2.
-        const int min_keep = cand >= 6 ? std::max(window_keep_slots + 256, avail_after_kv / 2)
+        const int min_keep = rows >= 12288 ? std::max(window_keep_slots + 256, avail_after_kv / 2)
                                        : std::max(window_keep_slots + 128, (avail_after_kv * 3) / 8);
         if (remain_after_future_kv < min_keep) continue;
         if (pl.max_cold_bytes > 0 && stage_cap_bytes > 0 &&
