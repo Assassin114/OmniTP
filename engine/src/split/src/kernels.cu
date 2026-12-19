@@ -2364,6 +2364,9 @@ void moe_cache_count(int layer, const ExpertCache& ec, int* list, void* st, cons
     k_cache_plan_stats<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list, stats);
     ck_launch("moe_cache_count");
 }
+}  // namespace fnx
+#include "pf_pick.hpp"
+namespace fnx {
 namespace {
 // the arena pool's slots [from, to) lent (their experts to RAM, the slots empty and ref 3), or [to, from) given back
 // (empty, ref 0: the first misses take them); then lent[p] = to and the hand past the lent ones
@@ -2385,6 +2388,9 @@ __global__ void k_arena_slots(ExpertCache ec, int from, int to) {
         if (ec.hand[p] < s0 + to) ec.hand[p] = s0 + to;
     }
 }
+inline void ck_rt(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
 }  // namespace
 void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
     if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
@@ -2392,6 +2398,101 @@ void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
     if (from == to) return;
     k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to);
     ck_launch("arena_slots");
+}
+// V3-02: Borrow [from, to) by evicting the K = (to - from) coldest experts across [from, ec.n[arena_pool]),
+// relocating any hot experts sitting in physical prefix [from, to) into the cold victims' tail slots [to, n) via D2D DMA.
+void arena_slots_cold(const ExpertCache& ec, int from, int to, const double* host_score, int total_experts,
+                      int* host_slot_of_out, void* st) {
+    if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
+        throw std::runtime_error("arena_slots_cold: slots out of range");
+    cudaStream_t cs = (cudaStream_t) st;
+    if (from == to) {
+        if (host_slot_of_out && total_experts > 0) {
+            ck_rt(cudaMemcpyAsync(host_slot_of_out, ec.slot_of, (size_t) total_experts * sizeof(int), cudaMemcpyDeviceToHost, cs),
+                  "arena_slots_cold: slots");
+            ck_rt(cudaStreamSynchronize(cs), "arena_slots_cold: sync");
+        }
+        return;
+    }
+    const int p = ec.arena_pool, s0 = ec.s0[p], n_pool = ec.n[p];
+    if (to < from || !host_score || total_experts <= 0 || to >= n_pool || ec.n_slots <= 0) {
+        arena_slots(ec, from, to, st);
+        if (host_slot_of_out && total_experts > 0) {
+            ck_rt(cudaMemcpyAsync(host_slot_of_out, ec.slot_of, (size_t) total_experts * sizeof(int), cudaMemcpyDeviceToHost, cs),
+                  "arena_slots_cold: slots");
+            ck_rt(cudaStreamSynchronize(cs), "arena_slots_cold: sync");
+        }
+        return;
+    }
+    std::vector<int> owner_h((size_t) ec.n_slots), slot_h((size_t) total_experts);
+    std::vector<unsigned char> ref_h((size_t) ec.n_slots);
+    ck_rt(cudaMemcpyAsync(owner_h.data(), ec.owner, owner_h.size() * sizeof(int), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: owner");
+    ck_rt(cudaMemcpyAsync(ref_h.data(), ec.ref, ref_h.size(), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: ref");
+    ck_rt(cudaMemcpyAsync(slot_h.data(), ec.slot_of, slot_h.size() * sizeof(int), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: slot_of");
+    ck_rt(cudaStreamSynchronize(cs), "arena_slots_cold: read meta");
+
+    std::vector<std::pair<int, int>> moves;
+    pf_build_cold_relocations(from, to, n_pool, s0, owner_h.data(), ref_h.data(), host_score, total_experts, moves);
+    if (moves.empty()) {
+        k_arena_slots<<<64, 256, 0, cs>>>(ec, from, to);
+        ck_launch("arena_slots");
+        pf_invalidate_borrowed_slots(slot_h.data(), total_experts, s0 + from, s0 + to);
+        if (host_slot_of_out) std::memcpy(host_slot_of_out, slot_h.data(), (size_t) total_experts * sizeof(int));
+        return;
+    }
+
+    std::vector<const char*> epg_h((size_t) total_experts), epd_h((size_t) total_experts);
+    std::vector<const char*> hgu_h((size_t) total_experts), hdn_h((size_t) total_experts);
+    int hand_h = s0 + from;
+    ck_rt(cudaMemcpyAsync(epg_h.data(), ec.ep_gu, epg_h.size() * sizeof(char*), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: ep_gu");
+    ck_rt(cudaMemcpyAsync(epd_h.data(), ec.ep_dn, epd_h.size() * sizeof(char*), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: ep_dn");
+    ck_rt(cudaMemcpyAsync(hgu_h.data(), ec.host_gu, hgu_h.size() * sizeof(char*), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: host_gu");
+    ck_rt(cudaMemcpyAsync(hdn_h.data(), ec.host_dn, hdn_h.size() * sizeof(char*), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: host_dn");
+    ck_rt(cudaMemcpyAsync(&hand_h, ec.hand + p, sizeof(int), cudaMemcpyDeviceToHost, cs), "arena_slots_cold: hand");
+    ck_rt(cudaStreamSynchronize(cs), "arena_slots_cold: read tables");
+
+    const size_t sb = ec.slot_bytes[p], dn_off = ec.dn_off[p];
+    for (const auto& mv : moves) {
+        const int s_hot = mv.first, s_cold = mv.second;
+        char* src_ptr = ec.pool[p] + (size_t) s_hot * sb;
+        char* dst_ptr = ec.pool[p] + (size_t) s_cold * sb;
+        ck_rt(cudaMemcpyAsync(dst_ptr, src_ptr, sb, cudaMemcpyDeviceToDevice, cs), "arena_slots_cold: d2d move");
+        if (const int cold_o = owner_h[(size_t) (s0 + s_cold)]; cold_o >= 0 && cold_o < total_experts) {
+            slot_h[(size_t) cold_o] = -1;
+            epg_h[(size_t) cold_o] = hgu_h[(size_t) cold_o];
+            epd_h[(size_t) cold_o] = hdn_h[(size_t) cold_o];
+        }
+        const int hot_o = owner_h[(size_t) (s0 + s_hot)];
+        owner_h[(size_t) (s0 + s_cold)] = hot_o;
+        ref_h[(size_t) (s0 + s_cold)] = ref_h[(size_t) (s0 + s_hot)];
+        if (hot_o >= 0 && hot_o < total_experts) {
+            slot_h[(size_t) hot_o] = s0 + s_cold;
+            epg_h[(size_t) hot_o] = dst_ptr;
+            epd_h[(size_t) hot_o] = dst_ptr + dn_off;
+        }
+        owner_h[(size_t) (s0 + s_hot)] = -1;
+    }
+    for (int i = from; i < to; ++i) {
+        if (const int o = owner_h[(size_t) (s0 + i)]; o >= 0 && o < total_experts) {
+            slot_h[(size_t) o] = -1;
+            epg_h[(size_t) o] = hgu_h[(size_t) o];
+            epd_h[(size_t) o] = hdn_h[(size_t) o];
+        }
+        owner_h[(size_t) (s0 + i)] = -1;
+        ref_h[(size_t) (s0 + i)] = 3;
+    }
+    const int new_lent = to, new_hand = std::max(hand_h, s0 + to);
+    const size_t tail_span = (size_t) (n_pool - from);
+    ck_rt(cudaMemcpyAsync(ec.ep_gu, epg_h.data(), epg_h.size() * sizeof(char*), cudaMemcpyHostToDevice, cs), "arena_slots_cold: put ep_gu");
+    ck_rt(cudaMemcpyAsync(ec.ep_dn, epd_h.data(), epd_h.size() * sizeof(char*), cudaMemcpyHostToDevice, cs), "arena_slots_cold: put ep_dn");
+    ck_rt(cudaMemcpyAsync(ec.slot_of, slot_h.data(), slot_h.size() * sizeof(int), cudaMemcpyHostToDevice, cs), "arena_slots_cold: put slot_of");
+    ck_rt(cudaMemcpyAsync(ec.owner + s0 + from, owner_h.data() + s0 + from, tail_span * sizeof(int), cudaMemcpyHostToDevice, cs),
+          "arena_slots_cold: put owner");
+    ck_rt(cudaMemcpyAsync(ec.ref + s0 + from, ref_h.data() + s0 + from, tail_span, cudaMemcpyHostToDevice, cs), "arena_slots_cold: put ref");
+    ck_rt(cudaMemcpyAsync(ec.lent + p, &new_lent, sizeof(int), cudaMemcpyHostToDevice, cs), "arena_slots_cold: put lent");
+    ck_rt(cudaMemcpyAsync(ec.hand + p, &new_hand, sizeof(int), cudaMemcpyHostToDevice, cs), "arena_slots_cold: put hand");
+    ck_rt(cudaStreamSynchronize(cs), "arena_slots_cold: finish");
+    if (host_slot_of_out) std::memcpy(host_slot_of_out, slot_h.data(), (size_t) total_experts * sizeof(int));
 }
 void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap, void* st) {
     k_route_trace<<<(n + 255) / 256, 256, 0, (cudaStream_t) st>>>(topi, n, layer, trace, len, cap);

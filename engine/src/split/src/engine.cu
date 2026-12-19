@@ -369,17 +369,96 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
-        b->snap_block = dalloc<float>(snap_floats * n_rec);
-        b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
-        static const bool rotate = env_int("FNX_GDN_POINTER_ROLLBACK", FNX_ARCH == 75 ? 1 : 0) != 0;
+        const long long snap_trim_sw = env_int("FNX_SNAP_TRIM", 0);
+        if (snap_trim_sw != 0 && snap_trim_sw != 1)
+            throw std::runtime_error("FNX_SNAP_TRIM: want 0 or 1, got " + std::to_string(snap_trim_sw));
+        const bool rotate = env_int("FNX_GDN_POINTER_ROLLBACK", FNX_ARCH == 75 ? 1 : 0) != 0;
+        const size_t full_snap_bytes = snap_floats * (size_t) n_rec * sizeof(float);
+        const size_t row_floats = (size_t) w.nv() * HS * HS * (size_t) n_rec;
+        const size_t row_bytes = row_floats * sizeof(float);
+        size_t alloc_snap_bytes = full_snap_bytes;
+        if (snap_trim_sw != 0 && rotate && n_rec > 0) {
+            std::vector<std::string> cli_args;
+#ifdef _WIN32
+            for (int ai = 0; __argv && ai < __argc; ++ai)
+                if (__argv[ai]) cli_args.emplace_back(__argv[ai]);
+#else
+            if (std::FILE* cf = std::fopen("/proc/self/cmdline", "rb")) {
+                std::string cur;
+                int ch = 0;
+                while ((ch = std::fgetc(cf)) != EOF) {
+                    if (ch == '\0') {
+                        if (!cur.empty()) cli_args.push_back(std::move(cur));
+                        cur.clear();
+                    } else {
+                        cur.push_back((char) ch);
+                    }
+                }
+                if (!cur.empty()) cli_args.push_back(std::move(cur));
+                std::fclose(cf);
+            }
+#endif
+            const PfCliSnapHints hints = pf_parse_cli_snap_hints(cli_args, std::getenv("FNX_DRAFT"));
+            const int max_rb = pf_max_rollback_rows(lanes, hints.spec, hints.lookup, hints.is_df2, hints.serve_mode, MAXT);
+            int est_pf_c = pf_c_;
+#if !FNX_HIP
+            if (q4_auto_pick || fnx_auto_pick) {
+                const bool s4k = !FNX_Q4_35B && env_int("FNX_PF_SINGLE_4K", 0) != 0;
+                const bool dyn_p = env_int("FNX_PF_DYN_PASS", 0) != 0;
+                const bool is_q2 = !FNX_Q4_35B && !w.L.empty() && w.L.front().gu_e.type == T_Q2_0;
+                const bool auto_full = !FNX_Q4_35B && env_int("FNX_RESIDENCY_AUTO_FULL", 0) != 0;
+                if (m.arena && !s4k && (dyn_p || (auto_full && is_q2))) {
+                    est_pf_c = 2048;
+                } else if (!s4k) {
+                    size_t fr_now = 0, tot_now = 0;
+                    ck(cudaMemGetInfo(&fr_now, &tot_now), "snap trim mem info");
+                    const size_t exp_pend = add_expert_bytes(pf_arena_unallocated(w.ec, m.arena), m.unplaced_non_arena_bytes(c));
+                    const size_t rem = pf_free_after_arena(fr_now, add_expert_bytes(exp_pend, 512ull << 20));
+                    const size_t need_4k = (size_t) (FNX_Q4_35B ? 1302 : 1314) << 20;
+                    if (rem < need_4k) est_pf_c = 2048;
+                }
+            }
+#endif
+            int qsa_pf_r = 256;
+            if (const char* qr = std::getenv("FNX_PF_QSA_ROWS")) {
+                char* end = nullptr;
+                const long v = std::strtol(qr, &end, 10);
+                if (end != qr && !*end && v >= MAXT && v % MAXT == 0) qsa_pf_r = (int) v;
+            }
+            PfBorrowGeom bg;
+            bg.pf_c = est_pf_c;
+            bg.ncard = NCARD;
+            bg.maxt = MAXT;
+            bg.n = N; bg.hc = HC; bg.d = D; bg.topk = TOPK;
+            bg.nqh = NQH; bg.nkvh = NKVH; bg.hd = HD; bg.hs = HS;
+            bg.ffs = ffs; bg.nq = w.nq; bg.nv = w.nv(); bg.conv_ch = w.conv_ch();
+            bg.max_ctx = max_ctx;
+            bg.qsa_rows = qsa_rows();
+            bg.qsa_maxsel = qsa_maxsel();
+            bg.attn_rows = attn_rows();
+            bg.qsa_pf_rows = qsa_pf_r;
+            bg.attn_blk_floats = attn_prompt_block_floats(est_pf_c);
+            bg.gdn_work_floats = gdn_prompt_work_floats(est_pf_c, w.nv());
+            const size_t pf_borrow_bytes = pf_prefill_borrow_bytes(bg, full_snap_bytes);
+            alloc_snap_bytes = pf_snap_trim_bytes(full_snap_bytes, row_bytes, pf_borrow_bytes, max_rb, true, true);
+            if (c == 0 && alloc_snap_bytes < full_snap_bytes) {
+                std::fprintf(stderr, "fnx: snap_block trimmed: %zu -> %zu MiB/card (saved %zu MiB/card; pf_borrow=%zu MiB, max_rb=%d)\n",
+                             full_snap_bytes >> 20, alloc_snap_bytes >> 20, (full_snap_bytes - alloc_snap_bytes) >> 20,
+                             pf_borrow_bytes >> 20, max_rb);
+            }
+        }
+        b->snap_block = reinterpret_cast<float*>(dalloc<uint8_t>(alloc_snap_bytes));
+        b->snap_block_bytes = alloc_snap_bytes;
         if (rotate) {
             b->state_layer_floats = (size_t) w.nv() * HS * HS;
             const size_t row = b->state_layer_floats * n_rec;
+            const int phys_rows = row > 0 ? (int) std::max<size_t>(1, alloc_snap_bytes / (row * sizeof(float))) : 1;
             b->state_base = dalloc<float>(row);
             b->state_ref = dalloc<float*>(1);
             ck(cudaMemcpy(b->state_ref, &b->state_base, sizeof(float*), cudaMemcpyHostToDevice), "GDN live pointer");
             b->snap_refs = dalloc<float*>(MAXT - 1);
-            for (int i = 0; i < MAXT - 1; ++i) b->snap_bases[i] = b->snap_block + i * row;
+            for (int i = 0; i < MAXT - 1; ++i)
+                b->snap_bases[i] = b->snap_block + (size_t) std::min(i, phys_rows - 1) * row;
             ck(cudaMemcpy(b->snap_refs, b->snap_bases.data(), sizeof(b->snap_bases), cudaMemcpyHostToDevice), "GDN snapshot pointers");
         }
         for (int l = 0, k = 0; l < NL; ++l) {
@@ -537,8 +616,19 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long q4_arena_sw = env_int("FNX_Q4_PF_ARENA", 1);
         if (q4_arena_sw != 0 && q4_arena_sw != 1)
             throw std::runtime_error("FNX_Q4_PF_ARENA: want 0 or 1, got " + std::to_string(q4_arena_sw));
+        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+        if (kv_guard_sw != 0 && kv_guard_sw != 1)
+            throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
+        const long long kv_guard_pos = env_int("FNX_Q8_KV_GUARD_POS", 4096);
+        if (kv_guard_pos < 0 || kv_guard_pos > 262144)
+            throw std::runtime_error("FNX_Q8_KV_GUARD_POS: want 0..262144 positions, got " + std::to_string(kv_guard_pos));
+        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+        if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
+            throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
         const bool q4_pf_arena = m.arena && q4_arena_sw != 0;
-        size_t free_min=SIZE_MAX, kv_max=0, stages_max=0, budget=SIZE_MAX, evict_budget=q4_pf_arena ? SIZE_MAX : 0;
+        const bool explicit_base_pages = std::getenv("FNX_ARENA_BASE_PAGES") != nullptr;
+        size_t free_min=SIZE_MAX, kv_max=0, stages_max=0, budget=SIZE_MAX, guard_budget=SIZE_MAX, evict_budget=q4_pf_arena ? SIZE_MAX : 0;
+        bool any_full_guard = false;
         for (int c=0;c<NCARD;++c) {
             ck(cudaSetDevice(cb_[c]->dev),"set for Qwen4 prompt budget");
             size_t fr=0,total=0;ck(cudaMemGetInfo(&fr,&total),"Qwen4 prompt budget");
@@ -548,14 +638,21 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             // the entire context beside ALL slots would count that memory twice.
             const int own_pages=m.arena ? (int)std::clamp(env_int("FNX_ARENA_BASE_PAGES",extra_pages+1),
                                                           (long long)(extra_pages+1),(long long)n_pages) : n_pages;
+            const ExpertCache& ec=m.cards[c].ec;
+            const int guard_pages = explicit_base_pages ? own_pages
+                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0, m.arena, ec.arena_full, lanes,
+                                           extra_pages, n_pages, (int) kv_guard_pos, KVP_POS);
+            if (guard_pages > own_pages) any_full_guard = true;
             const size_t kv_c=(size_t)std::max(own_pages,extra_pages+1)*cb_[c]->pg.page*sizeof(uint16_t);
+            const size_t guard_kv_c=(size_t)std::max(guard_pages,extra_pages+1)*cb_[c]->pg.page*sizeof(uint16_t);
             const size_t stg_c=2*pf_stage_bytes(c);
             kv_max=std::max(kv_max,kv_c);
             stages_max=std::max(stages_max,stg_c);
             if (q4_pf_arena) {
                 const size_t margin_c=kv_c+stg_c+arena_reserve;
+                const size_t guard_margin_c=guard_kv_c+stg_c+arena_reserve;
                 budget=std::min(budget,pf_free_after_arena(after_experts,margin_c));
-                const ExpertCache& ec=m.cards[c].ec;
+                guard_budget=std::min(guard_budget,pf_free_after_arena(after_experts,guard_margin_c));
                 if (ec.arena_pool<0 || ec.n_slots<=0) {
                     evict_budget=0;
                 } else {
@@ -579,8 +676,19 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ((m.arena && max_ctx>262144 && lanes<=1 ? 128ull :
             (stages_max ? 512ull :
             (!m.arena && max_ctx<=262144 && lanes<=1 ? 244ull : 256ull)))<<20);
-        const PfPick pick=q4_pf_arena ? pf_pick_q4_arena(budget,evict_budget,saved)
-                                      : pf_pick_q4(free_min,kv_max+stages_max+reserve,saved);
+        PfPick pick=q4_pf_arena ? pf_pick_q4_arena(budget,evict_budget,saved)
+                                : pf_pick_q4(free_min,kv_max+stages_max+reserve,saved);
+        if (q4_pf_arena && any_full_guard) {
+            // Multi-lane full-residency guard: preserve own K/V pages instead of picking x4 on HostRing,
+            // without dropping below 2048 rows or forcing cold-expert eviction.
+            const PfPick guarded = pf_pick_q4(guard_budget, 0, saved);
+            if (guarded.rows >= 2048 && guarded.rows * guarded.pass >= 4096) pick = guarded;
+            else if (pick.rows == 2048 && pick.pass > 2) pick = pf_pick_q4(523ull << 20, 0, saved);
+        }
+        if (m.arena && dyn_pass_sw != 0 && (pick.rows > 2048 || (pick.rows == 2048 && pick.pass > 2))) {
+            const PfPick cap2k = pf_pick_q4(523ull << 20, 0, saved);
+            if (cap2k.rows == 2048 && cap2k.pass == 2) pick = cap2k;
+        }
         if (q4_pf_arena && m.experts_placed() && m.cards[0].ec.n_slots>0) {
             const size_t need=(pick.mib+128)<<20;
             for (int round=0;;++round) {
@@ -618,46 +726,82 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long arena_rows = env_int("FNX_PF_ARENA_ROWS", 4096);
         if (arena_rows != 4096 && arena_rows != 8192 && arena_rows != 16384)
             throw std::runtime_error("FNX_PF_ARENA_ROWS: want 4096, 8192 or 16384, got " + std::to_string(arena_rows));
+        const bool explicit_arena_rows = std::getenv("FNX_PF_ARENA_ROWS") != nullptr;
+        const long long auto_full_sw = env_int("FNX_RESIDENCY_AUTO_FULL", 0);
+        if (auto_full_sw != 0 && auto_full_sw != 1)
+            throw std::runtime_error("FNX_RESIDENCY_AUTO_FULL: want 0 or 1, got " + std::to_string(auto_full_sw));
+        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+        if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
+            throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
+        const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+        if (kv_guard_sw != 0 && kv_guard_sw != 1)
+            throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
+        const long long kv_guard_pos = env_int("FNX_Q8_KV_GUARD_POS", 4096);
+        if (kv_guard_pos < 0 || kv_guard_pos > 262144)
+            throw std::runtime_error("FNX_Q8_KV_GUARD_POS: want 0..262144 positions, got " + std::to_string(kv_guard_pos));
+        const long long q2_max_pass = env_int("FNX_PF_Q2_MAX_PASS", 2);
+        if (q2_max_pass != 1 && q2_max_pass != 2 && q2_max_pass != 4)
+            throw std::runtime_error("FNX_PF_Q2_MAX_PASS: want 1, 2 or 4, got " + std::to_string(q2_max_pass));
+        const bool is_q2_model = !m.cards.empty() && !m.cards.front().L.empty() &&
+                                 m.cards.front().L.front().gu_e.type == T_Q2_0;
+        const bool q2_auto_full = auto_full_sw != 0 && is_q2_model && m.arena;
         const int own_min = extra_pages + 1;
+        const bool explicit_base_pages = std::getenv("FNX_ARENA_BASE_PAGES") != nullptr;
         const int own_pages = m.arena ? (int) std::clamp(env_int("FNX_ARENA_BASE_PAGES", own_min),
                                                         (long long) own_min, (long long) n_pages) : n_pages;
         const size_t reserve = arena_reserve;
         // Account for the raw-key ring separately from the measured prompt buffers.
         const size_t ring_bytes = (size_t) 8192 * QSA_KEY * sizeof(uint16_t);
-        if (!FNX_Q4_35B && m.arena && !m.experts_placed() && !std::getenv("FNX_EXPERT_RAM_GIB") &&
-            env_int("FNX_Q2_DYNAMIC_RAM", 0) != 0) {
-            // Refine dynamic host budget against exact post-dense/post-MTP/post-decode free VRAM so pf_c_ = 4096 fits in 1 pass.
-            const size_t pf_4k_bytes = (size_t) (single_4k ? 1034 : 1314) << 20;
-            double max_spill_gib = 0.0;
-            for (int c = 0; c < NCARD; ++c) {
-                ck(cudaSetDevice(cb_[c]->dev), "set for dynamic Q2 RAM");
-                size_t free = 0, total = 0;
-                ck(cudaMemGetInfo(&free, &total), "dynamic Q2 RAM");
-                const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
-                const size_t non_exp = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes + pf_4k_bytes + (32ull << 20);
-                size_t tot_exp_c = 0;
-                for (int l = 0; l < NL; ++l)
-                    tot_exp_c += (size_t) NEXP * (m.cards[c].L[(size_t) l].gu_e_stride + m.cards[c].L[(size_t) l].down_e_stride);
-                max_spill_gib = std::max(max_spill_gib, pf_q2_dynamic_ram_gib(free, tot_exp_c, non_exp, NCARD));
+        if (!FNX_Q4_35B && m.arena && !m.experts_placed() && !std::getenv("FNX_EXPERT_RAM_GIB")) {
+            if (q2_auto_full) {
+                // Start at 0 GiB spill (100% resident target); post-prefill_alloc place_experts_single_pass()
+                // settles against exact free VRAM with zero guesswork slack.
+                m.auto_ram_gib = 0.0;
+                m.ram_extra = 0;
+                m.choose_residency(true);
+                m.plan_experts();
+            } else if (env_int("FNX_Q2_DYNAMIC_RAM", 0) != 0) {
+                // Legacy dynamic host budget for pf_c_ = 4096 when FNX_RESIDENCY_AUTO_FULL=0.
+                const size_t pf_4k_bytes = (size_t) (single_4k ? 1034 : 1314) << 20;
+                double max_spill_gib = 0.0;
+                for (int c = 0; c < NCARD; ++c) {
+                    ck(cudaSetDevice(cb_[c]->dev), "set for dynamic Q2 RAM");
+                    size_t free = 0, total = 0;
+                    ck(cudaMemGetInfo(&free, &total), "dynamic Q2 RAM");
+                    const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
+                    const size_t non_exp = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes + pf_4k_bytes + (32ull << 20);
+                    size_t tot_exp_c = 0;
+                    for (int l = 0; l < NL; ++l)
+                        tot_exp_c += (size_t) NEXP * (m.cards[c].L[(size_t) l].gu_e_stride + m.cards[c].L[(size_t) l].down_e_stride);
+                    max_spill_gib = std::max(max_spill_gib, pf_q2_dynamic_ram_gib(free, tot_exp_c, non_exp, NCARD));
+                }
+                m.auto_ram_gib = max_spill_gib;
+                m.ram_extra = 0;
+                m.choose_residency(true);
+                m.plan_experts();
             }
-            m.auto_ram_gib = max_spill_gib;
-            m.ram_extra = 0;
-            m.choose_residency(true);
-            m.plan_experts();
         }
-        size_t budget = SIZE_MAX;
+        size_t budget = SIZE_MAX, guard_budget = SIZE_MAX;
         size_t evict_budget = m.arena ? SIZE_MAX : 0;
         size_t full_evict_budget = m.arena ? SIZE_MAX : 0;
+        bool any_full_guard = false;
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set for Flash-Next prompt budget");
             size_t free = 0, total = 0;
             ck(cudaMemGetInfo(&free, &total), "Flash-Next prompt budget");
+            const ExpertCache& ec = m.cards[c].ec;
+            const int guard_pages = (explicit_base_pages || q2_auto_full) ? own_pages
+                : pf_q8_kv_guard_own_pages(kv_guard_sw != 0, m.arena, ec.arena_full, lanes,
+                                           extra_pages, n_pages, (int) kv_guard_pos, KVP_POS);
+            if (guard_pages > own_pages) any_full_guard = true;
             const size_t kv = (size_t) own_pages * cb_[c]->pg.page * sizeof(uint16_t);
+            const size_t guard_kv = (size_t) guard_pages * cb_[c]->pg.page * sizeof(uint16_t);
             const size_t margin = kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes;
+            const size_t guard_margin = guard_kv + 2 * pf_stage_bytes(c) + reserve + ring_bytes;
             const size_t after_experts = pf_free_after_arena(free, pending_experts(c));
             budget = std::min(budget, pf_free_after_arena(after_experts, margin));
+            guard_budget = std::min(guard_budget, pf_free_after_arena(after_experts, guard_margin));
             if (m.arena) {
-                const ExpertCache& ec = m.cards[c].ec;
                 if (ec.arena_pool < 0 || ec.n_slots <= 0) {
                     evict_budget = 0;
                     full_evict_budget = 0;
@@ -685,8 +829,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         PfPick pick = m.arena ? pf_pick_fnx_arena(budget, evict_budget, eff_arena_rows, single_4k)
                               : pf_pick_fnx(budget, 0, single_4k);
-        if (single_4k && m.arena && !m.experts_placed() && m.cards.front().L.front().gu_e.type == T_Q2_0)
+        if (m.arena && any_full_guard) {
+            const PfPick guarded = pf_pick_fnx(guard_budget, 0, single_4k);
+            if (guarded.rows >= 2048 && guarded.rows * guarded.pass >= 4096) pick = guarded;
+            else if (pick.rows == 2048 && pick.pass > 2) pick = {2048, 2, 594};
+        }
+        if (single_4k && m.arena && !m.experts_placed() && is_q2_model) {
             pick = pf_q2_single_floor(pick, full_evict_budget);
+        } else if (m.arena && !explicit_arena_rows && (q2_auto_full || dyn_pass_sw != 0)) {
+            const int cap_pass = dyn_pass_sw != 0 ? 2 : (int) q2_max_pass;
+            pick = pf_cap_fnx_resident_pick(pick, 2048, cap_pass, single_4k);
+        }
         pf_c_ = pick.rows;
         pf_pass_pick_ = pick.pass;
         pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;
@@ -1009,43 +1162,85 @@ std::vector<int> Engine::arena_lent() const {
     return v;
 }
 
-// slots [to, from) of card c's arena pool, just given back empty: each takes one of the pool's experts not in a slot,
-// the hottest first (the profile's score), copied in from its host copy (the card idle). Nothing lent then means every
-// expert is in a slot, which the plan's early return relies on (cache_plan, moe.cuh)
-void Engine::arena_refill(int c, int from, int to) {
-    ExpertCache& ec = m_.cards[c].ec;
-    const CardW& w = m_.cards[c];
-    const int p = ec.arena_pool, s0 = ec.s0[p];
-    std::vector<int> slot_of((size_t) NL * NEXP);
-    ck(cudaMemcpy(slot_of.data(), ec.slot_of, slot_of.size() * sizeof(int), cudaMemcpyDeviceToHost), "arena: slots");
-    std::vector<int> out;   // the pool's experts not in a slot
-    for (int l = 0; l < NL; ++l)
+void arena_slots_cold(const ExpertCache& ec, int from, int to, const double* host_score, int total_experts,
+                      int* host_slot_of_out, void* st);
+
+// Refill returned empty slots [lo_slot, hi_slot) of card's arena_pool by combined prompt-hit + static profile score,
+// streaming weights asynchronously on `st`. When pinned table staging pointers are supplied with sync_stream=false,
+// all H2D copies enqueue without blocking the host so tail-layer compute overlaps the refill DMA.
+void arena_refill_prompt_hot(const CardW& w, ExpertCache& ec, const std::vector<double>& static_score,
+                             const int* prompt_hits, double w_prompt, int hi_slot, int lo_slot,
+                             cudaStream_t st, bool sync_stream,
+                             const char** pin_epg = nullptr, const char** pin_epd = nullptr,
+                             int* pin_slot_of = nullptr, int* pin_owner = nullptr, unsigned char* pin_ref = nullptr) {
+    if (ec.arena_pool < 0 || hi_slot <= lo_slot) return;
+    const int p = ec.arena_pool, s0 = ec.s0[p], span = hi_slot - lo_slot;
+    const size_t n_all = (size_t) NL * NEXP;
+    std::vector<int> vec_slot_of;
+    std::vector<const char*> vec_epg, vec_epd;
+    std::vector<int> vec_owner;
+    std::vector<unsigned char> vec_ref;
+    int* slot_of = pin_slot_of;
+    const char** epg = pin_epg;
+    const char** epd = pin_epd;
+    int* owner = pin_owner;
+    unsigned char* ref = pin_ref;
+    if (!slot_of) { vec_slot_of.resize(n_all); slot_of = vec_slot_of.data(); }
+    if (!epg) { vec_epg.resize(n_all); epg = vec_epg.data(); }
+    if (!epd) { vec_epd.resize(n_all); epd = vec_epd.data(); }
+    if (!owner) { vec_owner.assign((size_t) span, -1); owner = vec_owner.data(); }
+    else std::fill_n(owner, span, -1);
+    if (!ref) { vec_ref.assign((size_t) span, 0); ref = vec_ref.data(); }
+    else std::fill_n(ref, span, (unsigned char) 0);
+
+    ck(cudaMemcpyAsync(slot_of, ec.slot_of, n_all * sizeof(int), cudaMemcpyDeviceToHost, st), "arena: slots");
+    ck(cudaMemcpyAsync(epg, ec.ep_gu, n_all * sizeof(char*), cudaMemcpyDeviceToHost, st), "arena: tables");
+    ck(cudaMemcpyAsync(epd, ec.ep_dn, n_all * sizeof(char*), cudaMemcpyDeviceToHost, st), "arena: tables");
+    ck(cudaStreamSynchronize(st), "arena: read refill tables");
+
+    int missing_in_pool = 0;
+    size_t layer_eb[NL] = {};
+    for (int l = 0; l < NL; ++l) {
+        layer_eb[l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
         if (ec.pool_of[l] == p)
             for (int e = 0; e < NEXP; ++e)
-                if (slot_of[(size_t) l * NEXP + e] < 0) out.push_back(l * NEXP + e);
-    std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return m_.score[(size_t) a] > m_.score[(size_t) b]; });
-    if (ec.arena_full && to == 0 && (int) out.size() > from)
-        throw std::runtime_error("arena: " + std::to_string(out.size()) + " experts out of a slot, " + std::to_string(from) + " slots to take them");
-    const int n = std::min((int) out.size(), from - to);
-    std::vector<int> owner((size_t) (from - to), -1);
-    std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
-    ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
-    ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
+                if (slot_of[(size_t) l * NEXP + e] < 0) ++missing_in_pool;
+    }
+    if (ec.arena_full && lo_slot == 0 && missing_in_pool > hi_slot)
+        throw std::runtime_error("arena: " + std::to_string(missing_in_pool) + " experts out of a slot, " +
+                                 std::to_string(hi_slot) + " slots to take them");
+
+    const std::vector<int> picked = pf_select_refill_experts(
+        NL, NEXP, slot_of, ec.pool_of, p, layer_eb,
+        static_score.size() == n_all ? static_score.data() : nullptr,
+        prompt_hits, w_prompt, span);
+    const int n = (int) picked.size();
     for (int k = 0; k < n; ++k) {
-        const int i = out[(size_t) k], s = to + k;
+        const int i = picked[(size_t) k], s = lo_slot + k;
         const LayerW& L = w.L[(size_t) (i / NEXP)];
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
-        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
-        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "arena: refill");
+        ck(cudaMemcpyAsync(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault, st), "arena: refill gu");
+        ck(cudaMemcpyAsync(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault, st), "arena: refill dn");
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
         slot_of[(size_t) i] = s0 + s;
         owner[(size_t) k] = i;
+        ref[(size_t) k] = 0;
     }
-    ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
-    ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
-    ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
-    ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+    ck(cudaMemcpyAsync(ec.ep_gu, epg, n_all * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: put ep_gu");
+    ck(cudaMemcpyAsync(ec.ep_dn, epd, n_all * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: put ep_dn");
+    ck(cudaMemcpyAsync(ec.slot_of, slot_of, n_all * sizeof(int), cudaMemcpyHostToDevice, st), "arena: put slot_of");
+    ck(cudaMemcpyAsync(ec.owner + s0 + lo_slot, owner, (size_t) span * sizeof(int), cudaMemcpyHostToDevice, st), "arena: put owner");
+    ck(cudaMemcpyAsync(ec.ref + s0 + lo_slot, ref, (size_t) span, cudaMemcpyHostToDevice, st), "arena: put ref");
+    const bool all_pinned = pin_epg && pin_epd && pin_slot_of && pin_owner && pin_ref;
+    if (sync_stream || !all_pinned) ck(cudaStreamSynchronize(st), "arena: sync refill");
+}
+
+// slots [to, from) of card c's arena pool, just given back empty: each takes one of the pool's experts not in a slot,
+// the hottest first (the profile's score), copied in from its host copy (the card idle). Nothing lent then means every
+// expert is in a slot, which the plan's early return relies on (cache_plan, moe.cuh)
+void Engine::arena_refill(int c, int from, int to) {
+    arena_refill_prompt_hot(m_.cards[c], m_.cards[c].ec, m_.score, nullptr, 0.0, from, to, cb_[c]->st, true);
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
@@ -1054,6 +1249,13 @@ void Engine::arena_refill(int c, int from, int to) {
 void Engine::arena_set(int w) {
     if (w == arena_w_) return;
     if (w < arena_base_ || w > arena_cap_) throw std::runtime_error("arena: top " + std::to_string(w) + " outside its range");
+    const long long refill_sw = env_int("FNX_PF_STAGE_REFILL", 0);
+    if (refill_sw != 0 && refill_sw != 1)
+        throw std::runtime_error("FNX_PF_STAGE_REFILL: want 0 or 1, got " + std::to_string(refill_sw));
+    const long long guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+    if (guard_sw != 0 && guard_sw != 1)
+        throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(guard_sw));
+    const bool cold_pick = (refill_sw != 0 || guard_sw != 0) && m_.score.size() == (size_t) NL * NEXP;
     const auto t0 = std::chrono::steady_clock::now();
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1062,7 +1264,8 @@ void Engine::arena_set(int w) {
         ck(cudaDeviceSynchronize(), "arena: cards idle");
         const int from = arena_slots_for(c, arena_w_), to = arena_slots_for(c, w);
         if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
-        arena_slots(ec, from, to, b.st);
+        if (to > from && cold_pick) arena_slots_cold(ec, from, to, m_.score.data(), NL * NEXP, nullptr, b.st);
+        else arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
         if (to < from) arena_refill(c, from, to);
     }

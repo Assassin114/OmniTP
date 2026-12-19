@@ -1459,7 +1459,13 @@ void Engine::prefill_alloc() {
 #if !FNX_HIP
             hcs_wanted = NCARD == 2 && !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0 && env_int("FNX_PF_HCSPLIT", 1) != 0;
 #endif
-            const long long pass = env_int("FNX_PF_PASS", pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2));   // with an ExpertCache, staging amortizes over more
+            const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+            if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
+                throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
+            const int def_pass = (dyn_pass_sw != 0 && pf_c_ == 2048)
+                ? 2
+                : (pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2));
+            const long long pass = env_int("FNX_PF_PASS", def_pass);   // with an ExpertCache, staging amortizes over more
             if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
             p->pass = (int) pass;
             for (int k = 1; k < p->pass; ++k) {
@@ -1481,7 +1487,10 @@ void Engine::prefill_alloc() {
             }
             // FNX_PF_HCSPLIT (NVIDIA, two cards, the copy-engine ring): see Pf
 #if !FNX_HIP
-            p->hcs_mode = (int) env_int("FNX_PF_HCSPLIT", 2);   // on by default (mode 2 since owner 11-03; mode 1 is bit-identical to the unsplit path): used only if the calibration finds the algorithm
+            const long long hcs_force = env_int("FNX_PF_HCS_FORCE", -1);
+            if (hcs_force < -1 || hcs_force > 2)
+                throw std::runtime_error("FNX_PF_HCS_FORCE: want -1..2, got " + std::to_string(hcs_force));
+            p->hcs_mode = hcs_force >= 0 ? (int) hcs_force : (int) env_int("FNX_PF_HCSPLIT", 2);   // on by default (mode 2 since owner 11-03; mode 1 is bit-identical to the unsplit path): used only if the calibration finds the algorithm
             p->hcs = NCARD == 2 && p->overlap && !p->ring_sm && p->hcs_mode != 0;
 #endif
             if (p->hcs) {
@@ -1640,10 +1649,121 @@ void Engine::prefill_alloc() {
     pf_seq_reset((unsigned) seq0);
 }
 
+void arena_slots_cold(const ExpertCache& ec, int from, int to, const double* host_score, int total_experts,
+                      int* host_slot_of_out, void* st);
+void arena_refill_prompt_hot(const CardW& w, ExpertCache& ec, const std::vector<double>& static_score,
+                             const int* prompt_hits, double w_prompt, int hi_slot, int lo_slot,
+                             cudaStream_t st, bool sync_stream,
+                             const char** pin_epg = nullptr, const char** pin_epd = nullptr,
+                             int* pin_slot_of = nullptr, int* pin_owner = nullptr, unsigned char* pin_ref = nullptr);
+
 namespace {
 bool pf_stage_auto() {
     const char* value = std::getenv("FNX_PF_STAGE_MIB");
-    return !FNX_Q4_35B && value && !std::strcmp(value, "auto");
+    return value && !std::strcmp(value, "auto");
+}
+
+__global__ void k_pf_accum_hits(const int* cnt, int* dst) {
+    for (int e = threadIdx.x; e < NEXP; e += blockDim.x) dst[e] += cnt[e];
+}
+
+struct PfV3Card {
+    int dev = -1;
+    int base_pass = 2;
+    int* prompt_hits_d = nullptr;
+    int* prompt_hits_h = nullptr;
+    int* pin_owner = nullptr;
+    unsigned char* pin_ref = nullptr;
+    int pin_cap = 0;
+    cudaEvent_t ev_hits = nullptr;
+    int chunk_borrow_from = 0;
+    int stage_slot_from = 0;
+    bool refill_dispatched = false;
+    bool xpass_prefetched_l0 = false;
+    bool tables_built = false;
+    bool la_pre_mask[NL][NEXP] = {};
+    int la_max_fit[NL] = {};
+    int la_n_pre[NL] = {};
+
+    ~PfV3Card() {
+        if (dev >= 0) cudaSetDevice(dev);
+        if (prompt_hits_d) cudaFree(prompt_hits_d);
+        if (prompt_hits_h) cudaFreeHost(prompt_hits_h);
+        if (pin_owner) cudaFreeHost(pin_owner);
+        if (pin_ref) cudaFreeHost(pin_ref);
+        if (ev_hits) cudaEventDestroy(ev_hits);
+    }
+};
+
+struct PfV3EngineCtx {
+    PfV3Card cards[NCARD];
+    bool initialized = false;
+    bool borrow_active = false;
+    bool hits_dirty = false;
+    bool hits_d2h_issued = false;
+    int active_pass_cur = 2;
+    bool keep_borrow_next = false;
+    bool has_preplanned_dyn = false;
+    PfDynBorrowPlan preplanned_dyn[NCARD] = {};
+    int future_kv_lent[NCARD] = {};
+    bool stage_refill_on = false;
+    double refill_weight = 1.0;
+    bool q8_kv_guard_on = false;
+    bool dyn_pass_on = false;
+    bool xpass_prefetch_on = false;
+    int hcs_force = -1;
+    bool lookahead_filter_on = false;
+    int lookahead_pct = 70;
+};
+
+std::mutex g_pf_v3_mu;
+std::map<const Engine*, std::shared_ptr<PfV3EngineCtx>> g_pf_v3_map;
+
+std::shared_ptr<PfV3EngineCtx> pf_v3_get_ctx(const Engine* eng, bool* created_out = nullptr) {
+    std::lock_guard<std::mutex> lk(g_pf_v3_mu);
+    auto& sp = g_pf_v3_map[eng];
+    const bool created = !sp;
+    if (created) sp = std::make_shared<PfV3EngineCtx>();
+    if (created_out) *created_out = created;
+    return sp;
+}
+
+void pf_v3_erase_ctx(const Engine* eng) {
+    std::shared_ptr<PfV3EngineCtx> victim;
+    {
+        std::lock_guard<std::mutex> lk(g_pf_v3_mu);
+        auto it = g_pf_v3_map.find(eng);
+        if (it != g_pf_v3_map.end()) {
+            victim = std::move(it->second);
+            g_pf_v3_map.erase(it);
+        }
+    }
+}
+
+void pf_v3_ensure_card_buffers(PfV3Card& vc, int dev, int n_slots) {
+    vc.dev = dev;
+    ckc(cudaSetDevice(dev), "v3 set dev");
+    const size_t n_all = (size_t) NL * NEXP;
+    if (!vc.prompt_hits_d) ckc(cudaMalloc(&vc.prompt_hits_d, n_all * sizeof(int)), "v3 hits d");
+    if (!vc.prompt_hits_h) ckc(cudaMallocHost(&vc.prompt_hits_h, n_all * sizeof(int)), "v3 hits h");
+    if (!vc.ev_hits) ckc(cudaEventCreateWithFlags(&vc.ev_hits, cudaEventDisableTiming), "v3 ev_hits");
+    if (n_slots > vc.pin_cap) {
+        if (vc.pin_owner) { cudaFreeHost(vc.pin_owner); vc.pin_owner = nullptr; }
+        if (vc.pin_ref) { cudaFreeHost(vc.pin_ref); vc.pin_ref = nullptr; }
+        ckc(cudaMallocHost(&vc.pin_owner, (size_t) n_slots * sizeof(int)), "v3 pin_owner");
+        ckc(cudaMallocHost(&vc.pin_ref, (size_t) n_slots), "v3 pin_ref");
+        vc.pin_cap = n_slots;
+    }
+}
+
+double pf_env_double_bounded(const char* name, double def, double lo, double hi) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end || !std::isfinite(v) || v < lo || v > hi)
+        throw std::runtime_error(std::string(name) + ": want " + std::to_string(lo) + ".." + std::to_string(hi) + ", got '" + s + "'");
+    return v;
 }
 
 long long pf_stage_limit_mib(bool borrow) {
@@ -1794,29 +1914,104 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
     }
+    const long long refill_sw = env_int("FNX_PF_STAGE_REFILL", 0);
+    if (refill_sw != 0 && refill_sw != 1)
+        throw std::runtime_error("FNX_PF_STAGE_REFILL: want 0 or 1, got " + std::to_string(refill_sw));
+    const double refill_w = pf_env_double_bounded("FNX_PF_REFILL_WEIGHT", 1.0, 0.0, 1000.0);
+    const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 0);
+    if (kv_guard_sw != 0 && kv_guard_sw != 1)
+        throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
+    const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+    if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
+        throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
+    const long long xpass_sw = env_int("FNX_PF_XPASS_PREFETCH", 0);
+    if (xpass_sw != 0 && xpass_sw != 1)
+        throw std::runtime_error("FNX_PF_XPASS_PREFETCH: want 0 or 1, got " + std::to_string(xpass_sw));
+    const long long hcs_force_sw = env_int("FNX_PF_HCS_FORCE", -1);
+    if (hcs_force_sw < -1 || hcs_force_sw > 2)
+        throw std::runtime_error("FNX_PF_HCS_FORCE: want -1..2, got " + std::to_string(hcs_force_sw));
+    const long long la_sw = env_int("FNX_PF_LOOKAHEAD_FILTER", 0);
+    if (la_sw != 0 && la_sw != 1)
+        throw std::runtime_error("FNX_PF_LOOKAHEAD_FILTER: want 0 or 1, got " + std::to_string(la_sw));
+    const long long la_pct_sw = env_int("FNX_PF_LOOKAHEAD_PCT", 70);
+    if (la_pct_sw < 0 || la_pct_sw > 100)
+        throw std::runtime_error("FNX_PF_LOOKAHEAD_PCT: want 0..100, got " + std::to_string(la_pct_sw));
+
+    bool created_ctx = false;
+    std::shared_ptr<PfV3EngineCtx> v3_sp = pf_v3_get_ctx(this, &created_ctx);
+    if (created_ctx) own([eng = this] { pf_v3_erase_ctx(eng); });
+    PfV3EngineCtx& v3 = *v3_sp;
+    if (!v3.initialized) {
+        for (int c = 0; c < NCARD; ++c) {
+            v3.cards[c].dev = cb_[(size_t) c]->dev;
+            v3.cards[c].base_pass = pf_[(size_t) c]->pass;
+        }
+        v3.initialized = true;
+    }
+    v3.stage_refill_on = refill_sw != 0;
+    v3.refill_weight = refill_w;
+    v3.q8_kv_guard_on = kv_guard_sw != 0;
+    v3.dyn_pass_on = dyn_pass_sw != 0;
+    v3.xpass_prefetch_on = xpass_sw != 0;
+    v3.hcs_force = (int) hcs_force_sw;
+    v3.lookahead_filter_on = la_sw != 0;
+    v3.lookahead_pct = (int) la_pct_sw;
+    v3.keep_borrow_next = false;
+    v3.has_preplanned_dyn = false;
+    v3.hits_dirty = false;
+    v3.hits_d2h_issued = false;
+    for (int c = 0; c < NCARD; ++c) {
+        v3.cards[c].refill_dispatched = false;
+        v3.cards[c].xpass_prefetched_l0 = false;
+        v3.cards[c].tables_built = false;
+    }
+
     // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time
     const bool can_stage = pf_[0]->stage[0] != nullptr || pf_[0]->stage_borrow;
     const bool staging = can_stage && (int) tokens.size() >= pf_[0]->stage_rows;
-    int K = PF_PASS;
-    for (const Pf* p : pf_) K = std::min(K, p->pass);
+    int base_K = PF_PASS;
+    for (int c = 0; c < NCARD; ++c) base_K = std::min(base_K, v3.cards[c].base_pass);
     const int chunk_cap = pass_rows_ > 0 && pass_rows_ < pf_c_ ? std::max(MAXT, pass_rows_ / MAXT * MAXT) : pf_c_;
-    if (pass_rows_ > 0) K = std::max(1, std::min(K, pass_rows_ / chunk_cap));
-    for (int k = 0; k < 2 * K; ++k)
-        if (!pf_emb_[k]) {
-            ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
-            own_pinned(pf_emb_[k]);
-            ckc(cudaMallocHost(&pf_ple_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned ple");
-            own_pinned(pf_ple_[k]);
-            ckc(cudaMallocHost(&pf_ctl_[k], (size_t) (1 + (pf_c_ / MAXT)) * 2 * sizeof(int)), "pinned ctl");
-            own_pinned(pf_ctl_[k]);
-            ckc(cudaMallocHost(&pf_after_[k], (size_t) N * sizeof(float)), "pinned after");
-            own_pinned(pf_after_[k]);
-        }
-    // every pass's rows embedded on the host while the cards run the pass before; passes alternate between the two
-    // halves of the sets
+    if (pass_rows_ > 0) base_K = std::max(1, std::min(base_K, pass_rows_ / chunk_cap));
+
+    auto ensure_host_set = [&](int s) {
+        if (s < 0 || s >= PF_SETS || pf_emb_[s]) return;
+        ckc(cudaMallocHost(&pf_emb_[s], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
+        own_pinned(pf_emb_[s]);
+        ckc(cudaMallocHost(&pf_ple_[s], (size_t) pf_c_ * N * sizeof(float)), "pinned ple");
+        own_pinned(pf_ple_[s]);
+        ckc(cudaMallocHost(&pf_ctl_[s], (size_t) (1 + (pf_c_ / MAXT)) * 2 * sizeof(int)), "pinned ctl");
+        own_pinned(pf_ctl_[s]);
+        ckc(cudaMallocHost(&pf_after_[s], (size_t) N * sizeof(float)), "pinned after");
+        own_pinned(pf_after_[s]);
+    };
+    for (int h = 0; h < 2; ++h)
+        for (int k = 0; k < base_K; ++k) ensure_host_set(h * PF_PASS + k);
+
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[q] : tokens[q - h0]; };
     const size_t nt = tokens.size();
+
+    // Reserve K/V pages for the whole solo prompt upfront when capacity suffices so arena_w_ stays invariant across passes.
+    if (staging && pf_[0]->stage_borrow && pass_rows_ == 0 && nt > 0 && pos_ + (int) nt <= max_ctx_) {
+        const int need_all = (pos_ + (int) nt) / KVP_POS + 1;
+        const int had_all = (int) lanes_[(size_t) cur_].pages.size();
+        const int max_avail = (int) free_pages_.size() + std::max(0, arena_cap_ - arena_w_);
+        if (need_all - had_all <= max_avail) ensure_pages(pos_ + (int) nt);
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        int fut_w = arena_w_;
+        if (arena_cap_ > 0 && nt > 0) {
+            const int end_pos = std::min(max_ctx_, pos_ + (int) nt);
+            const int need_pg = end_pos / KVP_POS + 1;
+            const int had_pg = (int) lanes_[(size_t) cur_].pages.size();
+            const int short_pg = std::max(0, need_pg - had_pg - (int) free_pages_.size());
+            constexpr int kArenaStepPages = 64;
+            if (short_pg > 0) fut_w = std::min(arena_cap_, arena_w_ + std::max(short_pg, kArenaStepPages));
+        }
+        v3.future_kv_lent[c] = arena_cap_ > 0 ? arena_slots_for(c, fut_w) : 0;
+    }
+
 #if FNX_DF2
     if (df2_) {   // DFlash2: this read's last kRing positions are tapped into the lane's host ring (the drafter takes them at its first round)
         Df2Lane& L = df2_lane_[(size_t) cur_];
@@ -1827,15 +2022,146 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         df2_seg_end_ = h0 + (int) nt;
     }
 #endif
+
+    auto release_outer_borrow = [&](bool throwing) {
+        if (!v3.borrow_active) return;
+        v3.borrow_active = false;
+        v3.keep_borrow_next = false;
+        v3.has_preplanned_dyn = false;
+        for (int c = 0; c < NCARD; ++c) {
+            Pf& p = *pf_[(size_t) c];
+            CardBuf& b = *cb_[(size_t) c];
+            ExpertCache& ec = m_.cards[(size_t) c].ec;
+            PfV3Card& vc = v3.cards[c];
+            const cudaError_t e0 = cudaSetDevice(b.dev);
+            if (!throwing) ckc(e0, "outer stage return device");
+            if (p.cs) {
+                const cudaError_t ecs = cudaStreamSynchronize(p.cs);
+                if (!throwing) ckc(ecs, "outer stage return cs");
+            }
+            const cudaError_t ebs = cudaStreamSynchronize(b.st);
+            if (!throwing) ckc(ebs, "outer stage return st");
+            p.stage[0] = p.stage[1] = nullptr;
+            p.stage_bytes = 0;
+            for (int k = vc.base_pass; k < PF_PASS; ++k) {
+                p.Rk[k] = p.bofk[k] = p.injfk[k] = p.boak[k] = p.injak[k] = p.mixedk[k] = nullptr;
+                p.ctlk[k] = nullptr;
+                p.mixhk[k] = nullptr;
+            }
+            p.pass = vc.base_pass;
+            p.R = p.Rk[0], p.bo_f = p.bofk[0], p.inj_f = p.injfk[0], p.ctl = p.ctlk[0], p.bo_a = p.boak[0], p.inj_a = p.injak[0];
+            if (p.hcs) p.mixed = p.mixedk[0];
+            vc.xpass_prefetched_l0 = false;
+            vc.refill_dispatched = false;
+            vc.tables_built = false;
+            if (p.borrow_to > p.borrow_from) {
+                const int from = p.borrow_from, to = p.borrow_to;
+                p.borrow_from = p.borrow_to = 0;
+                try {
+                    arena_slots(ec, to, from, b.st);
+                    const int h = ec.s0[ec.arena_pool] + from;
+                    ckc(cudaMemcpyAsync(ec.hand + ec.arena_pool, &h, sizeof(int), cudaMemcpyHostToDevice, b.st), "stage hand");
+                    ckc(cudaStreamSynchronize(b.st), "stage return");
+                    if (v3.stage_refill_on && !throwing) {
+                        arena_refill_prompt_hot(m_.cards[(size_t) c], ec, m_.score,
+                                                v3.hits_dirty ? vc.prompt_hits_h : nullptr, v3.refill_weight,
+                                                to, from, p.cs ? p.cs : b.st, true,
+                                                p.ep_hgu, p.ep_hdn, p.slot_h, vc.pin_owner, vc.pin_ref);
+                    } else if (ec.arena_full) {
+                        arena_refill(c, to, from);
+                    }
+                } catch (...) {
+                    if (!throwing) throw;
+                }
+            }
+        }
+        v3.active_pass_cur = base_K;
+        v3.hits_dirty = false;
+        v3.hits_d2h_issued = false;
+    };
+    struct OuterBorrowScope {
+        decltype(release_outer_borrow)& fn;
+        int uncaught0 = std::uncaught_exceptions();
+        ~OuterBorrowScope() { fn(std::uncaught_exceptions() > uncaught0); }
+    } outer_scope{release_outer_borrow};
+
+    const bool can_dyn_pass = v3.dyn_pass_on && staging && pf_[0]->stage_borrow && pf_c_ == 2048 &&
+                              chunk_cap == pf_c_ && base_K <= 2 && std::getenv("FNX_PF_PASS") == nullptr;
+    auto choose_pass_k = [&](size_t rem_tokens) -> int {
+        if (!can_dyn_pass || rem_tokens <= 4096) return base_K;
+        if (v3.borrow_active) {
+            const int want = rem_tokens <= 8192 ? 4 : (rem_tokens <= 12288 ? 6 : 8);
+            return std::max(base_K, std::min(want, v3.active_pass_cur));
+        }
+        const bool auto_stage_cap = pf_stage_auto();
+        const bool have_score = m_.score.size() == (size_t) NL * NEXP;
+        PfDynBorrowPlan plans[NCARD] = {};
+        std::vector<int> owners[NCARD];
+        std::vector<unsigned char> refs[NCARD];
+        for (int c = 0; c < NCARD; ++c) {
+            CardBuf& b = *cb_[(size_t) c];
+            const CardW& w = m_.cards[(size_t) c];
+            const ExpertCache& ec = w.ec;
+            Pf& p = *pf_[(size_t) c];
+            ckc(cudaSetDevice(b.dev), "dyn plan dev");
+            ckc(cudaMemcpyAsync(p.slot_h, ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "dyn slots");
+            if (have_score && ec.n_slots > 0) {
+                owners[c].resize((size_t) ec.n_slots);
+                refs[c].resize((size_t) ec.n_slots);
+                ckc(cudaMemcpyAsync(owners[c].data(), ec.owner, owners[c].size() * sizeof(int), cudaMemcpyDeviceToHost, b.st), "dyn owner");
+                ckc(cudaMemcpyAsync(refs[c].data(), ec.ref, refs[c].size(), cudaMemcpyDeviceToHost, b.st), "dyn ref");
+            }
+            ckc(cudaStreamSynchronize(b.st), "dyn plan sync");
+        }
+        auto plan_for_max = [&](int max_p) -> int {
+            int agreed = max_p;
+            for (int c = 0; c < NCARD; ++c) {
+                const CardW& w = m_.cards[(size_t) c];
+                const ExpertCache& ec = w.ec;
+                Pf& p = *pf_[(size_t) c];
+                size_t layer_eb[NL] = {};
+                for (int l = 0; l < NL; ++l) layer_eb[l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
+                const int l_end = p.stage_trim_last ? NL - 1 : NL;
+                const int kv_from = arena_slots_for(c, arena_w_);
+                const int fut_from = std::max(kv_from, v3.future_kv_lent[c]);
+                const size_t per_extra = pf_extra_pass_chunk_bytes(pf_c_, D, N, HC, MAXT, p.hcs, p.hf16);
+                const size_t auto_hi = (auto_stage_cap && p.stage_cap_bytes < (1024ull << 20)) ? (1024ull << 20) : 0;
+                plans[c] = pf_plan_dyn_pass_borrow(
+                    rem_tokens, v3.cards[c].base_pass, max_p, pf_c_, pass_rows_, max_p > v3.cards[c].base_pass,
+                    l_end, NEXP, p.slot_h, ec.pool_of, layer_eb, ec.arena_pool,
+                    ec.s0[ec.arena_pool], ec.n[ec.arena_pool], ec.slot_bytes[ec.arena_pool],
+                    kv_from, fut_from, per_extra, p.stage_cap_bytes, auto_hi, EXPERT_WINDOW_SLOTS,
+                    owners[c].empty() ? nullptr : owners[c].data(),
+                    refs[c].empty() ? nullptr : refs[c].data(),
+                    have_score ? m_.score.data() : nullptr);
+                agreed = std::min(agreed, plans[c].pass_cur);
+            }
+            return std::max(base_K, agreed);
+        };
+        int agreed = plan_for_max(PF_PASS);
+        bool mismatch = false;
+        for (int c = 0; c < NCARD; ++c) mismatch = mismatch || (plans[c].pass_cur != agreed);
+        if (mismatch) agreed = plan_for_max(agreed);
+        for (int c = 0; c < NCARD; ++c)
+            if (plans[c].pass_cur != agreed) return base_K;
+        if (agreed > base_K) {
+            for (int c = 0; c < NCARD; ++c) v3.preplanned_dyn[c] = plans[c];
+            v3.has_preplanned_dyn = true;
+        }
+        return agreed;
+    };
+
     // A separate tail would stage every layer's cold experts a second time.
     const bool lone_tail = pf_[0]->hcs && !staging;
     const int lone_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);   // fewer whole chunks than this: the tail stays with them (one pass, the chunks hide each other's sums)
-    auto chunks_of = [&](size_t i0, int half) {
+    auto chunks_of = [&](size_t i0, int half, int k_lim) {
         std::vector<PfChunk> ch;
-        for (size_t i = i0; i < nt && (int) ch.size() < K; i += chunk_cap) {
+        for (size_t i = i0; i < nt && (int) ch.size() < k_lim; i += chunk_cap) {
             const size_t e = std::min(nt, i + chunk_cap);
             if (lone_tail && (int) ch.size() >= lone_min && e - i != (size_t) chunk_cap) break;
-            ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
+            const int s = half * PF_PASS + (int) ch.size();
+            ensure_host_set(s);
+            ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, s});
         }
         return ch;
     };
@@ -1846,13 +2172,20 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             i += c.tokens.size();
         }
     };
-    std::vector<PfChunk> ch = chunks_of(0, 0);
+    std::vector<PfChunk> ch = chunks_of(0, 0, choose_pass_k(nt));
     embed(0, ch);
     for (size_t i = 0, k = 0; i < nt; ++k) {
         size_t cov = 0;
         for (const PfChunk& c : ch) cov += c.tokens.size();
-        std::vector<PfChunk> next = chunks_of(i + cov, (int) ((k + 1) & 1));
+        const size_t next_rem = nt - (i + cov);
+        const int next_k = next_rem > 0
+            ? (can_dyn_pass ? (next_rem <= 4096 ? base_K : std::min((int) ch.size(), next_rem <= 8192 ? 4 : (next_rem <= 12288 ? 6 : 8)))
+                            : base_K)
+            : base_K;
+        std::vector<PfChunk> next = next_rem > 0 ? chunks_of(i + cov, (int) ((k + 1) & 1), next_k) : std::vector<PfChunk>{};
+        v3.keep_borrow_next = !next.empty() && pass_rows_ == 0 && (int) next.size() <= (int) ch.size();
         prefill_pass(ch, staging, [&] { embed(i + cov, next); });
+        if (pass_rows_ > 0 && v3.borrow_active) release_outer_borrow(false);
         size_t e = i;
         for (const PfChunk& c : ch) {
             e += c.tokens.size();
@@ -1861,6 +2194,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         i += cov;
         ch = std::move(next);
     }
+    release_outer_borrow(false);
 }
 
 #if FNX_DF2
@@ -1895,7 +2229,54 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     int rows = 0;
     std::vector<int> pos0((size_t) nk);
     for (int j = 0; j < nk; ++j) pos0[(size_t) j] = pos_ + rows, rows += (int) chunks[(size_t) j].tokens.size();
+    PfV3EngineCtx& v3 = *pf_v3_get_ctx(this);
     if (pos_ + rows > max_ctx_) throw Refused("prefill: context full");
+    if (v3.borrow_active) {
+        const int need_pg = (pos_ + rows) / KVP_POS + 1;
+        const int had_pg = (int) lanes_[(size_t) cur_].pages.size();
+        if (need_pg - had_pg > (int) free_pages_.size()) {
+            // Release active cross-pass borrow before ensure_pages calls arena_set to expand K/V pages.
+            for (int c = 0; c < NCARD; ++c) {
+                Pf& p = *pf_[(size_t) c];
+                CardBuf& b = *cb_[(size_t) c];
+                ExpertCache& ec = m_.cards[(size_t) c].ec;
+                PfV3Card& vc = v3.cards[c];
+                ckc(cudaSetDevice(b.dev), "pre-kv stage return dev");
+                if (p.cs) ckc(cudaStreamSynchronize(p.cs), "pre-kv cs sync");
+                ckc(cudaStreamSynchronize(b.st), "pre-kv st sync");
+                p.stage[0] = p.stage[1] = nullptr;
+                p.stage_bytes = 0;
+                for (int k = vc.base_pass; k < PF_PASS; ++k) {
+                    p.Rk[k] = p.bofk[k] = p.injfk[k] = p.boak[k] = p.injak[k] = p.mixedk[k] = nullptr;
+                    p.ctlk[k] = nullptr;
+                    p.mixhk[k] = nullptr;
+                }
+                p.pass = vc.base_pass;
+                vc.xpass_prefetched_l0 = false;
+                vc.refill_dispatched = false;
+                vc.tables_built = false;
+                if (p.borrow_to > p.borrow_from) {
+                    const int from = p.borrow_from, to = p.borrow_to;
+                    p.borrow_from = p.borrow_to = 0;
+                    arena_slots(ec, to, from, b.st);
+                    const int h = ec.s0[ec.arena_pool] + from;
+                    ckc(cudaMemcpyAsync(ec.hand + ec.arena_pool, &h, sizeof(int), cudaMemcpyHostToDevice, b.st), "stage hand");
+                    ckc(cudaStreamSynchronize(b.st), "stage return");
+                    if (v3.stage_refill_on) {
+                        arena_refill_prompt_hot(m_.cards[(size_t) c], ec, m_.score,
+                                                v3.hits_dirty ? vc.prompt_hits_h : nullptr, v3.refill_weight,
+                                                to, from, p.cs ? p.cs : b.st, true,
+                                                p.ep_hgu, p.ep_hdn, p.slot_h, vc.pin_owner, vc.pin_ref);
+                    } else if (ec.arena_full) {
+                        arena_refill(c, to, from);
+                    }
+                }
+            }
+            v3.borrow_active = false;
+            v3.hits_dirty = false;
+            v3.hits_d2h_issued = false;
+        }
+    }
     ensure_pages(pos_ + rows);
     // The prompt borrows snap_block. During decode, a rollback may have
     // made one of those rows live; move it into a free row outside the
@@ -1906,13 +2287,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         const auto borrowed = [&](float* ptr) {
             return (uintptr_t) ptr - (uintptr_t) b.snap_block < b.snap_block_bytes;
         };
+        int n_rec = 0;
+        for (int lr = 0; lr < NL; ++lr) n_rec += is_attn(lr) ? 0 : 1;
         bool moved = false;
         for (size_t l = 0; l < b.lanes.size(); ++l) {
             LaneDev& lane = b.lanes[l];
             if (!borrowed(lane.state_base)) continue;
             const auto dst = std::find_if(b.snap_bases.begin(), b.snap_bases.end(), [&](float* ptr) { return !borrowed(ptr); });
             if (dst == b.snap_bases.end()) throw std::runtime_error("prefill: no free GDN state row");
-            const size_t bytes = b.snap_block_bytes / (MAXT - 1);
+            const size_t bytes = b.state_layer_floats * (size_t) n_rec * sizeof(float);
             ckc(cudaMemcpyAsync(*dst, lane.state_base, bytes, cudaMemcpyDeviceToDevice, b.st), "relocate GDN state");
             std::swap(lane.state_base, *dst);
             ckc(cudaMemcpyAsync(lane.state_ref, &lane.state_base, sizeof(float*), cudaMemcpyHostToDevice, b.st), "GDN live pointer");
@@ -1974,7 +2357,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
     static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
-    if ((int) chunks.size() < hcs_min) hs = false;
+    const int eff_hcs_min = v3.hcs_force == 2 ? std::min(hcs_min, 2) : hcs_min;
+    if (v3.hcs_force == 0 || (int) chunks.size() < eff_hcs_min) hs = false;
     for (const PfChunk& ck : chunks)
         if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
     auto use = [&](int j) {
@@ -1990,14 +2374,54 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     if (staging && pf_[0]->short_stage && rows < pf_[0]->stage_rows) staging = false;
     struct StageBorrowGuard {
         Engine& eng;
+        PfV3EngineCtx& v3;
         bool active = false;
-        void release(bool throwing) {
-            if (!active) return;
-            active = false;
+        bool keep_alive = false;
+        void dispatch_tail_refill() {
+            if (!active || keep_alive || !v3.stage_refill_on) return;
             for (int c = 0; c < NCARD; ++c) {
                 Pf& p = *eng.pf_[(size_t) c];
                 CardBuf& b = *eng.cb_[(size_t) c];
                 ExpertCache& ec = eng.m_.cards[(size_t) c].ec;
+                PfV3Card& vc = v3.cards[c];
+                const int lo = std::max(p.borrow_from, vc.stage_slot_from), hi = p.borrow_to;
+                if (!p.cs || hi <= lo) continue;
+                ckc(cudaSetDevice(b.dev), "tail refill dev");
+                if (v3.hits_d2h_issued && vc.ev_hits) ckc(cudaEventSynchronize(vc.ev_hits), "tail refill hits sync");
+                p.stage[0] = p.stage[1] = nullptr;
+                p.stage_bytes = 0;
+                vc.tables_built = false;
+                ckc(cudaStreamWaitEvent(p.cs, p.ev_done[0], 0), "tail refill wait 0");
+                ckc(cudaStreamWaitEvent(p.cs, p.ev_done[1], 0), "tail refill wait 1");
+                arena_slots(ec, hi, lo, p.cs);
+                if (lo == p.borrow_from) {
+                    const int h = ec.s0[ec.arena_pool] + lo;
+                    ckc(cudaMemcpyAsync(ec.hand + ec.arena_pool, &h, sizeof(int), cudaMemcpyHostToDevice, p.cs), "tail stage hand");
+                }
+                arena_refill_prompt_hot(eng.m_.cards[(size_t) c], ec, eng.m_.score,
+                                        v3.hits_dirty ? vc.prompt_hits_h : nullptr, v3.refill_weight,
+                                        hi, lo, p.cs, false,
+                                        p.ep_hgu, p.ep_hdn, p.slot_h, vc.pin_owner, vc.pin_ref);
+                p.borrow_to = lo;
+                if (p.borrow_to <= p.borrow_from) p.borrow_from = p.borrow_to = 0;
+                vc.refill_dispatched = true;
+            }
+        }
+        void release(bool throwing) {
+            if (!active) return;
+            if (!throwing && keep_alive) {
+                active = false;
+                return;
+            }
+            active = false;
+            keep_alive = false;
+            v3.borrow_active = false;
+            v3.has_preplanned_dyn = false;
+            for (int c = 0; c < NCARD; ++c) {
+                Pf& p = *eng.pf_[(size_t) c];
+                CardBuf& b = *eng.cb_[(size_t) c];
+                ExpertCache& ec = eng.m_.cards[(size_t) c].ec;
+                PfV3Card& vc = v3.cards[c];
                 const cudaError_t e0 = cudaSetDevice(b.dev);
                 if (!throwing) ckc(e0, "stage return device");
                 if (p.cs) {
@@ -2008,6 +2432,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!throwing) ckc(eb_s, "stage return st sync");
                 p.stage[0] = p.stage[1] = nullptr;
                 p.stage_bytes = 0;
+                for (int k = vc.base_pass; k < PF_PASS; ++k) {
+                    p.Rk[k] = p.bofk[k] = p.injfk[k] = p.boak[k] = p.injak[k] = p.mixedk[k] = nullptr;
+                    p.ctlk[k] = nullptr;
+                    p.mixhk[k] = nullptr;
+                }
+                p.pass = vc.base_pass;
+                p.R = p.Rk[0], p.bo_f = p.bofk[0], p.inj_f = p.injfk[0], p.ctl = p.ctlk[0], p.bo_a = p.boak[0], p.inj_a = p.injak[0];
+                if (p.hcs) p.mixed = p.mixedk[0];
+                vc.xpass_prefetched_l0 = false;
+                vc.refill_dispatched = false;
+                vc.tables_built = false;
                 if (p.borrow_to > p.borrow_from) {
                     const int from = p.borrow_from, to = p.borrow_to;
                     p.borrow_from = p.borrow_to = 0;
@@ -2016,70 +2451,25 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         const int h = ec.s0[ec.arena_pool] + from;
                         ckc(cudaMemcpyAsync(ec.hand + ec.arena_pool, &h, sizeof(int), cudaMemcpyHostToDevice, b.st), "stage hand");
                         ckc(cudaStreamSynchronize(b.st), "stage return");
-                        if (ec.arena_full) eng.arena_refill(c, to, from);
+                        if (v3.stage_refill_on && !throwing) {
+                            arena_refill_prompt_hot(eng.m_.cards[(size_t) c], ec, eng.m_.score,
+                                                    v3.hits_dirty ? vc.prompt_hits_h : nullptr, v3.refill_weight,
+                                                    to, from, p.cs ? p.cs : b.st, true,
+                                                    p.ep_hgu, p.ep_hdn, p.slot_h, vc.pin_owner, vc.pin_ref);
+                        } else if (ec.arena_full) {
+                            eng.arena_refill(c, to, from);
+                        }
                     } catch (...) {
                         if (!throwing) throw;
                     }
                 }
             }
+            v3.active_pass_cur = v3.cards[0].base_pass;
+            v3.hits_dirty = false;
+            v3.hits_d2h_issued = false;
         }
         ~StageBorrowGuard() { release(true); }
-    } borrow_guard{*this};
-    if (staging) {
-        each([&](int, CardBuf& b, const CardW& w, Pf& p) {
-            ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
-            ckc(cudaStreamSynchronize(b.st), "slots");
-        });
-        if (pf_[0]->stage_borrow) {
-            PfStageBorrowPlan plans[NCARD] = {};
-            bool any_stage = false;
-            const bool auto_stage_cap = pf_stage_auto();
-            for (int c = 0; c < NCARD; ++c) {
-                const CardW& w = m_.cards[(size_t) c];
-                const ExpertCache& ec = w.ec;
-                Pf& p = *pf_[(size_t) c];
-                size_t layer_eb[NL] = {};
-                for (int l = 0; l < NL; ++l) layer_eb[l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
-                const int l_end = p.stage_trim_last ? NL - 1 : NL;
-                const int from = arena_slots_for(c, arena_w_);
-                const size_t auto_hi_cap = (auto_stage_cap && p.stage_cap_bytes < (1024ull << 20)) ? (1024ull << 20) : 0;
-                plans[c] = pf_plan_stage_borrow(l_end, NEXP, p.slot_h, ec.pool_of, layer_eb, ec.arena_pool,
-                                                ec.s0[ec.arena_pool], ec.n[ec.arena_pool], ec.slot_bytes[ec.arena_pool],
-                                                from, p.stage_cap_bytes, auto_hi_cap);
-                if (plans[c].to > plans[c].from && plans[c].stage_bytes > 0) any_stage = true;
-            }
-            if (!any_stage) {
-                staging = false;
-            } else {
-                borrow_guard.active = true;
-                for (int c = 0; c < NCARD; ++c) {
-                    const PfStageBorrowPlan& pl = plans[c];
-                    if (pl.to <= pl.from || !pl.stage_bytes) continue;
-                    CardBuf& b = *cb_[(size_t) c];
-                    ExpertCache& ec = m_.cards[(size_t) c].ec;
-                    Pf& p = *pf_[(size_t) c];
-                    const int qp = ec.arena_pool;
-                    const size_t sb = ec.slot_bytes[qp];
-                    if (!ec.pool[qp] || pl.from < 0 || pl.to > ec.n[qp] || (size_t) (pl.to - pl.from) * sb < 2 * pl.stage_bytes)
-                        throw std::runtime_error("prefill: arena stage borrow range is not contiguous or out of bounds");
-                    ckc(cudaSetDevice(b.dev), "set");
-                    ckc(cudaDeviceSynchronize(), "stage borrow idle");
-                    arena_slots(ec, pl.from, pl.to, b.st);
-                    ckc(cudaStreamSynchronize(b.st), "stage borrow");
-                    pf_invalidate_borrowed_slots(p.slot_h, NL * NEXP, ec.s0[qp] + pl.from, ec.s0[qp] + pl.to);
-                    char* base = ec.pool[qp] + (size_t) pl.from * sb;
-                    p.stage[0] = base;
-                    p.stage[1] = base + pl.stage_bytes;
-                    p.stage_bytes = pl.stage_bytes;
-                    p.borrow_from = pl.from;
-                    p.borrow_to = pl.to;
-                }
-            }
-        }
-    }
-    const long long filter_unhit_sw = !FNX_Q4_35B ? env_int("FNX_PF_FILTER_UNHIT", 0) : 0;
-    if (filter_unhit_sw != 0 && filter_unhit_sw != 1)
-        throw std::runtime_error("FNX_PF_FILTER_UNHIT: want 0 or 1, got " + std::to_string(filter_unhit_sw));
+    } borrow_guard{*this, v3};
     int pf_cpu_cold_k = 0;
     size_t cpu_pairs[NCARD] = {}, cpu_jobs[NCARD] = {};
 #if !FNX_HIP && FNX_CPU_COLD_BUILD && !FNX_Q4_35B && !FNX_27B
@@ -2103,13 +2493,160 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
 #endif
+    if (v3.borrow_active) {
+        borrow_guard.active = true;
+        borrow_guard.keep_alive = v3.keep_borrow_next;
+        bool has_stage = false;
+        for (int c = 0; c < NCARD; ++c) has_stage = has_stage || pf_[(size_t) c]->stage_bytes > 0;
+        if (!has_stage && pf_cpu_cold_k == 0) staging = false;
+    } else if (staging) {
+        if (!v3.has_preplanned_dyn) {
+            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                ckc(cudaMemcpyAsync(p.slot_h, w.ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
+                ckc(cudaStreamSynchronize(b.st), "slots");
+            });
+        }
+        if (pf_[0]->stage_borrow) {
+            PfDynBorrowPlan plans[NCARD] = {};
+            bool any_borrow = false, any_stage = false, skip_micro = true;
+            const bool auto_stage_cap = pf_stage_auto();
+            for (int c = 0; c < NCARD; ++c) {
+                const CardW& w = m_.cards[(size_t) c];
+                const ExpertCache& ec = w.ec;
+                Pf& p = *pf_[(size_t) c];
+                PfV3Card& vc = v3.cards[c];
+                size_t layer_eb[NL] = {};
+                for (int l = 0; l < NL; ++l) layer_eb[l] = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
+                const int l_end = p.stage_trim_last ? NL - 1 : NL;
+                const int from = arena_slots_for(c, arena_w_);
+                const int extra_chunks = std::max(0, nk - vc.base_pass);
+                int total_cold = 0;
+                size_t max_layer_cold = 0;
+                for (int l = 0; l < l_end; ++l) {
+                    int lc = 0;
+                    for (int e = 0; e < NEXP; ++e) lc += p.slot_h[(size_t) l * NEXP + e] < 0 ? 1 : 0;
+                    total_cold += lc;
+                    max_layer_cold = std::max(max_layer_cold, (size_t) lc * layer_eb[l]);
+                }
+                if (extra_chunks > 0 || !pf_skip_micro_stage_borrow(v3.q8_kv_guard_on, ec.arena_full, total_cold, max_layer_cold, rows))
+                    skip_micro = false;
+                if (v3.has_preplanned_dyn && extra_chunks > 0) {
+                    plans[c] = v3.preplanned_dyn[c];
+                } else {
+                    const size_t auto_hi_cap = (auto_stage_cap && p.stage_cap_bytes < (1024ull << 20)) ? (1024ull << 20) : 0;
+                    const PfStageBorrowPlan sp = pf_plan_stage_borrow(l_end, NEXP, p.slot_h, ec.pool_of, layer_eb, ec.arena_pool,
+                                                                      ec.s0[ec.arena_pool], ec.n[ec.arena_pool], ec.slot_bytes[ec.arena_pool],
+                                                                      from, p.stage_cap_bytes, auto_hi_cap);
+                    plans[c] = {vc.base_pass, sp.from, sp.from, sp.to, 0, sp.stage_bytes, sp.max_cold_bytes};
+                }
+                if (plans[c].to > plans[c].from) any_borrow = true;
+                if (plans[c].stage_bytes > 0) any_stage = true;
+            }
+            v3.has_preplanned_dyn = false;
+            if (skip_micro || !any_borrow) {
+                if (pf_cpu_cold_k == 0) staging = false;
+            } else {
+                v3.borrow_active = true;
+                v3.active_pass_cur = nk;
+                borrow_guard.active = true;
+                borrow_guard.keep_alive = v3.keep_borrow_next;
+                const bool cold_evict = v3.stage_refill_on && m_.score.size() == (size_t) NL * NEXP;
+                for (int c = 0; c < NCARD; ++c) {
+                    const PfDynBorrowPlan& pl = plans[c];
+                    if (pl.to <= pl.from) continue;
+                    CardBuf& b = *cb_[(size_t) c];
+                    ExpertCache& ec = m_.cards[(size_t) c].ec;
+                    Pf& p = *pf_[(size_t) c];
+                    PfV3Card& vc = v3.cards[c];
+                    const int qp = ec.arena_pool;
+                    const size_t sb = ec.slot_bytes[qp];
+                    const int extra_chunks = std::max(0, nk - vc.base_pass);
+                    const size_t per_extra = pf_extra_pass_chunk_bytes(pf_c_, D, N, HC, MAXT, p.hcs, p.hf16);
+                    const size_t need_chunk_bytes = pf_align256((size_t) extra_chunks * per_extra);
+                    const size_t got_chunk_bytes = (size_t) (pl.stage_from - pl.from) * sb;
+                    const size_t got_stage_bytes = (size_t) (pl.to - pl.stage_from) * sb;
+                    if (!ec.pool[qp] || pl.from < 0 || pl.stage_from < pl.from || pl.to < pl.stage_from || pl.to > ec.n[qp] ||
+                        got_chunk_bytes < need_chunk_bytes || got_stage_bytes < 2 * pl.stage_bytes)
+                        throw std::runtime_error("prefill: arena stage/chunk borrow range is not contiguous or out of bounds");
+                    ckc(cudaSetDevice(b.dev), "set");
+                    ckc(cudaDeviceSynchronize(), "stage borrow idle");
+                    if (cold_evict) {
+                        arena_slots_cold(ec, pl.from, pl.to, m_.score.data(), NL * NEXP, p.slot_h, b.st);
+                    } else {
+                        arena_slots(ec, pl.from, pl.to, b.st);
+                        ckc(cudaStreamSynchronize(b.st), "stage borrow");
+                        pf_invalidate_borrowed_slots(p.slot_h, NL * NEXP, ec.s0[qp] + pl.from, ec.s0[qp] + pl.to);
+                    }
+                    if (extra_chunks > 0) {
+                        Arena ca{ec.pool[qp] + (size_t) pl.from * sb, got_chunk_bytes};
+                        for (int k = vc.base_pass; k < nk; ++k) {
+                            p.Rk[k] = ca.take<float>((size_t) pf_c_ * D);
+                            p.bofk[k] = ca.take<float>((size_t) pf_c_ * N);
+                            p.injfk[k] = ca.take<float>((size_t) pf_c_ * HC);
+                            p.ctlk[k] = ca.take<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
+                            p.boak[k] = ca.take<float>((size_t) pf_c_ * N);
+                            p.injak[k] = ca.take<float>((size_t) pf_c_ * HC);
+                            if (p.hcs) {
+                                p.mixedk[k] = ca.take<float>((size_t) pf_c_ * N);
+                                if (p.hf16) p.mixhk[k] = ca.take<__half>((size_t) pf_c_ * N);
+                            }
+                        }
+                        p.pass = nk;
+                    }
+                    if (pl.stage_bytes > 0) {
+                        char* sbase = ec.pool[qp] + (size_t) pl.stage_from * sb;
+                        p.stage[0] = sbase;
+                        p.stage[1] = sbase + pl.stage_bytes;
+                        p.stage_bytes = pl.stage_bytes;
+                    } else {
+                        p.stage[0] = p.stage[1] = nullptr;
+                        p.stage_bytes = 0;
+                    }
+                    vc.chunk_borrow_from = pl.from;
+                    vc.stage_slot_from = pl.stage_from;
+                    vc.tables_built = false;
+                    p.borrow_from = pl.from;
+                    p.borrow_to = pl.to;
+                    if (v3.stage_refill_on) {
+                        pf_v3_ensure_card_buffers(vc, b.dev, ec.n_slots);
+                        ckc(cudaMemsetAsync(vc.prompt_hits_d, 0, (size_t) NL * NEXP * sizeof(int), b.st), "zero prompt hits");
+                    }
+                }
+                if (v3.stage_refill_on) {
+                    v3.hits_dirty = true;
+                    v3.hits_d2h_issued = false;
+                }
+                if (!any_stage && pf_cpu_cold_k == 0) staging = false;
+            }
+        }
+    }
+    const long long filter_unhit_sw = !FNX_Q4_35B ? env_int("FNX_PF_FILTER_UNHIT", 0) : 0;
+    if (filter_unhit_sw != 0 && filter_unhit_sw != 1)
+        throw std::runtime_error("FNX_PF_FILTER_UNHIT: want 0 or 1, got " + std::to_string(filter_unhit_sw));
     PfLayerStageTrack<NEXP> od_layer_track[NCARD];
-    const bool on_demand = staging && (filter_unhit_sw != 0 || pf_cpu_cold_k > 0 || (pf_[0]->short_stage && rows < 1024));
+    const bool short_od = pf_[0]->short_stage && rows < 1024;
+    const bool lookahead_on = staging && v3.lookahead_filter_on && pf_cpu_cold_k == 0 && !short_od && pf_[0]->stage_bytes > 0;
+    const bool on_demand = staging && !lookahead_on && (filter_unhit_sw != 0 || pf_cpu_cold_k > 0 || short_od);
     if (staging)
-        each([&](int, CardBuf& b, const CardW& w, Pf& p) {
-            const ExpertCache& ec = w.ec;
+        each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+            PfV3Card& vc = v3.cards[c];
             p.staged = p.in_place = 0;
             p.od_buf = 0;
+            if (vc.tables_built && !on_demand) {
+                if (!lookahead_on) {
+                    const int l_end = p.stage_trim_last ? NL - 1 : NL;
+                    for (int l = 0; l < l_end; ++l) {
+                        const size_t eb = w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride;
+                        int n_ram = 0;
+                        for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 ? 1 : 0;
+                        const int fit = eb ? std::min(n_ram, (int) (p.stage_bytes / eb)) : 0;
+                        p.staged += (size_t) fit * eb;
+                        p.in_place += (size_t) (n_ram - fit) * eb;
+                    }
+                }
+                return;
+            }
+            const ExpertCache& ec = w.ec;
             const int l_end = p.stage_trim_last ? NL - 1 : NL;
             for (int l = l_end; l < NL; ++l) {
                 p.copies[l].clear();
@@ -2143,6 +2680,35 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             p.ep_hgu[i] = at, p.ep_hdn[i] = at + ec.dn_off[q];
                         } else {
                             p.ep_hgu[i] = w.ec_host_gu[i], p.ep_hdn[i] = w.ec_host_dn[i];
+                        }
+                    }
+                    continue;
+                }
+                if (lookahead_on) {
+                    const size_t base = (size_t) l * NEXP;
+                    const int max_fit = (gs + ds) ? (int) (p.stage_bytes / (gs + ds)) : 0;
+                    const double* score_l = m_.score.size() == (size_t) NL * NEXP ? m_.score.data() + base : nullptr;
+                    const PfLookaheadSplit ls = pf_plan_lookahead_split(NEXP, p.slot_h + base, score_l, max_fit,
+                                                                        v3.lookahead_pct, vc.la_pre_mask[l]);
+                    vc.la_max_fit[l] = max_fit;
+                    vc.la_n_pre[l] = ls.n_pre;
+                    char* gu_at = p.stage[l & 1];
+                    char* dn_at = gu_at ? gu_at + (size_t) max_fit * gs : nullptr;
+                    int k = 0;
+                    for (int e = 0; e < NEXP; ++e) {
+                        const size_t i = base + (size_t) e;
+                        const int s = p.slot_h[i];
+                        if (s >= 0) {
+                            const int q = ec.pool_of[l];
+                            const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
+                            p.ep_hgu[i] = at, p.ep_hdn[i] = at + ec.dn_off[q];
+                        } else {
+                            p.ep_hgu[i] = w.ec_host_gu[i], p.ep_hdn[i] = w.ec_host_dn[i];
+                            if (vc.la_pre_mask[l][e]) {
+                                pf_add_sliced_copy(cp, w.ec_host_gu[i], gu_at + (size_t) k * gs, gs, p.stage_slice_bytes);
+                                pf_add_sliced_copy(cp, w.ec_host_dn[i], dn_at + (size_t) k * ds, ds, p.stage_slice_bytes);
+                                ++k;
+                            }
                         }
                     }
                     continue;
@@ -2188,6 +2754,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
             ckc(cudaMemcpyAsync(p.ep_gu, p.ep_hgu, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, b.st), "tables");
             ckc(cudaMemcpyAsync(p.ep_dn, p.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, b.st), "tables");
+            vc.tables_built = v3.borrow_active;
         });
     // layer l's experts into stage[l & 1] once the layer two before is done with it
     auto stage_in = [&](int l) {
@@ -2207,7 +2774,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
         });
     }
-    if (staging && !on_demand) stage_in(0);
+    if (staging && (!on_demand || lookahead_on)) {
+        if (v3.cards[0].xpass_prefetched_l0) {
+            for (int c = 0; c < NCARD; ++c) v3.cards[c].xpass_prefetched_l0 = false;
+        } else {
+            stage_in(0);
+        }
+    }
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
@@ -2322,10 +2895,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaMemcpyAsync(p.xh, p.mixhk[j], (size_t) C * N * sizeof(__half), cudaMemcpyDeviceToDevice, b.st), "mixh");
         } else k_f32_f16<<<grid_for((size_t) C * N), 256, 0, b.st>>>(p.mixed, (size_t) C * N, p.xh);
     };
+    auto xpass_prefetch_l0 = [&] {
+        each([&](int c, CardBuf&, const CardW&, Pf& p) {
+            ckc(cudaStreamWaitEvent(p.cs, p.ev_done[0], 0), "xpass wait 0");
+            ckc(cudaStreamWaitEvent(p.cs, p.ev_done[(NL - 1) & 1], 0), "xpass wait tail");
+            auto measure = p.timing.scope("stage_in", p.cs);
+            for (const Pf::Copy& cp : p.copies[0]) ckc(cudaMemcpyAsync(cp.dst, cp.src, cp.n, cudaMemcpyDefault, p.cs), "xpass copy l0");
+            ckc(cudaEventRecord(p.ev_ready[0], p.cs), "xpass l0 ready");
+            v3.cards[c].xpass_prefetched_l0 = true;
+        });
+    };
     for (int l = 0; l < NL; ++l) {
-        const bool stage_next = staging && !on_demand && (l + 1 < NL - 1);
+        const int stage_l_end = pf_[0]->stage_trim_last ? NL - 1 : NL;
+        const bool stage_next = staging && !on_demand && !lookahead_on && (l + 1 < stage_l_end);
         const bool stagger_next = stage_next && pf_[0]->stage_stagger;
         if (stage_next && !stagger_next) stage_in(l + 1);   // the last layer runs no experts
+        if (l == NL - 1 && pf_[0]->stage_trim_last && staging && !on_demand && v3.borrow_active && v3.keep_borrow_next && v3.xpass_prefetch_on)
+            xpass_prefetch_l0();
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
         // this read. Before this layer's reads fold the sum into R; in the split read (HCSPLIT) a card holds the sums of its own rows only and taps those
@@ -2499,11 +3085,33 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
             // ---- FFN half
             bool any_cold = false;
-            if (on_demand)
+            if (on_demand || lookahead_on)
                 for (int c = 0; c < NCARD; ++c) any_cold = any_cold || pf_[(size_t) c]->layer_has_cold[l];
-            if (on_demand && any_cold) {
-                if (j == 0)
-                    for (int c = 0; c < NCARD; ++c) od_layer_track[c].reset();
+            if ((on_demand || lookahead_on) && any_cold) {
+                if (j == 0) {
+                    for (int c = 0; c < NCARD; ++c) {
+                        PfLayerStageTrack<NEXP>& trk = od_layer_track[c];
+                        trk.reset();
+                        if (lookahead_on) {
+                            Pf& p = *pf_[(size_t) c];
+                            const LayerW& Lw = m_.cards[(size_t) c].L[(size_t) l];
+                            PfV3Card& vc = v3.cards[c];
+                            const size_t gs = Lw.gu_e_stride, ds = Lw.down_e_stride;
+                            char* gu_base = p.stage[l & 1];
+                            char* dn_base = gu_base ? gu_base + (size_t) vc.la_max_fit[l] * gs : nullptr;
+                            for (int e = 0; e < NEXP; ++e) {
+                                if (!vc.la_pre_mask[l][e]) continue;
+                                trk.staged[e] = true;
+                                trk.gu[e] = gu_base + (size_t) trk.k * gs;
+                                trk.dn[e] = dn_base + (size_t) trk.k * ds;
+                                ++trk.k;
+                            }
+                            p.staged += (size_t) trk.k * (gs + ds);
+                            trk.waited = true;
+                            trk.used = true;
+                        }
+                    }
+                }
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
@@ -2522,6 +3130,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                     ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                     k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                    if (v3.borrow_active && v3.stage_refill_on && v3.cards[c].prompt_hits_d) {
+                        PfV3Card& vc = v3.cards[c];
+                        k_pf_accum_hits<<<1, NEXP, 0, s>>>(p.cnt, vc.prompt_hits_d + (size_t) l * NEXP);
+                        if (l == NL - 2 && j == nk - 1 && !v3.keep_borrow_next) {
+                            ckc(cudaMemcpyAsync(vc.prompt_hits_h, vc.prompt_hits_d, (size_t) NL * NEXP * sizeof(int),
+                                                cudaMemcpyDeviceToHost, s), "hits d2h");
+                            ckc(cudaEventRecord(vc.ev_hits, s), "hits ev");
+                            if (c == NCARD - 1) v3.hits_d2h_issued = true;
+                        }
+                    }
                     if (p.layer_has_cold[l]) {
                         ckc(cudaMemcpyAsync(p.cnt_h, p.cnt, NEXP * sizeof(int), cudaMemcpyDeviceToHost, s), "cnt d2h");
 #if !FNX_HIP && FNX_CPU_COLD_BUILD && !FNX_Q4_35B && !FNX_27B
@@ -2615,7 +3233,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         const int max_fit = (gs + ds) ? (int) (p.stage_bytes / (gs + ds)) : 0;
                         const int avail_fit = std::max(0, max_fit - trk.k);
                         const int take_new = std::min(n_new_cold, avail_fit);
-                        std::vector<Pf::Copy>& cp = p.copies[l];
+                        std::vector<Pf::Copy> tail_cp;
+                        std::vector<Pf::Copy>& cp = lookahead_on ? tail_cp : p.copies[l];
                         cp.clear();
                         if (take_new > 0) {
                             const bool ranked = n_new_cold > take_new && m_.score.size() == (size_t) NL * NEXP;
@@ -2703,7 +3322,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                         }
                     }
-                    if (j == nk - 1 && trk.used) ckc(cudaEventRecord(p.ev_done[stage_buf], s), "od stage done");
+                    if (j == nk - 1 && (trk.used || lookahead_on)) ckc(cudaEventRecord(p.ev_done[stage_buf], s), "od stage done");
                     ckc(cudaGetLastError(), "ffn");
                 });
             } else {
@@ -2714,7 +3333,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     DW gu_e = L.gu_e, down_e = L.down_e;
                     if (staging) {
                         gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                        if (!on_demand && j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                        if (!on_demand && !lookahead_on && j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                     }
                     if (sf) swap_join(b, p, j);
                     else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L, 1, eps, p.mixed, p.inj_f, C, s, nullptr, hc_peer(c, l));
@@ -2738,6 +3357,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                     ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                     k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                    if (v3.borrow_active && v3.stage_refill_on && v3.cards[c].prompt_hits_d) {
+                        PfV3Card& vc = v3.cards[c];
+                        k_pf_accum_hits<<<1, NEXP, 0, s>>>(p.cnt, vc.prompt_hits_d + (size_t) l * NEXP);
+                        if (l == NL - 2 && j == nk - 1 && !v3.keep_borrow_next) {
+                            ckc(cudaMemcpyAsync(vc.prompt_hits_h, vc.prompt_hits_d, (size_t) NL * NEXP * sizeof(int),
+                                                cudaMemcpyDeviceToHost, s), "hits d2h");
+                            ckc(cudaEventRecord(vc.ev_hits, s), "hits ev");
+                            if (c == NCARD - 1) v3.hits_d2h_issued = true;
+                        }
+                    }
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
@@ -2750,7 +3379,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         swiglu_h16(p.gu, ffs, P, p.h16, s);
                         moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                     }
-                    if (staging && !on_demand && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
+                    if (staging && (!on_demand || lookahead_on) && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                     // the shared expert: rows P + t of part
                     pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                     k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
@@ -2794,7 +3423,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
         }
+        if (lookahead_on && (l + 1 < stage_l_end)) stage_in(l + 1);
     }
+    if (!pf_[0]->stage_trim_last && staging && !on_demand && v3.borrow_active && v3.keep_borrow_next && v3.xpass_prefetch_on)
+        xpass_prefetch_l0();
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
     if (mtp_ && !draft8)
         for (int j = 0; j < nk; ++j) {
@@ -2808,7 +3440,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (int j = 0; j < nk; ++j)
             each([&](int, CardBuf& b, const CardW&, Pf& p) { ckc(cudaStreamWaitEvent(b.st, p.ev_rg[j], 0), "R swap"); });
     const auto t_enq = std::chrono::steady_clock::now();
+    size_t stage_capacity[NCARD] = {};
+    for (int c = 0; c < NCARD; ++c) stage_capacity[c] = pf_[c]->stage_bytes;
     between();
+    borrow_guard.dispatch_tail_refill();
     unsigned err = 0;
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -2826,11 +3461,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         err |= e;
     });
     if (err) throw std::runtime_error("prefill: ring error " + std::to_string(err));
-    size_t stage_capacity[NCARD] = {};
-    for (int c = 0; c < NCARD; ++c) stage_capacity[c] = pf_[c]->stage_bytes;
-    borrow_guard.release(false);
+    if (!(mtp_ && draft8)) borrow_guard.release(false);
     const auto t_main = std::chrono::steady_clock::now();
-    if (mtp_ && draft8)
+    if (mtp_ && draft8) {
         for (int j = 0; j < nk; ++j) {
             use(j);
             const std::vector<int>& tokens = chunks[(size_t) j].tokens;
@@ -2843,6 +3476,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 draft_rows(src, T, next, pos0[(size_t) j] + r0);
             }
         }
+        borrow_guard.release(false);
+    }
     use(0);
     for (const PfChunk& c : chunks) history_.insert(history_.end(), c.tokens.begin(), c.tokens.end());
     pos_ += rows;

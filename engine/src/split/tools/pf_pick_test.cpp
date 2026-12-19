@@ -372,6 +372,187 @@ int main() {
         check(pct_16l > 92.5 && pct_16l < 94.5, "F-27: WDDM 16-lane ~93.8% residency");
     }
 
+    // 9. V3-01: snap_block trimming (FNX_Q4_35B=0 & 1) and Q2_0 2048x2 full-residency budget
+    {
+        // Active compiled model geometry sanity (exercised with both -DFNX_Q4_35B=0 and -DFNX_Q4_35B=1)
+        const auto compiled_geom = fnx::pf_default_borrow_geom(2048, FNX_Q4_35B != 0, 2, 65536);
+        check(compiled_geom.n == fnx::N && compiled_geom.d == fnx::D && compiled_geom.topk == fnx::TOPK,
+              "V3-01: compiled model.hpp geometry matches pf_default_borrow_geom");
+
+        std::vector<std::string> toks;
+        fnx::pf_tokenize_cmdline("\"C:\\path with spaces\\omnitp.exe\" --serve --batch 4 --spec 0 --lookup 0", toks);
+        check(toks.size() == 8 && toks[0] == "C:\\path with spaces\\omnitp.exe" && toks[1] == "--serve",
+              "V3-01: tokenize quoted command line");
+        const auto h_spec0 = fnx::pf_parse_cli_snap_hints(toks, nullptr);
+        check(h_spec0.serve_mode && h_spec0.lanes == 4 && h_spec0.spec == 0 && h_spec0.lookup == 0,
+              "V3-01: parse --serve --batch 4 --spec 0 --lookup 0");
+        const auto h_df2 = fnx::pf_parse_cli_snap_hints({"omnitp", "--serve", "--lookup", "0"}, "dflash2");
+        check(h_df2.serve_mode && h_df2.is_df2 && h_df2.lookup == 0, "V3-01: parse FNX_DRAFT=dflash2");
+
+        // Rollback row bounds across modes
+        check(fnx::pf_max_rollback_rows(1, 0, 0, false, true, 16) == 0, "V3-01: 1-lane --spec 0 -> 0 rollback rows");
+        check(fnx::pf_max_rollback_rows(4, 0, 0, false, true, 16) == 0, "V3-01: 4-lane --spec 0 -> 0 rollback rows");
+        check(fnx::pf_max_rollback_rows(1, 6, 0, false, true, 16) == 8, "V3-01: 1-lane MTP (--spec 6 --lookup 0) -> 8 rows");
+        check(fnx::pf_max_rollback_rows(1, -1, 0, true, true, 16) == 8, "V3-01: 1-lane DF2 (--lookup 0) -> 8 rows");
+        check(fnx::pf_max_rollback_rows(1, 6, 8, false, true, 16) == 9, "V3-01: 1-lane --lookup 8 keeps absorber row -> 9 rows");
+        check(fnx::pf_max_rollback_rows(1, 6, 15, false, true, 16) == 15, "V3-01: 1-lane --lookup 15 -> 15 rows");
+        check(fnx::pf_max_rollback_rows(2, 6, 0, true, true, 16) == 15, "V3-01: batch>1 speculative -> MAXT-1 (15) floor");
+        check(fnx::pf_max_rollback_rows(1, -1, -1, false, false, 16) == 15, "V3-01: raw driver without --spec -> MAXT-1 floor");
+
+        // Flash-Next TP2 (row = 54 MiB, full = 810 MiB) & Qwen4-35B TP2 (row = 30 MiB, full = 450 MiB) snap_block trim
+        const size_t fnx_row = 54 * MiB, fnx_full = 15 * fnx_row;
+        const auto g_fnx = fnx::pf_default_borrow_geom(2048, false, 2, 65536);
+        const size_t fnx_borrow = fnx::pf_prefill_borrow_bytes(g_fnx, fnx_full);
+        check(fnx_borrow >= 400 * MiB && fnx_borrow <= 490 * MiB, "V3-01: Flash-Next 2048-row prefill borrow ~475 MiB");
+        const size_t fnx_trim_spec0 = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, fnx_borrow, 0, true, true);
+        const size_t fnx_trim_mtp1 = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, fnx_borrow, 8, true, true);
+        const size_t fnx_trim_off = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, fnx_borrow, 0, false, true);
+        const size_t fnx_rb_only = fnx::pf_snap_trim_bytes(fnx_full, fnx_row, 0, 8, true, true);
+        check(fnx_full - fnx_trim_spec0 >= 330 * MiB, "V3-01: Flash-Next --spec 0 trims >= 330 MiB/card");
+        check(fnx_trim_mtp1 == fnx_trim_spec0 && fnx_full - fnx_rb_only == 378 * MiB,
+              "V3-01: 1-lane MTP/DF2 rollback floor is 432 MiB (378 MiB below 810 MiB)");
+        check(fnx_trim_off == fnx_full, "V3-01: FNX_SNAP_TRIM=0 keeps full 810 MiB");
+
+        const size_t q4_row = 30 * MiB, q4_full = 15 * q4_row;
+        const auto g_q4 = fnx::pf_default_borrow_geom(2048, true, 2, 65536);
+        const size_t q4_borrow = fnx::pf_prefill_borrow_bytes(g_q4, q4_full);
+        const size_t q4_trim_spec0 = fnx::pf_snap_trim_bytes(q4_full, q4_row, q4_borrow, 0, true, true);
+        check(q4_trim_spec0 < q4_full && q4_trim_spec0 >= 2 * q4_row, "V3-01: Qwen4 --spec 0 trims snap_block safely >= 2 rows");
+
+        // Resident Pf convergence to 2048x2 (594 MiB) & Q2_0 1-4 lane 100% residency check
+        const auto cap_2 = fnx::pf_cap_fnx_resident_pick({4096, 4, 2110}, 2048, 2, false);
+        const auto cap_4 = fnx::pf_cap_fnx_resident_pick({4096, 4, 2110}, 2048, 4, false);
+        const auto keep_small = fnx::pf_cap_fnx_resident_pick({1024, 4, 454}, 2048, 2, false);
+        check(cap_2.rows == 2048 && cap_2.pass == 2 && cap_2.mib == 594, "V3-01: cap resident Pf to 2048 x 2 (594 MiB)");
+        check(cap_4.rows == 2048 && cap_4.pass == 4 && cap_4.mib == 874, "V3-01: FNX_PF_Q2_MAX_PASS=4 allows 2048 x 4");
+        check(keep_small.rows == 1024 && keep_small.pass == 4, "V3-01: smaller pick preserved");
+
+        const size_t wddm_free = 21200 * MiB, q2_exp_card = 16200 * MiB;
+        const size_t slim_non_exp_4l = (2920 + (1150 - 335) + 594 + 384 + 3 * 38 + 64) * MiB; // 4-lane --spec 0 after trim + 2048x2
+        check(fnx::pf_q2_dynamic_ram_gib(wddm_free, q2_exp_card, slim_non_exp_4l, 2) == 0.0,
+              "V3-01: Q2_0 4-lane after snap_block trim + 2048x2 reaches 100.00% residency (ram_gib == 0)");
+    }
+
+    // 10. V3-02: Micro stage-borrow suppression, Q8 own-KV page guard, coldest-slot D2D relocation & prompt-hot refill
+    {
+        // Micro-borrow threshold checks
+        check(fnx::pf_skip_micro_stage_borrow(true, true, 256, 32 * MiB, 4096), "V3-02: total_cold == 256 skips borrow");
+        check(!fnx::pf_skip_micro_stage_borrow(true, true, 257, 32 * MiB, 4096), "V3-02: total_cold == 257 & 32MiB & 4096 borrows");
+        check(fnx::pf_skip_micro_stage_borrow(true, true, 500, 16 * MiB, 4096), "V3-02: max_layer_cold <= 16 MiB skips borrow");
+        check(fnx::pf_skip_micro_stage_borrow(true, true, 500, 32 * MiB, 2047), "V3-02: rows < 2048 (e.g. 512 interleaved) skips borrow");
+        check(!fnx::pf_skip_micro_stage_borrow(true, false, 10, 1 * MiB, 512), "V3-02: !arena_full does not trigger full-arena micro guard");
+        check(!fnx::pf_skip_micro_stage_borrow(false, true, 10, 1 * MiB, 512), "V3-02: FNX_Q8_KV_GUARD=0 disables micro guard");
+
+        // Multi-lane full-resident own-KV page guard
+        check(fnx::pf_q8_kv_guard_own_pages(true, true, true, 1, 2, 342, 4096, 192) == 3,
+              "V3-02: 1-lane full-resident keeps base extra_pages+1");
+        check(fnx::pf_q8_kv_guard_own_pages(true, true, false, 4, 5, 342, 4096, 192) == 6,
+              "V3-02: partial-resident 4-lane keeps base extra_pages+1");
+        const int guarded_4l = fnx::pf_q8_kv_guard_own_pages(true, true, true, 4, 5, 342, 4096, 192);
+        check(guarded_4l == 5 + 4 * 23, "V3-02: 4-lane full-resident protects 23 pages/lane + extra_pages");
+        check(fnx::pf_q8_kv_guard_own_pages(true, true, true, 4, 5, 40, 4096, 192) == 40,
+              "V3-02: own-KV guard clamps at n_pages");
+
+        // Coldest-slot D2D relocation: prefix [0, 3) holds 2 hot experts (slots 0, 2) and 1 cold expert (slot 1);
+        // tail [3, 6) holds 2 cold experts (slots 4, 5) and 1 hot expert (slot 3).
+        const int owner[6] = {0, 1, 2, 3, 4, 5};
+        const unsigned char ref[6] = {1, 0, 1, 1, 0, 0};
+        const double score[6] = {90.0, 2.0, 80.0, 70.0, 1.0, 3.0};
+        std::vector<std::pair<int, int>> moves;
+        fnx::pf_build_cold_relocations(0, 3, 6, 0, owner, ref, score, 6, moves);
+        check(moves.size() == 2, "V3-02: 2 hot prefix slots rescued into 2 cold tail victims");
+        check(moves[0].first == 0 && moves[1].first == 2, "V3-02: hot slots 0 and 2 selected for rescue");
+        check((moves[0].second == 4 && moves[1].second == 5) || (moves[0].second == 5 && moves[1].second == 4),
+              "V3-02: cold tail slots 4 and 5 chosen as eviction victims");
+
+        // Prompt-hot + static refill ranking on !arena_full (fixes empty-slot leak on release)
+        constexpr int RL = 2, RE = 4, RTOT = RL * RE;
+        const int r_slot_of[RTOT] = {0, -1, -1, -1,  10, -1, -1, -1}; // 3 missing in layer 0 (arena_pool=0), 3 in layer 1 (pool 1)
+        const int r_pool_of[RL] = {0, 1};
+        const size_t r_eb[RL] = {1024, 1024};
+        const double r_static[RTOT] = {0.5 / 1024.0, 0.01 / 1024.0, 0.20 / 1024.0, 0.05 / 1024.0,
+                                       0.5 / 1024.0, 0.99 / 1024.0, 0.99 / 1024.0, 0.99 / 1024.0};
+        const int r_hits[RTOT] =      {0, 400, 0, 10,  0, 30, 30, 30};
+        // Only layer 0 belongs to arena_pool=0: candidates are ids 1, 2, 3.
+        // id 1 has high prompt_hits (400/500 = 0.80/1024), id 2 has higher static (0.20/1024), id 3 is lowest.
+        const auto picked = fnx::pf_select_refill_experts(RL, RE, r_slot_of, r_pool_of, 0, r_eb, r_static, r_hits, 1.0, 2);
+        check(picked.size() == 2, "V3-02: selects 2 missing arena_pool experts even when !arena_full");
+        check(picked[1] == 1 && picked[0] == 2,
+              "V3-02: prompt-hot id 1 beats static id 2 and sits at higher slot (hottest last)");
+    }
+
+    // 11. V3-03: Dynamic 8K/16K pass borrow (2 -> 4 / 6 / 8) and 128K tight-KV fallback to 2
+    {
+        const size_t one_extra = fnx::pf_extra_pass_chunk_bytes(2048, 10240, 2560, 4, 16, true, false);
+        check(one_extra >= 140 * MiB && one_extra <= 141 * MiB, "V3-03: 1 extra 2048-row HCS chunk ~140 MiB");
+        check(2 * one_extra >= 280 * MiB && 2 * one_extra <= 281 * MiB, "V3-03: pass_cur=4 borrows +280 MiB/card");
+        check(4 * one_extra >= 560 * MiB && 4 * one_extra <= 562 * MiB, "V3-03: pass_cur=6 borrows +560 MiB/card");
+        check(6 * one_extra >= 840 * MiB && 6 * one_extra <= 843 * MiB, "V3-03: pass_cur=8 borrows +840 MiB/card");
+
+        // Roomy Q2_0 100%-resident arena: 4000 slots of 2 MiB (8 GiB), window_keep = 320 slots
+        constexpr int DL = 4, DE = 64, DTOT = DL * DE;
+        const size_t dsb = 2 * MiB;
+        int d_pool_of[DL] = {0, 0, 0, 0};
+        size_t d_eb[DL] = {dsb, dsb, dsb, dsb};
+        std::vector<int> d_slots(DTOT);
+        for (int i = 0; i < DTOT; ++i) d_slots[i] = 1000 + i; // all 100% resident in arena_pool 0
+
+        const auto p_4k = fnx::pf_plan_dyn_pass_borrow(4096, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
+                                                       d_eb, 0, 0, 4000, dsb, 0, 32, one_extra, 512 * MiB, 0, 320);
+        const auto p_8k = fnx::pf_plan_dyn_pass_borrow(8192, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
+                                                       d_eb, 0, 0, 4000, dsb, 0, 64, one_extra, 512 * MiB, 0, 320);
+        const auto p_12k = fnx::pf_plan_dyn_pass_borrow(12288, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
+                                                        d_eb, 0, 0, 4000, dsb, 0, 96, one_extra, 512 * MiB, 0, 320);
+        const auto p_16k = fnx::pf_plan_dyn_pass_borrow(16384, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
+                                                        d_eb, 0, 0, 4000, dsb, 0, 128, one_extra, 512 * MiB, 0, 320);
+        check(p_4k.pass_cur == 2 && p_4k.extra_chunk_bytes == 0, "V3-03: nt <= 4096 stays at pass_cur = 2 (0 extra borrow)");
+        check(p_8k.pass_cur == 4 && p_8k.stage_from > p_8k.from &&
+              (size_t) (p_8k.stage_from - p_8k.from) * dsb >= 2 * one_extra,
+              "V3-03: 4096 < nt <= 8192 expands to pass_cur = 4 (+280 MiB whole-slot aligned)");
+        check(p_12k.pass_cur == 6 && (size_t) (p_12k.stage_from - p_12k.from) * dsb >= 4 * one_extra,
+              "V3-03: 8192 < nt <= 12288 expands to pass_cur = 6 (+560 MiB)");
+        check(p_16k.pass_cur == 8 && (size_t) (p_16k.stage_from - p_16k.from) * dsb >= 6 * one_extra,
+              "V3-03: nt > 12288 with roomy arena expands to pass_cur = 8 (+840 MiB)");
+
+        // 100%-resident arena whose prefix experts [0, DTOT) sit right at [0, 256): borrowing chunks evicts some experts,
+        // and pf_plan_dyn_pass_borrow automatically adds stage_bytes > 0 so evicted experts still DMA-stage cleanly.
+        std::vector<int> prefix_slots(DTOT);
+        for (int i = 0; i < DTOT; ++i) prefix_slots[i] = i;
+        const auto p_8k_evict = fnx::pf_plan_dyn_pass_borrow(8192, 2, 8, 2048, 0, true, DL, DE, prefix_slots.data(), d_pool_of,
+                                                             d_eb, 0, 0, 4000, dsb, 0, 64, one_extra, 512 * MiB, 0, 320);
+        check(p_8k_evict.pass_cur == 4 && p_8k_evict.stage_bytes > 0 && p_8k_evict.to > p_8k_evict.stage_from,
+              "V3-03: dynamic chunk borrow auto-budgets stage_bytes for temporarily evicted experts");
+
+        // 128K extreme context: K/V lends 3550 of 4000 slots (only 450 slots left above future K/V watermark) -> falls back to 2
+        const auto p_128k = fnx::pf_plan_dyn_pass_borrow(16384, 2, 8, 2048, 0, true, DL, DE, d_slots.data(), d_pool_of,
+                                                         d_eb, 0, 0, 4000, dsb, 3200, 3550, one_extra, 512 * MiB, 0, 320);
+        check(p_128k.pass_cur == 2 && p_128k.extra_chunk_bytes == 0,
+              "V3-03: 128K high-KV pressure automatically falls back to pass_cur = 2");
+    }
+
+    // 12. V3-04: Two-stage lookahead cold-expert prefetch split (Top-70% static + 30% hit tail)
+    {
+        constexpr int LE = 20;
+        int l_slots[LE];
+        double l_score[LE];
+        for (int e = 0; e < LE; ++e) {
+            l_slots[e] = (e < 10) ? e : -1; // 10 resident [0..9], 10 cold [10..19]
+            l_score[e] = (double) (e * 10); // cold experts 19, 18, ..., 10 descending by score
+        }
+        bool pre_mask[LE] = {}, tail_mask[LE] = {};
+        const auto sp70 = fnx::pf_plan_lookahead_split(LE, l_slots, l_score, 10, 70, pre_mask, tail_mask);
+        check(sp70.n_ram == 10 && sp70.n_pre == 7 && sp70.n_tail_cand == 3 && sp70.avail_tail == 3,
+              "V3-04: 10 cold experts @ 70% splits into 7 lookahead + 3 tail candidates");
+        for (int e = 0; e < 10; ++e) check(!pre_mask[e] && !tail_mask[e], "V3-04: resident experts excluded from both stages");
+        for (int e = 13; e < 20; ++e) check(pre_mask[e] && !tail_mask[e], "V3-04: top-7 cold experts [13..19] in Stage-1 lookahead");
+        for (int e = 10; e < 13; ++e) check(!pre_mask[e] && tail_mask[e], "V3-04: bottom-3 cold experts [10..12] in Stage-2 tail");
+
+        // Stage overflow cap: max_fit = 5 < 7 caps Stage-1 at 5 with 0 tail slots remaining
+        const auto sp_cap = fnx::pf_plan_lookahead_split(LE, l_slots, l_score, 5, 70, pre_mask, tail_mask);
+        check(sp_cap.n_pre == 5 && sp_cap.n_tail_cand == 5 && sp_cap.avail_tail == 0,
+              "V3-04: stage capacity overflow caps Stage-1 lookahead at max_fit");
+    }
+
     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
     return fails ? 1 : 0;
 }

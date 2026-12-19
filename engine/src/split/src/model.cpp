@@ -2190,6 +2190,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
+}  // namespace fnx
+
+#include "pf_pick.hpp"
+
+namespace fnx {
+
 void Model::choose_residency(bool log) {
     resident.clear();
     score.clear();
@@ -2234,9 +2240,12 @@ void Model::choose_residency(bool log) {
         std::vector<double> bytes(NL);
         std::vector<std::pair<size_t, size_t>> sizes(NL);
         score.assign((size_t) NL * NEXP, 0.0);
+        int q2_layers = 0;
         for (int l = 0; l < NL; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
-            sizes[(size_t) l] = {(g.t(b + "ffn_gate_exps.weight").nbytes + g.t(b + "ffn_up_exps.weight").nbytes) / NEXP,
+            const Tensor& tg = g.t(b + "ffn_gate_exps.weight");
+            if (tg.type == T_Q2_0) ++q2_layers;
+            sizes[(size_t) l] = {(tg.nbytes + g.t(b + "ffn_up_exps.weight").nbytes) / NEXP,
                                 g.t(b + "ffn_down_exps.weight").nbytes / NEXP};
             bytes[(size_t) l] = (double) sizes[(size_t) l].first + sizes[(size_t) l].second;
             for (int e = 0; e < NEXP; ++e) {
@@ -2244,10 +2253,22 @@ void Model::choose_residency(bool log) {
                 score[i] = (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes[(size_t) l];
             }
         }
+        const bool is_q2_experts = NL > 0 && q2_layers * 2 >= NL;
         const long long q2_dyn_sw = FNX_Q4_35B ? 0 : env_int("FNX_Q2_DYNAMIC_RAM", 0);
         if (q2_dyn_sw != 0 && q2_dyn_sw != 1)
             throw std::runtime_error("FNX_Q2_DYNAMIC_RAM: want 0 or 1, got " + std::to_string(q2_dyn_sw));
-        if (!ram_s && !FNX_Q4_35B && q2_dyn_sw != 0) {
+        const long long auto_full_sw = FNX_Q4_35B ? 0 : env_int("FNX_RESIDENCY_AUTO_FULL", 0);
+        if (auto_full_sw != 0 && auto_full_sw != 1)
+            throw std::runtime_error("FNX_RESIDENCY_AUTO_FULL: want 0 or 1, got " + std::to_string(auto_full_sw));
+        const long long snap_trim_sw = env_int("FNX_SNAP_TRIM", 0);
+        if (snap_trim_sw != 0 && snap_trim_sw != 1)
+            throw std::runtime_error("FNX_SNAP_TRIM: want 0 or 1, got " + std::to_string(snap_trim_sw));
+        const long long q2_max_pass = FNX_Q4_35B ? 2 : env_int("FNX_PF_Q2_MAX_PASS", 2);
+        if (q2_max_pass != 1 && q2_max_pass != 2 && q2_max_pass != 4)
+            throw std::runtime_error("FNX_PF_Q2_MAX_PASS: want 1, 2 or 4, got " + std::to_string(q2_max_pass));
+        const bool use_q2_auto_full = auto_full_sw != 0 && is_q2_experts && arena;
+        const bool use_q2_dyn = !ram_s && !FNX_Q4_35B && (use_q2_auto_full || q2_dyn_sw != 0);
+        if (use_q2_dyn) {
             if (auto_ram_gib < 0) {
                 constexpr double gib = 1ull << 30;
                 const double expert_bytes = std::accumulate(bytes.begin(), bytes.end(), 0.0) * NEXP;
@@ -2259,16 +2280,9 @@ void Model::choose_residency(bool log) {
                     free_min = std::min(free_min, free);
                     tot_min = std::min(tot_min, total);
                 }
-                int cli_lanes = 1, cli_spec = 6;
-                bool cli_has_mtp = false, cli_df2 = false;
-                if (const char* d = std::getenv("FNX_DRAFT"); d && !std::strcmp(d, "dflash2")) cli_df2 = true;
                 std::vector<std::string> args;
 #ifdef _WIN32
-                if (const char* cl = GetCommandLineA()) {
-                    std::istringstream iss(cl);
-                    std::string tok;
-                    while (iss >> tok) args.push_back(tok);
-                }
+                if (const char* cl = GetCommandLineA()) pf_tokenize_cmdline(cl, args);
 #else
                 if (std::ifstream cmd("/proc/self/cmdline", std::ios::binary); cmd) {
                     std::string tok;
@@ -2276,14 +2290,14 @@ void Model::choose_residency(bool log) {
                         if (!tok.empty()) args.push_back(tok);
                 }
 #endif
-                for (size_t ai = 0; ai + 1 < args.size(); ++ai) {
-                    if (args[ai] == "--batch") cli_lanes = std::max(1, std::atoi(args[++ai].c_str()));
-                    else if (args[ai] == "--spec") cli_spec = std::atoi(args[++ai].c_str());
-                    else if (args[ai] == "--mtp") cli_has_mtp = !args[++ai].empty();
-                    else if (args[ai] == "--draft") cli_df2 = args[++ai] == "dflash2";
-                }
-                const bool with_mtp = !cli_df2 && cli_spec > 0 && cli_has_mtp;
-                const size_t pf_mib = single_4k_enabled() ? 1034ull : 1314ull;
+                const PfCliSnapHints hints = pf_parse_cli_snap_hints(args, std::getenv("FNX_DRAFT"));
+                const int cli_lanes = hints.lanes;
+                const int cli_spec = hints.spec < 0 ? 6 : hints.spec;
+                const bool with_mtp = !hints.is_df2 && cli_spec > 0 && hints.has_mtp;
+                const bool s4k = single_4k_enabled();
+                const size_t pf_mib = s4k ? 1034ull
+                                          : (use_q2_auto_full ? (q2_max_pass == 4 ? 874ull : (q2_max_pass == 1 ? 313ull : 594ull))
+                                                              : 1314ull);
                 const size_t tot_mib = tot_min >> 20;
                 const long long def_res = (FNX_ARCH == 75 && tot_mib >= 20480 && tot_mib <= 23552)
                                               ? (cli_lanes <= 1 ? 320 : 384) : 512;
@@ -2293,19 +2307,37 @@ void Model::choose_residency(bool log) {
                 size_t pending_card = 0;
                 if (!cards.front().bytes) {
                     // Dense GPU weights (replicated HC/router/QSA/PLE + split projections/head) + decode state/snap + drafter.
-                    const size_t dense_mib = 2920ull, decode_mib = 1150ull;
-                    const size_t draft_mib = with_mtp ? 520ull : (cli_df2 ? 100ull : 0ull);
+                    const size_t dense_mib = 2920ull;
+                    size_t decode_mib = 1150ull;
+                    const bool rotate_on = env_int("FNX_GDN_POINTER_ROLLBACK", FNX_ARCH == 75 ? 1 : 0) != 0;
+                    if (snap_trim_sw != 0 && rotate_on && NCARD == 2) {
+                        constexpr size_t full_snap = 810ull << 20, row_b = 54ull << 20;
+                        const PfBorrowGeom bg = pf_default_borrow_geom(s4k ? 4096 : 2048, false, NCARD, 65536);
+                        const size_t pf_borrow = pf_prefill_borrow_bytes(bg, full_snap);
+                        const int max_rb = pf_max_rollback_rows(cli_lanes, hints.spec, hints.lookup, hints.is_df2, hints.serve_mode, MAXT);
+                        const size_t trimmed = pf_snap_trim_bytes(full_snap, row_b, pf_borrow, max_rb, true, true);
+                        const size_t saved_mib = (full_snap > trimmed) ? ((full_snap - trimmed) >> 20) : 0;
+                        decode_mib = decode_mib > saved_mib ? decode_mib - saved_mib : 340ull;
+                    }
+                    const size_t draft_mib = with_mtp ? 520ull : (hints.is_df2 ? 100ull : 0ull);
                     pending_card = (dense_mib + decode_mib + draft_mib) << 20;
                 }
-                const size_t non_expert_need = pending_card +
-                    ((pf_mib + (size_t) res_mib + (size_t) step_mib + extra_lanes_mib + 32ull) << 20);
                 const size_t expert_per_card = (size_t) (expert_bytes / NCARD);
-                const size_t avail_exp = free_min > non_expert_need ? free_min - non_expert_need : 0;
+                const size_t base_overhead = pending_card +
+                    ((pf_mib + (size_t) res_mib + extra_lanes_mib + (use_q2_auto_full ? 16ull : 32ull)) << 20);
+                // Under FNX_RESIDENCY_AUTO_FULL, avoid charging step_mib upfront when all experts fit;
+                // single-pass Engine placement re-verifies against exact post-allocation free VRAM.
+                const bool fits_full = use_q2_auto_full &&
+                    ((single_pass_load && arena && !cards.front().bytes) ||
+                     (free_min >= base_overhead && free_min - base_overhead >= expert_per_card));
+                const size_t non_expert_need = fits_full ? base_overhead : (base_overhead + ((size_t) step_mib << 20));
+                const size_t avail_exp = fits_full ? expert_per_card
+                                                   : (free_min > non_expert_need ? free_min - non_expert_need : 0);
                 const size_t spill_card = expert_per_card > avail_exp ? expert_per_card - avail_exp : 0;
                 auto_ram_gib = (double) spill_card * (double) NCARD / gib;
                 if (log)
-                    std::fprintf(stderr, "fnx: dynamic Q2 expert RAM %.2f GiB (lanes=%d, mtp=%d, target pf_c=4096)\n",
-                                 auto_ram_gib, cli_lanes, int(with_mtp));
+                    std::fprintf(stderr, "fnx: dynamic Q2 expert RAM %.2f GiB (lanes=%d, mtp=%d, pf_mib=%zu, auto_full=%d)\n",
+                                 auto_ram_gib, cli_lanes, int(with_mtp), pf_mib, int(use_q2_auto_full));
             }
             ram_gib = auto_ram_gib;
         } else if (!ram_s && !FNX_Q4_35B && env_int("FNX_AUTO_RAM_GIB", 0)) {
@@ -2336,7 +2368,7 @@ void Model::choose_residency(bool log) {
         // Adjust only the fixed, whole-model 3 GiB target. The engine's
         // free-memory probe includes the savings already. Keep slack for
         // allocation granularity and leave the prompt staging reserve intact.
-        if (!ram_s && !q2_dyn_sw && !env_int("FNX_AUTO_RAM_GIB", 0) && arena && single_pass_load &&
+        if (!ram_s && !use_q2_dyn && !env_int("FNX_AUTO_RAM_GIB", 0) && arena && single_pass_load &&
             residency_ready_ && env_flag("FNX_DENSE_RESIDENCY_AUTO")) {
             size_t credit = SIZE_MAX;
             int width = 0;
