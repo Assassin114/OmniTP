@@ -87,61 +87,130 @@ __device__ __forceinline__ float4 q8s_imma_lane_sum(const float4 (&acc)[Count]) 
 }
 
 #if FNX_KPART == 0
-// Eight K warps, 8 rows x 8 or 16 tokens. Each warp keeps the same two
-// 32-element blocks (and the two halves of each) as the Q8S XOR tree.
-template<int B, bool EXACT, int PANELS>
-__global__ void k_dense_imma75(Dense75 m, int rows, const block_q8_1* y, float* out, int stride, int T) {
-    const int lane = threadIdx.x%32, warp = threadIdx.x/32;
-    const int group = lane/4, word = lane%4;
-    const int base = blockIdx.x*8;
-    __shared__ int4 sh[8*32];
-    __shared__ float scales[8][33];
-    __shared__ float4 partial[PANELS][8][32];
-    float4 acc[PANELS][2]{};
-    for (int k=0; k<m.cols/16; k+=32) {
-        if (k+lane<m.cols/16) {
-            float dw;
-            const int4 v = unpack75<B,EXACT>(m,min(base+warp,rows-1),k+lane,dw);
-            sh[q8s_imma_slot(warp,lane,32)] = v;
-            scales[warp][lane] = dw;
+// Same 64 x 64 tile as the Q8 prefill kernel. Two lanes decode each
+// 32-value weight block directly into shared memory. Only exact palettes
+// share one scale between halves, so native low-Q stays on the f16 path.
+template<int B>
+__global__ void __launch_bounds__(128) k_pf_dense75_imma(const int8_t* xq, const float* xd, Dense75 w, int tokens, int rows,
+                                                       int blocks, float* out, int ldo) {
+    __shared__ __align__(16) int xs[64][12], ws[64][12];
+    __shared__ float dx[64], dw[64];
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    const int warp = tid / 32;
+    const int m = (warp/2)*32 + lane/4, n = (warp%2)*32 + lane/4;
+    const int col = (warp%2)*32 + (lane%4)*2;
+    float acc[4][4][2] = {};
+#pragma unroll 1
+    for (int k = 0; k < blocks; ++k) {
+        const int r = tid / 2, half = tid % 2;
+        const size_t xb = size_t(m0 + r)*blocks + k;
+        const int4 a = m0+r < tokens ? reinterpret_cast<const int4*>(xq)[xb*2+half] : int4{};
+        float scale = 0.f;
+        const int4 b = n0+r < rows ? dense_load75<B,true>(w,n0+r,2*k+half,scale) : int4{};
+        *reinterpret_cast<int4*>(&xs[r][half*4]) = a;
+        *reinterpret_cast<int4*>(&ws[r][half*4]) = b;
+        if (!half) {
+            dx[r] = m0+r < tokens ? xd[xb] : 0.f;
+            dw[r] = scale;
         }
         __syncthreads();
 #pragma unroll
-        for (int i=0; i<2; ++i) {
-            const int h = (warp+i*8)*2;
-            if (k+h>=m.cols/16) break;
-            int w0,w1,w2,w3;
-            q8s_imma_weights<false>(sh,lane,h,32,w0,w1,w2,w3);
-            const float lo = scales[group][h], hi = scales[group][h+1];
+        for (int i = 0; i < 4; ++i) {
+            const int x0 = xs[m+i*8][lane%4], x1 = xs[m+i*8][lane%4+4];
 #pragma unroll
-            for (int panel=0; panel<PANELS; ++panel) {
-                int a0,a1;
-                float da;
-                const int tok = min(panel*8+group,T-1);
-                q8s_imma_a<false>(y,nullptr,nullptr,m.cols,tok,(k+h)/2,word,a0,a1,da);
-                const float d0 = __shfl_sync(0xffffffffu,da,word*8);
-                const float d1 = __shfl_sync(0xffffffffu,da,word*8+4);
-                int x=0, z=0, u=0, v=0;
-                q8s_mma(w0,a0,x,z);
-                q8s_mma(w1,a1,u,v);
-                auto& a = acc[panel][i];
-                a.x = fmaf(lo*d0,float(x),a.x);
-                a.y = fmaf(lo*d1,float(z),a.y);
-                a.z = fmaf(hi*d0,float(u),a.z);
-                a.w = fmaf(hi*d1,float(v),a.w);
+            for (int j = 0; j < 4; ++j) {
+                int u = 0, v = 0;
+                q8s_mma(x0, ws[n+j*8][lane%4], u, v);
+                q8s_mma(x1, ws[n+j*8][lane%4+4], u, v);
+                const float scale = dx[m+i*8];
+                acc[i][j][0] = fmaf(dw[col+j*8] * scale, float(u), acc[i][j][0]);
+                acc[i][j][1] = fmaf(dw[col+j*8+1] * scale, float(v), acc[i][j][1]);
             }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int p=0; p<PANELS; ++p) partial[p][warp][lane] = q8s_imma_lane_sum(acc[p]);
+    for (int i = 0; i < 4; ++i) {
+        const int t = m0 + m + i*8;
+        if (t >= tokens) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = n0 + col + j*8;
+            if (r < rows) out[size_t(t)*ldo+r] = acc[i][j][0];
+            if (r+1 < rows) out[size_t(t)*ldo+r+1] = acc[i][j][1];
+        }
+    }
+}
+
+template<int B, bool EXACT, int PANELS, bool DOUBLE_ROWS, bool SPLIT>
+__global__ void k_dense_imma75(const DenseGrid75 grid, const block_q8_1* y, const int8_t* tq, const float* td, int T) {
+    int tile=int(blockIdx.x)-grid.aux_rows;
+    if (tile<0) {
+        gemv4_block<MAXT,true>(grid.ab,grid.x,grid.aux,grid.aux_rows,blockIdx.x,T);
+        return;
+    }
+    constexpr int R=DOUBLE_ROWS ? 2 : 1, M=8*R;
+    const auto seg=grid.segment(tile);
+    const Dense75 m=seg.m;
+    const int lane=threadIdx.x%32, warp=threadIdx.x/32;
+    const int group=lane/4, word=lane%4, base=tile*M;
+    __shared__ int4 sh[M*32];
+    __shared__ float scales[M][33];
+    __shared__ float4 partial[PANELS*R][8][32];
+    float4 acc[PANELS*R][2]{};
+    for (int k=0; k<m.cols/16; k+=32) {
+        if (k+lane<m.cols/16) {
+#pragma unroll
+            for (int u=0; u<R; ++u) {
+                const int r=warp+8*u;
+                float dw;
+                const int4 v=dense_load75<B,EXACT>(m,min(base+r,seg.rows-1),k+lane,dw);
+                sh[q8s_imma_slot(r,lane,32)]=v;
+                scales[r][lane]=dw;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i=0; i<2; ++i) {
+            const int h=(warp+i*8)*2;
+            if (k+h>=m.cols/16) break;
+            int w0,w1,w2,w3;
+            q8s_imma_weights<DOUBLE_ROWS>(sh,lane,h,32,w0,w1,w2,w3);
+#pragma unroll
+            for (int panel=0; panel<PANELS; ++panel) {
+                int a0,a1;
+                float da;
+                const int tok=min(panel*8+group,T-1);
+                q8s_imma_a<SPLIT>(y,tq,td,m.cols,tok,(k+h)/2,word,a0,a1,da);
+                const float d0=__shfl_sync(0xffffffffu,da,word*8);
+                const float d1=__shfl_sync(0xffffffffu,da,word*8+4);
+#pragma unroll
+                for (int u=0; u<R; ++u) {
+                    const float lo=scales[group+8*u][h], hi=scales[group+8*u][h+1];
+                    int x=0,z=0,v=0,w=0;
+                    q8s_mma(u ? w2 : w0,a0,x,z);
+                    q8s_mma(u ? w3 : w1,a1,v,w);
+                    auto& a=acc[panel*R+u][i];
+                    a.x=fmaf(lo*d0,float(x),a.x);
+                    a.y=fmaf(lo*d1,float(z),a.y);
+                    a.z=fmaf(hi*d0,float(v),a.z);
+                    a.w=fmaf(hi*d1,float(w),a.w);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int p=0; p<PANELS*R; ++p) partial[p][warp][lane]=q8s_imma_lane_sum(acc[p]);
     __syncthreads();
-    if (warp>=PANELS || base+group>=rows) return;
-    auto pair = [&](int w) { return q8s_imma_sum(partial[warp][w][lane],partial[warp][w+4][lane]); };
-    const auto sum = q8s_imma_sum(q8s_imma_sum(pair(0),pair(2)),q8s_imma_sum(pair(1),pair(3)));
-    const int t = warp*8+word*2;
-    if (t<T) out[t*stride+base+group] = sum.x+sum.z;
-    if (t+1<T) out[(t+1)*stride+base+group] = sum.y+sum.w;
+    const int row=base+group+8*(warp%R);
+    if (warp>=PANELS*R || row>=seg.rows) return;
+    auto pair=[&](int w) { return q8s_imma_sum(partial[warp][w][lane],partial[warp][w+4][lane]); };
+    const auto sum=q8s_imma_sum(q8s_imma_sum(pair(0),pair(2)),q8s_imma_sum(pair(1),pair(3)));
+    const int t=warp/R*8+word*2;
+    if (t<T) seg.out[t*seg.stride+row]=sum.x+sum.z;
+    if (t+1<T) seg.out[(t+1)*seg.stride+row]=sum.y+sum.w;
 }
 #else
 struct Q8ImmaF32 {

@@ -238,7 +238,8 @@ static bool native_dense_enabled() {
 static uint32_t wanted_type(const Tensor& t) {
     const auto legacy = conv::wanted_type(t.name);
 #if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
-    const bool compact = env_flag("FNX_DENSE_Q8_COMPACT") || env_flag("FNX_DENSE_IMMA_LOWQ");
+    const bool compact = env_flag("FNX_DENSE_Q8_COMPACT_V2") || env_flag("FNX_DENSE_COMPACT_QK") ||
+                         env_flag("FNX_DENSE_Q8_COMPACT") || env_flag("FNX_DENSE_IMMA_LOWQ");
     if (compact) {
         // Only the trunk DW projections below have the packed dispatch.
         if (legacy != T_Q8_0 || conv::dense_mode(t.type) == conv::DenseMode::off || t.ne[0]%256 ||

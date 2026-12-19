@@ -2164,6 +2164,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
 #if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
     if (how == Load::PLAIN && (env_flag("FNX_DENSE_Q8_COMPACT") || env_flag("FNX_DENSE_IMMA_LOWQ") ||
+                               env_flag("FNX_DENSE_Q8_COMPACT_V2") || env_flag("FNX_DENSE_COMPACT_QK") ||
                                env_flag("FNX_EXPERT_PLACEMENT_STATS"))) {
         for (const CardW& card : cards)
             std::fprintf(stderr, "fnx: dense card %d: %zu bytes, saved %zu bytes\n",

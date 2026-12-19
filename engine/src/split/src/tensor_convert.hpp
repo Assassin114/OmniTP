@@ -10,7 +10,7 @@
 
 #include <algorithm>
 #include <array>
-#include <unordered_map>
+#include <future>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -189,6 +189,24 @@ inline void dequantize_scalar(uint32_t type, const uint8_t* src, size_t n, float
     case T_IQ1_M:
         if (n % 256) throw std::runtime_error("incomplete IQ1_M block");
         for (size_t b = 0; b < n / 256; ++b) dequant_iq1_m(src + 56 * b, y + 256 * b);
+        return;
+    case T_IQ3_XXS:
+        if (n % 256) throw std::runtime_error("incomplete IQ3_XXS block");
+        for (size_t b = 0; b < n/256; ++b) {
+            const auto* p = src + 98*b;
+            uint16_t dh;
+            std::memcpy(&dh,p,2);
+            for (int g=0; g<8; ++g) {
+                uint32_t aux;
+                std::memcpy(&aux,p+66+4*g,4);
+                const float d = h2f(dh) * (0.5f + (aux >> 28)) * 0.5f;
+                for (int j=0; j<32; ++j) {
+                    const int mag = (iq3xxs_grid[p[2+8*g+j/4]] >> (8*(j%4))) & 255;
+                    const int signs = ksigns_iq2xs[(aux >> (7*(j/8))) & 127];
+                    y[256*b+32*g+j] = d * ((signs & (1<<(j%8))) ? -mag : mag);
+                }
+            }
+        }
         return;
     case T_IQ3_S:
         if (n % 256) throw std::runtime_error("incomplete IQ3_S block");
@@ -821,6 +839,10 @@ inline void repack_iq2_xs_to_q4_0(Tensor& t, std::vector<uint8_t>& out) { repack
 enum class DenseMode { off, native, exact };
 
 inline DenseMode dense_mode(uint32_t type) {
+    if (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)
+        return env_flag("FNX_DENSE_COMPACT_QK") ? DenseMode::exact : DenseMode::off;
+    if (env_flag("FNX_DENSE_Q8_COMPACT_V2") &&
+        (type == T_Q3_K || type == T_IQ4_XS || type == T_Q2_0 || type == T_IQ3_XXS)) return DenseMode::exact;
     if (type != T_Q3_K && type != T_IQ4_XS && type != T_Q2_0) return DenseMode::off;
     if (env_flag("FNX_DENSE_Q8_COMPACT")) return DenseMode::exact;
     if (type != T_Q2_0 && env_flag("FNX_DENSE_IMMA_LOWQ")) return DenseMode::native;
@@ -828,96 +850,168 @@ inline DenseMode dense_mode(uint32_t type) {
 }
 
 struct DensePack {
-    using Table = std::array<uint8_t,16>;
-    struct Hash {
-        size_t operator()(const Table& k) const {
-            uint64_t lo, hi;
-            std::memcpy(&lo, k.data(), 8);
-            std::memcpy(&hi, k.data()+8, 8);
-            return (lo ^ (hi * 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
-        }
-    };
-    std::unordered_map<Table, uint16_t, Hash> ids;
+    using Table = std::array<uint8_t,64>;
+    std::vector<uint32_t> slots;
     std::vector<uint8_t> tables, data;
     const uint32_t type;
-    const int cols, bits;
+    const int cols, bits, width, entries;
     const bool exact;
+    const bool simd;
     const size_t codes, stride;
 
     DensePack(uint32_t q, int n, DenseMode mode)
-        : type(q), cols(n), bits(q == T_Q3_K ? 3 : q == T_IQ4_XS ? 4 : 2),
-          exact(mode == DenseMode::exact), codes(size_t(n)*bits/8),
-          stride((codes + (exact ? n/16 + (bits == 3 ? n/8 : n/16)
-                                 : n/128 + (bits == 3 ? n/16 : n/32)) + 15) & ~size_t(15)) {
-        if (n <= 0 || n % 256 || mode == DenseMode::off ||
-            (q != T_Q3_K && q != T_IQ4_XS && !(q == T_Q2_0 && exact)))
+        : type(q), cols(n), bits(q==T_Q2_0 ? 2 : q==T_Q3_K ? 3 : q==T_Q5_K ? 5 : q==T_Q6_K ? 6 : 4),
+          width(bits==3 || bits==6 ? 16 : 32), entries(1<<bits),
+          exact(mode==DenseMode::exact),
+          simd((q==T_Q4_K || q==T_Q5_K || q==T_Q6_K) && env_int("FNX_DENSE_PACK_SIMD",1) && has_avx2_f16c()),
+          codes(size_t(n)*bits/8),
+          stride((codes + (exact ? n/16 + 2*n/width : n/128 + n/width) + 15) & ~size_t(15)) {
+        if (n<=0 || n%256 || mode==DenseMode::off ||
+            (q!=T_Q3_K && q!=T_IQ4_XS && !(exact && (q==T_Q2_0 || q==T_Q4_K || q==T_Q5_K ||
+                                                    q==T_Q6_K || q==T_IQ3_XXS))))
             throw std::runtime_error("unsupported compact dense shape or format");
     }
 
-    // The Q8 scale spans two Q3 subgroups. Use a dictionary ID per
-    // subgroup, so distinct scales never force a fourth index bit.
-    bool append(const uint8_t* src) {
-        const size_t off = data.size();
-        data.resize(off+stride);
-        auto* row = data.data()+off;
+    // IDs occupy all 16 bits. Keep a separate empty sentinel and at least
+    // half the probe array free, even for a completely full dictionary.
+    uint32_t bucket(const uint8_t* lut) const {
+        uint64_t h = 0;
+        for (int i=0; i<entries; i+=4) {
+            uint32_t word;
+            std::memcpy(&word,lut+i,4);
+            h = (h ^ word)*0x9e3779b97f4a7c15ull;
+        }
+        return uint32_t(h >> 47);
+    }
+
+    bool intern(const uint8_t* lut, uint8_t* dest) {
+        if (slots.empty()) slots.resize(1<<17);
+        uint32_t pos = bucket(lut);
+        while (slots[pos] && std::memcmp(tables.data()+(slots[pos]-1)*entries,lut,entries))
+            pos = (pos+1) & ((1<<17)-1);
+        if (!slots[pos]) {
+            if (tables.size() == 65536u*entries) return false;
+            tables.insert(tables.end(),lut,lut+entries);
+            slots[pos] = uint32_t(tables.size()/entries);
+        }
+        const uint16_t id = uint16_t(slots[pos]-1);
+        std::memcpy(dest,&id,2);
+        return true;
+    }
+
+#if FNX_CONV_X86_SIMD
+    // Complete 16 entries at a time. The caller still overwrites every
+    // observed entry with the reference byte, including rounding ties.
+    FNX_CONV_AVX2_TARGET static void affine_palette(uint8_t* dest, int n, float unit, float bias, float inv) {
+        const auto scale=_mm256_set1_ps(unit), off=_mm256_set1_ps(bias), id=_mm256_set1_ps(inv);
+        const auto base=_mm256_setr_ps(0,1,2,3,4,5,6,7);
+        for (int j=0; j<n; j+=16) {
+            const auto x=_mm256_add_ps(base,_mm256_set1_ps(float(j-(n==64 ? 32 : 0))));
+            const auto y=_mm256_add_ps(x,_mm256_set1_ps(8));
+            auto lo=_mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(x,scale),off),id);
+            auto hi=_mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(y,scale),off),id);
+            const auto mn=_mm256_set1_ps(-127), mx=_mm256_set1_ps(127);
+            const auto q0=lround_avx2(_mm256_min_ps(mx,_mm256_max_ps(mn,lo)));
+            const auto q1=lround_avx2(_mm256_min_ps(mx,_mm256_max_ps(mn,hi)));
+            const auto q=_mm256_permute4x64_epi64(_mm256_packs_epi32(q0,q1),0xd8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest+j),
+                _mm_packs_epi16(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1)));
+        }
+    }
+#endif
+
+    bool pack_row(const uint8_t* src, uint8_t* row) {
+        switch (type) {
+            case T_Q4_K: return pack_codes<4>(src,row);
+            case T_Q5_K: return pack_codes<5>(src,row);
+            case T_Q6_K: return pack_codes<6>(src,row);
+            default: return pack_codes<0>(src,row);
+        }
+    }
+
+    template<int K>
+    bool pack_codes(const uint8_t* src, uint8_t* row) {
+        const int bits=K ? K : this->bits;
+        const int width=K ? (K==6 ? 16 : 32) : this->width;
+        const int entries=1<<bits;
         auto* d = row+codes;
         auto* scales = d+(exact ? cols/16 : cols/128);
-        const int width = bits == 3 ? 16 : 32;
-        const int bytes = bits == 3 ? 110 : bits == 4 ? 136 : 72;
-        for (int k = 0; k < cols; k += 256, src += bytes) {
+        const auto ti = type_info(type);
+        const int bytes = ti.bytes*(256/ti.block);
+        for (int k=0; k<cols; k+=256, src+=bytes) {
             float x[256];
             uint8_t q8[8*34];
             if (exact) {
-                dequantize(type, src, 256, x);
-                quantize_q8_0(x, 256, q8);
-            } else std::memcpy(d+k/128, src+(bits == 3 ? 108 : 0), 2);
-            for (int i = 0; i < 256; i += width) {
-                const int g = i/width, b = i/32;
-                int scale = 1;
-                if (bits == 3)
-                    scale = ((src[96+g%8] >> (4*(g/8))) & 15) + 16*((src[104+g%4] >> (2*(g/4))) & 3) - 32;
-                if (bits == 4)
-                    scale = ((src[4+g/2] >> (4*(g%2))) & 15) + 16*((src[2+g/4] >> (2*(g%4))) & 3) - 32;
-                const int group = (k+i)/width;
-                if (!exact) scales[group] = uint8_t(scale);
+                dequantize(type,src,256,x);
+                quantize_q8_0(x,256,q8);
+            } else std::memcpy(d+k/128,src+(bits==3 ? 108 : 0),2);
+            auto half_at = [&](int offset) {
+                uint16_t h;
+                std::memcpy(&h,src+offset,2);
+                return h2f(h);
+            };
+            const float base=K ? half_at(K==6 ? 208 : 0) : 0;
+            [[maybe_unused]] const float minimum=K==4 || K==5 ? half_at(2) : 0;
+            for (int i=0; i<256; i+=width) {
+                const int g=i/width, b=i/32, group=(k+i)/width;
+                int scale=1;
+                if (bits==3)
+                    scale=((src[96+g%8] >> (4*(g/8))) & 15) + 16*((src[104+g%4] >> (2*(g/4))) & 3) - 32;
+                if (!K && type==T_IQ4_XS)
+                    scale=((src[4+g/2] >> (4*(g%2))) & 15) + 16*((src[2+g/4] >> (2*(g%4))) & 3) - 32;
                 Table lut{};
-                if (exact) {
-                    std::memcpy(d+(k+i)/32*2, q8+b*34, 2);
-                    // Fill unused entries too, so different subsets of a
-                    // palette can share an ID. Actual bytes below win even
-                    // at a rounding tie in the reference quantizer.
-                    float peak = 0;
-                    for (int j=0; j<32; ++j) peak = std::max(peak, std::fabs(x[b*32+j]));
-                    uint16_t dh;
-                    std::memcpy(&dh, src+(bits == 3 ? 108 : bits == 4 ? 0 : i/64*18), 2);
-                    const float unit = h2f(dh)*scale, inv = peak ? 1.f/(peak/127.f) : 0.f;
-                    for (int j=0; j<(1<<bits); ++j) {
-                        const int v = bits == 4 ? kvalues_iq4nl()[j] : j-(bits == 3 ? 4 : 1);
-                        lut[j] = uint8_t(std::lround(std::clamp(unit*v*inv,-127.f,127.f)));
+                if (!exact) scales[group]=uint8_t(scale);
+                else {
+                    std::memcpy(d+(k+i)/32*2,q8+b*34,2);
+                    // Complete missing codes to share palettes across different subsets.
+                    // The reference quantizer below wins for every used code, including ties.
+                    float peak=0;
+                    for (int j=0; j<32; ++j) peak=std::max(peak,std::fabs(x[b*32+j]));
+                    const float inv=peak ? 1.f/(peak/127.f) : 0.f;
+                    float unit=0, bias=0;
+                    if constexpr (K==4 || K==5) {
+                        uint8_t sc,mn;
+                        scale_min_k4(b,src+4,sc,mn);
+                        unit=base*sc;
+                        bias=minimum*mn;
+                    } else if (bits==6) unit=base*int8_t(src[192+g]);
+                    else if (type!=T_IQ3_XXS) unit=half_at(bits==3 ? 108 : bits==2 ? i/64*18 : 0)*scale;
+#if FNX_CONV_X86_SIMD
+                    if (K && simd) affine_palette(lut.data(),entries,unit,bias,inv);
+                    else
+#endif
+                    for (int j=0; j<entries; ++j) {
+                        const int v=!K && type==T_IQ4_XS ? kvalues_iq4nl()[j] :
+                                    j-(bits==3 ? 4 : bits==2 ? 1 : bits==6 ? 32 : 0);
+                        lut[j]=uint8_t(std::lround(std::clamp((unit*v-bias)*inv,-127.f,127.f)));
                     }
                 }
                 for (int j=0; j<width; ++j) {
-                    const int l = i+j, a = l%32;
+                    const int l=i+j, a=l%32;
                     int v;
-                    if (bits == 3)
-                        v = ((src[32+l/128*32+a] >> (2*(b%4))) & 3) | (((src[a] >> b) & 1) << 2);
-                    else if (bits == 4)
-                        v = (src[8+b*16+j%16] >> (4*(j/16))) & 15;
-                    else v = (src[l/64*18+2+l%64/4] >> (2*(l%4))) & 3;
-                    const int h = (k+l)/16, z = (j&8) + (j&1)*4 + (j%8)/2;
-                    if (bits == 4) row[h/2*16+z] |= v << (4*(h%2));
-                    else row[h/4*16+z] |= (v&3) << (2*(h%4));
-                    if (bits == 3) row[cols/4+h/8*16+z] |= (v>>2) << (h%8);
-                    if (exact) lut[v] = q8[b*34+2+a];
-                }
-                if (exact) {
-                    auto found = ids.emplace(lut, uint16_t(ids.size()));
-                    if (found.second) {
-                        if (ids.size() > 65536) return false;
-                        tables.insert(tables.end(), lut.begin(), lut.begin()+(1<<bits));
+                    if (bits==3)
+                        v=((src[32+l/128*32+a] >> (2*(b%4))) & 3) | (((src[a] >> b) & 1) << 2);
+                    else if (!K && type==T_IQ4_XS) v=(src[8+b*16+j%16] >> (4*(j/16))) & 15;
+                    else if (bits==2) v=(src[l/64*18+2+l%64/4] >> (2*(l%4))) & 3;
+                    else if (bits==6)
+                        v=((src[l/128*64+(b%2)*32+a] >> (4*((b/2)%2))) & 15) |
+                          (((src[128+l/128*32+a] >> (2*(b%4))) & 3)<<4);
+                    else if (!K && type==T_IQ3_XXS) {
+                        const int mag=(iq3xxs_grid[src[2+l/4]] >> (8*(l%4))) & 255;
+                        v=(mag>>3) | (x[l]<0 ? 8 : 0);
+                    } else {
+                        v=(src[(bits==4 ? 16 : 48)+b/2*32+a] >> (4*(b%2))) & 15;
+                        if (bits==5) v|=((src[16+a]>>b)&1)<<4;
                     }
-                    std::memcpy(scales+group*2, &found.first->second, 2);
+                    const int h=(k+l)/16, z=(j&8)+(j&1)*4+(j%8)/2;
+                    if (bits>=4) row[h/2*16+z] |= (v&15) << (4*(h%2));
+                    else row[h/4*16+z] |= (v&3) << (2*(h%4));
+                    if (bits==3) row[cols/4+h/8*16+z] |= (v>>2) << (h%8);
+                    if (bits==5) row[cols/2+h/8*16+z] |= (v>>4) << (h%8);
+                    if (bits==6) row[cols/2+h/4*16+z] |= (v>>4) << (2*(h%4));
+                    if (exact) lut[v]=q8[b*34+2+a];
                 }
+                if (exact && !intern(lut.data(),scales+group*2)) return false;
             }
         }
         return true;
@@ -932,20 +1026,56 @@ struct DensePack {
         if (t.type != type || t.ne[0] % ti.block ||
             (columns ? int(indices.size()*32) : t.ne[0]) != cols)
             throw std::runtime_error(t.name + ": invalid compact dense slice");
-        if (!columns) {
-            for (int r : indices)
-                if (!append(checked_row_of(t,r,rb))) return false;
-            return true;
+        const int step=ti.block/32;
+        if (columns) {
+            for (int i=0; i<cols/32; ++i)
+                if (indices[i]<0 || indices[i]>=t.ne[0]/32 || indices[i]!=indices[i-i%step]+i%step || indices[i]%step!=i%step)
+                    throw std::runtime_error(t.name + ": split compact dense block");
         }
-        const int step = ti.block/32;
-        std::vector<uint8_t> buf(cols/ti.block*ti.bytes);
-        for (int i=0; i<cols/32; ++i)
-            if (indices[i]<0 || indices[i]>=t.ne[0]/32 || indices[i]!=indices[i-i%step]+i%step || indices[i]%step!=i%step)
-                throw std::runtime_error(t.name + ": split compact dense block");
-        for (int r=0; r<t.ne[1]; ++r) {
-            for (int i=0; i<cols/32; i+=step)
-                std::memcpy(buf.data()+i/step*ti.bytes, t.data+r*rb+indices[i]/step*ti.bytes, ti.bytes);
-            if (!append(buf.data())) return false;
+        const int rows=columns ? int(t.ne[1]) : int(indices.size());
+        const size_t first=data.size();
+        data.resize(first+rows*stride);
+        auto range = [&](DensePack& pack,int begin,int end) {
+            std::vector<uint8_t> buf(columns ? cols/ti.block*ti.bytes : 0);
+            for (int r=begin; r<end; ++r) {
+                const auto* src=checked_row_of(t,columns ? r : indices[r],rb);
+                if (columns) {
+                    for (int i=0; i<cols/32; i+=step)
+                        std::memcpy(buf.data()+i/step*ti.bytes,src+indices[i]/step*ti.bytes,ti.bytes);
+                    src=buf.data();
+                }
+                if (!pack.pack_row(src,data.data()+first+r*stride)) return false;
+            }
+            return true;
+        };
+        const int limit=int(std::clamp<long long>(env_int("FNX_DENSE_PACK_THREADS",
+            env_flag("FNX_DENSE_Q8_COMPACT_V2") || env_flag("FNX_DENSE_COMPACT_QK") ? 8 : 1),1,32));
+        const int workers=std::min(limit,rows/32);
+        if (!exact || workers<2) return range(*this,0,rows);
+        // Private probe arrays avoid per-group locks. Merge in row order so
+        // both dictionary numbering and packed bytes are schedule-independent.
+        std::vector<DensePack> shards;
+        shards.reserve(workers);
+        for (int i=0; i<workers; ++i) shards.emplace_back(type,cols,DenseMode::exact);
+        std::vector<std::future<bool>> jobs;
+        for (int i=0; i<workers; ++i)
+            jobs.push_back(std::async(std::launch::async,[&,i] {
+                return range(shards[i],rows*i/workers,rows*(i+1)/workers);
+            }));
+        for (int i=0; i<workers; ++i) {
+            if (!jobs[i].get()) return false;
+            const auto& local=shards[i].tables;
+            std::vector<uint16_t> ids(local.size()/entries);
+            for (size_t j=0; j<ids.size(); ++j)
+                if (!intern(local.data()+j*entries,reinterpret_cast<uint8_t*>(&ids[j]))) return false;
+            for (int r=rows*i/workers; r<rows*(i+1)/workers; ++r) {
+                auto* dst=data.data()+first+r*stride+codes+cols/16;
+                for (int j=0; j<cols/width; ++j) {
+                    uint16_t id;
+                    std::memcpy(&id,dst+2*j,2);
+                    std::memcpy(dst+2*j,&ids[id],2);
+                }
+            }
         }
         return true;
     }

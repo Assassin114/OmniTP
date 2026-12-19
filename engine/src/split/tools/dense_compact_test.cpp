@@ -3,6 +3,7 @@
 #include "tensor_convert.hpp"
 #include <cstdio>
 #include <array>
+#include <chrono>
 
 using namespace fnx;
 
@@ -24,7 +25,7 @@ struct Group {
 };
 
 static Group decode(const DensePack& pack, const uint8_t* row, int h) {
-    const int bits = pack.bits, group = bits == 3 ? h : h/2;
+    const int bits = pack.bits, group = h*16/pack.width;
     const auto* d = row + pack.codes;
     Group out;
     const uint8_t* lut = nullptr;
@@ -36,11 +37,38 @@ static Group decode(const DensePack& pack, const uint8_t* row, int h) {
     }
     for (int i=0; i<16; ++i) {
         const int s = (i/8)*8 + (i%2)*4 + i%8/2;
-        int v = bits == 4 ? (row[h/2*16+s] >> (h%2*4)) & 15 : (row[h/4*16+s] >> (h%4*2)) & 3;
+        int v = bits >= 4 ? (row[h/2*16+s] >> (h%2*4)) & 15 : (row[h/4*16+s] >> (h%4*2)) & 3;
         if (bits == 3) v += 4*((row[pack.cols/4+h/8*16+s] >> (h%8)) & 1);
+        if (bits == 5) v += 16*((row[pack.cols/2+h/8*16+s] >> (h%8)) & 1);
+        if (bits == 6) v += 16*((row[pack.cols/2+h/4*16+s] >> (2*(h%4))) & 3);
         out.q[i] = lut ? int8_t(lut[v]) : bits == 3 ? v-4 : conv::kvalues_iq4nl()[v];
     }
     return out;
+}
+
+// Independently emulate the four byte permutations used for the Q5/Q6
+// upper planes. The scalar decoder above addresses one byte at a time.
+static void verify_banks(const DensePack& p, const uint8_t* row, int h, const uint8_t* expected) {
+    const int groups=8/(p.bits-4);
+    const auto id=half_bits(row+p.codes+p.cols/16+2*(h*16/p.width));
+    const auto* lut=p.tables.data()+id*p.entries;
+    for (int i=0; i<16; i+=4) {
+        const auto* lo=row+h/2*16+i/8*8;
+        const auto* hi=row+p.cols/2+h/groups*16+i/8*8;
+        const unsigned perm=i%8 ? 0x7362 : 0x5140;
+        unsigned selector=0, flags=0;
+        for (int j=0; j<4; ++j) {
+            const unsigned a=(lo[j]>>(4*(h%2)))&15;
+            const unsigned b=(lo[j+4]>>(4*(h%2)))&15;
+            selector|=(a|(b<<4))<<(8*j);
+            flags|=unsigned(hi[(perm>>(4*j))&7])<<(8*j);
+        }
+        selector>>=4*(i%8);
+        auto mask=[&](int bit) { return ((flags>>((h%groups)*(p.bits-4)+bit))&0x01010101u)*255u; };
+        const unsigned banks=(mask(0)&0x10101010u) | (p.bits==6 ? mask(1)&0x20202020u : 0u);
+        for (int j=0; j<4; ++j)
+            check(lut[((selector>>(4*j))&15) | ((banks>>(8*j))&48)]==expected[i+j]);
+    }
 }
 
 // Compare packed rows to an independent selection of reference Q8 blocks.
@@ -54,6 +82,7 @@ static void verify(const DensePack& p, size_t first, const Tensor& ref, const st
             Group g = decode(p,row,h);
             check(!std::memcmp(row+p.codes+h/2*2,q,2));
             check(!std::memcmp(g.q,q+2+(h%2)*16,16));
+            if (p.bits>=5 && r<32) verify_banks(p,row,h,q+2+(h%2)*16);
         }
     }
 }
@@ -77,6 +106,7 @@ static std::vector<int> slice_indices(const Tensor& t, int card, bool& columns) 
 
 struct Totals {
     size_t q8=0, exact=0, native=0;
+    double pack_seconds=0;
     std::map<uint32_t, size_t> saved;
 };
 
@@ -92,20 +122,27 @@ static void measure(const Tensor& src, const Tensor& ref, int card, Totals& tota
     const size_t rows = columns ? src.ne[1] : index.size();
     const size_t base = rows*cols/32*34;
     size_t exact = base, native = base;
-    if (src.type == T_Q3_K || src.type == T_IQ4_XS || src.type == T_Q2_0) {
+    if (src.type == T_Q3_K || src.type == T_IQ4_XS || src.type == T_Q2_0 ||
+        src.type == T_IQ3_XXS || src.type == T_Q4_K || src.type == T_Q5_K || src.type == T_Q6_K) {
         // GDN gate precedes qkv in the map. Charge only dictionary growth
         // for a second projection using the same layer and source format.
         const bool gdn = src.name.find(".attn_gate.")!=std::string::npos || src.name.find(".attn_qkv.")!=std::string::npos;
         const auto key = gdn ? src.name.substr(0,src.name.find(".attn_"))+"-"+std::to_string(src.type) : src.name;
         auto& p = shared.try_emplace(key,src.type,cols,DenseMode::exact).first->second;
         const size_t before = p.bytes(), first = p.data.size();
-        check(p.slice(src,index,columns));
-        verify(p,first,ref,index,columns);
+        const auto start=std::chrono::steady_clock::now();
+        if (!p.slice(src,index,columns)) throw std::runtime_error(src.name + ": dictionary full");
+        totals.pack_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        try { verify(p,first,ref,index,columns); }
+        catch (const std::exception&) { throw std::runtime_error(src.name + ": reference mismatch"); }
         exact = p.bytes()-before;
-        check(exact<base);
+        if (exact>=base) {
+            std::fprintf(stderr,"%s card %d: Q8 fallback (%zu >= %zu)\n",src.name.c_str(),card,exact,base);
+            exact=base;
+        }
         totals.saved[src.type] += base-exact;
         if (!gdn || src.name.find(".attn_qkv.")!=std::string::npos) shared.erase(key);
-        if (src.type!=T_Q2_0) {
+        if (src.type==T_Q3_K || src.type==T_IQ4_XS) {
             DensePack direct(src.type,cols,DenseMode::native);
             native = rows*direct.stride;
         }
@@ -116,7 +153,7 @@ static void measure(const Tensor& src, const Tensor& ref, int card, Totals& tota
     std::printf(",%zu,%zu,%zu",base,exact,native);
 }
 
-static void scan(const char* path) {
+static void scan(const char* path,bool qk_only=false) {
     Gguf gg(path);
     Totals totals[2];
     std::map<std::string,DensePack> shared[2];
@@ -125,6 +162,12 @@ static void scan(const char* path) {
     std::puts(",q8_0,exact_0,native_0,q8_1,exact_1,native_1");
     for (const auto& item : gg.tensors()) {
         Tensor t = item.second;
+        if (qk_only) {
+            bool columns;
+            if ((t.type!=T_Q4_K && t.type!=T_Q5_K && t.type!=T_Q6_K) ||
+                t.name.compare(0,4,"blk.") || std::atoi(t.name.c_str()+4)>=NL ||
+                slice_indices(t,0,columns).empty()) continue;
+        }
         if (t.name.find(".attn_gate.") != std::string::npos)
             for (auto& s : shared) s.clear();
         if (conv::wanted_type(t.name) != T_Q8_0) continue;
@@ -149,6 +192,7 @@ static void scan(const char* path) {
     for (int c=0; c<2; ++c) {
         const auto& r = totals[c];
         std::fprintf(stderr,"card %d: q8=%zu exact=%zu native=%zu\n",c,r.q8,r.exact,r.native);
+        std::fprintf(stderr,"pack only: %.3f s (excludes reference conversion and verification)\n",r.pack_seconds);
         for (auto entry : r.saved)
             std::fprintf(stderr,"type %u: saved %zu\n",entry.first,entry.second);
     }
@@ -187,7 +231,11 @@ static double golden(uint32_t type, DenseMode mode, int cols) {
     for (size_t off=0; off<data.size(); off+=ti.bytes) {
         const int exp = type==T_IQ4_XS ? 0x0400 : 0x1400;
         uint16_t d = off==0 ? 0 : uint16_t((next()&1)*32768+exp+next());
-        std::memcpy(data.data()+off+(type==T_Q3_K ? 108 : 0),&d,2);
+        std::memcpy(data.data()+off+(type==T_Q3_K ? 108 : type==T_Q6_K ? 208 : 0),&d,2);
+        if (type==T_Q4_K || type==T_Q5_K) {
+            uint16_t m=uint16_t(0x1400+next());
+            std::memcpy(data.data()+off+2,&m,2);
+        }
     }
     t.data=data.data();
     DensePack pack(type,cols,mode);
@@ -251,7 +299,67 @@ static double golden(uint32_t type, DenseMode mode, int cols) {
     return worst;
 }
 
-int main(int argc, char** argv) {
+static void dictionary_test() {
+    DensePack p(T_Q2_0,256,DenseMode::exact);
+    uint8_t id[2];
+    bool collision=false;
+    std::vector<bool> seen(1<<17);
+    for (uint32_t i=0; i<=65536; ++i) {
+        const uint32_t value=i*2654435761u;
+        const auto* key=reinterpret_cast<const uint8_t*>(&value);
+        auto slot=p.bucket(key);
+        collision |= seen[slot];
+        seen[slot]=true;
+        check(p.intern(key,id)==(i<65536));
+        if (i<65536) check(half_bits(id)==i);
+    }
+    check(collision);
+    for (uint32_t i=0; i<65536; ++i) {
+        const uint32_t value=i*2654435761u;
+        check(p.intern(reinterpret_cast<const uint8_t*>(&value),id) && half_bits(id)==i);
+    }
+}
+
+static void parallel_test(uint32_t type) {
+    Tensor t;
+    t.type=type;
+    t.ne[0]=512;
+    t.ne[1]=129;
+    t.nbytes=t.row_bytes()*t.ne[1];
+    std::vector<uint8_t> data(t.nbytes);
+    uint32_t seed=37;
+    for (auto& v:data) v=uint8_t((seed=1664525*seed+1013904223)>>24);
+    const auto ti=fnx::type_info(type);
+    for (size_t i=0; i<data.size(); i+=ti.bytes) {
+        data[i+(type==T_Q6_K ? 209 : type==T_Q3_K ? 109 : 1)]=0x11;
+        if (type==T_Q4_K || type==T_Q5_K) data[i+3]=0x18;
+    }
+    t.data=data.data();
+    Tensor ref=t;
+    std::vector<uint8_t> q8;
+    conv::convert(ref,T_Q8_0,q8);
+    for (bool columns : {true,false}) {
+        std::vector<int> idx;
+        if (columns) for (int i=0; i<16; ++i) idx.push_back(i^8);
+        else for (int i=128; i>=0; --i) idx.push_back(i);
+        DensePack serial(type,512,DenseMode::exact), parallel(type,512,DenseMode::exact);
+        auto threads=[](const char* n) {
+#ifdef _WIN32
+            _putenv_s("FNX_DENSE_PACK_THREADS",n);
+#else
+            setenv("FNX_DENSE_PACK_THREADS",n,1);
+#endif
+        };
+        threads("1");
+        check(serial.slice(t,idx,columns));
+        threads("4");
+        check(parallel.slice(t,idx,columns));
+        verify(parallel,0,ref,idx,columns);
+        check(serial.tables==parallel.tables && serial.data==parallel.data);
+    }
+}
+
+int main(int argc, char** argv) try {
     Tensor t;
     t.type=T_Q3_K;
     t.ne[0]=512;
@@ -261,14 +369,35 @@ int main(int argc, char** argv) {
         p.slice(t,{0,1,2,3,4,5,6,8},true);
     } catch (const std::runtime_error&) { rejected=true; }
     check(rejected);
-    for (uint32_t q : {T_Q3_K,T_IQ4_XS,T_Q2_0}) {
+    const auto* requested=std::getenv("FNX_DENSE_PACK_THREADS");
+    const std::string saved=requested ? requested : "";
+    dictionary_test();
+    for (uint32_t q : {T_Q3_K,T_IQ4_XS,T_Q2_0,T_IQ3_XXS,T_Q4_K,T_Q5_K,T_Q6_K}) {
+        parallel_test(q);
         for (auto mode : {DenseMode::native,DenseMode::exact}) {
-            if (q==T_Q2_0 && mode==DenseMode::native) continue;
+            if (q!=T_Q3_K && q!=T_IQ4_XS && mode==DenseMode::native) continue;
             double worst=0;
             for (int n : {256,768,2560,3072}) worst=std::max(worst,golden(q,mode,n));
             std::fprintf(stderr,"type=%u exact=%d T=1..16 max_abs=%.9g\n",q,int(mode==DenseMode::exact),worst);
         }
     }
+#ifdef _WIN32
+    _putenv_s("FNX_DENSE_PACK_THREADS",saved.c_str());
+#else
+    if (saved.empty()) unsetenv("FNX_DENSE_PACK_THREADS");
+    else setenv("FNX_DENSE_PACK_THREADS",saved.c_str(),1);
+#endif
     if (argc == 2) scan(argv[1]);
+    if (argc == 3 && std::string(argv[1])=="--qk") {
+#ifdef _WIN32
+        _putenv_s("FNX_DENSE_COMPACT_QK","1");
+#else
+        setenv("FNX_DENSE_COMPACT_QK","1",1);
+#endif
+        scan(argv[2],true);
+    }
     return 0;
+} catch (const std::exception& ex) {
+    std::fprintf(stderr,"dense compact test: %s\n",ex.what());
+    return 1;
 }

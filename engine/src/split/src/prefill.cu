@@ -628,6 +628,11 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
 #if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+static bool pf_compact75(const DW& w) {
+    static const bool enabled=env_int("FNX_DENSE_COMPACT_PREFILL",env_flag("FNX_DENSE_Q8_COMPACT_V2"))!=0;
+    return enabled && w.p && !w.s.q && w.s.d && w.p!=w.s.d;
+}
+
 void pf_dense_xh(Engine::Pf& p, const DW& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s, bool start_qkv = false) {
     bool qkv = false;
     // Main: pf_dense(Q), then pf_dense_xh(K,V). Draft: pf_dense(K,V).
@@ -635,6 +640,14 @@ void pf_dense_xh(Engine::Pf& p, const DW& w, int rows, int cols, int C, float* o
     if (pf_imma75() && cols == N) {
         qkv = start_qkv || ((out == p.k || out == p.v) && rows == NKVH*HD && ldo == rows);
         if (start_qkv) pf_qkv75(p.xh, C, true, s);
+    }
+    if (pf_compact75(w)) {
+        if (cols!=w.n_in || rows>w.n_out || cols%32 || cols+cols/32*18>D)
+            throw std::runtime_error("prefill: invalid compact activation shape");
+        // xh has C*D halfs. Keep the input intact for later projections.
+        const auto xq=qkv ? pf_qkv75(p.xh,C,false,s)
+                          : pf_quant75(p.xh+size_t(C)*cols,p.xh,C*(cols/32),s);
+        return dense_prefill75(w,xq.q,xq.d,C,rows,out,ldo,s);
     }
     if (w.s.q) return pf_dense_xh(p,w.s,rows,cols,C,out,ldo,s,qkv);
 #else
@@ -656,6 +669,21 @@ void pf_dense_xh(Engine::Pf& p, const DW& w, int rows, int cols, int C, float* o
 void pf_compact_qkvz(Engine::Pf& p, const DW& qkv, const DW& z, int C, cudaStream_t s) {
     constexpr int slice = int(PF_WH / N / 128) * 128;
     const int rows = qkv.n_out + z.n_out;
+    if (pf_compact75(qkv) || pf_compact75(z)) {
+        const auto xq=pf_qkv75(p.xh,C,true,s);
+        auto project=[&](const DW& w,float* out) {
+            if (pf_compact75(w)) return dense_prefill75(w,xq.q,xq.d,C,w.n_out,out,rows,s);
+            if (w.s.q && !(uintptr_t(w.s.q)&15)) {
+                k_pf_q8_imma75<<<dim3((w.n_out+63)/64,(C+63)/64),128,0,s>>>(
+                    xq,w.s,C,w.n_out,N/32,out,rows);
+                return ckc(cudaGetLastError(),"prefill mixed Q8 IMMA");
+            }
+            pf_dense_xh(p,w,w.n_out,N,C,out,rows,s);
+        };
+        project(qkv,p.qkvz);
+        project(z,p.qkvz+qkv.n_out);
+        return;
+    }
     auto unpack = [&](const DW& w, int first, int count, __half* dst) {
         if (!count) return;
         if (!w.s.q) return dense_quant_f16(w, first, count, dst, s);

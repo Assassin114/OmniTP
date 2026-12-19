@@ -1568,11 +1568,14 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
-    else if (native_dense_type(W.type)) dense_quant_gemv(W, y, out, W.n_out, T, b.st);
+    else if (native_dense_type(W.type) || (W.p && W.s.d)) dense_quant_gemv(W, y, out, W.n_out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
 void Engine::project_qkv(const LayerW& L, CardBuf& b, int T) {
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+    if (dense_segments75(L.wq,L.wk,L.wv,b.xq,b.qg,b.k,b.v,T,b.st)) return;
+#endif
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 4096) {
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
@@ -1600,6 +1603,9 @@ static void project_gdn_weights(const LayerW& L, const void* y, float* out, int 
 }
 
 void Engine::project_batch_gdn(const LayerW& L, CardBuf& b, int nv, int T) {
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+    if (dense_ab75(L,b.xq,b.qkvz,b.mixed,b.ab,2*nv,T,b.st)) return;
+#endif
     if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out <= gdn_fuse_max_rows()) {
         q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
     } else {
@@ -1868,6 +1874,11 @@ void Engine::enqueue(int T, bool dumps, bool par_select) {
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch, avoiding the auxiliary stream's fork and join.
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+                if (dense_ab75(L,b.xq,b.qkvz,b.mixed,b.ab,2*nv,T,b.st)) {
+                    // The compact grid wrote both outputs on b.st.
+                } else
+#endif
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out <= gdn_fuse_max_rows()) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {

@@ -86,6 +86,15 @@ constexpr bool q8s_imma_policy(int rows, int cols, int T, bool sm75_table) {
     return T >= 12;
 }
 
+#if !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75 && !FNX_HIP
+bool dense_segments75(const DW& q, const DW& k, const DW& v, const void* y,
+                      float* oq, float* ok, float* ov, int T, void* st);
+bool dense_ab75(const LayerW& layer, const void* y, float* out, const float* x,
+                float* aux, int aux_rows, int T, void* st);
+void dense_prefill75(const DW& w, const int8_t* q, const float* d, int tokens, int rows,
+                     float* out, int ldo, void* st);
+#endif
+
 struct HcPeer {
     // Zero for packed shards. Replicas use the threshold and full up-weight stream stride.
     int wide_min_t = 0;
