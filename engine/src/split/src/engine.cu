@@ -623,7 +623,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long kv_guard_pos = env_int("FNX_Q8_KV_GUARD_POS", 4096);
         if (kv_guard_pos < 0 || kv_guard_pos > 262144)
             throw std::runtime_error("FNX_Q8_KV_GUARD_POS: want 0..262144 positions, got " + std::to_string(kv_guard_pos));
-        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 1);
         if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
             throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
         const bool q4_pf_arena = m.arena && q4_arena_sw != 0;
@@ -728,7 +728,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const long long auto_full_sw = env_int("FNX_RESIDENCY_AUTO_FULL", 0);
         if (auto_full_sw != 0 && auto_full_sw != 1)
             throw std::runtime_error("FNX_RESIDENCY_AUTO_FULL: want 0 or 1, got " + std::to_string(auto_full_sw));
-        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+        const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 1);
         if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
             throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
         const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 1);

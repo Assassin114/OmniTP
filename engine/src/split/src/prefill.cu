@@ -1916,7 +1916,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const long long kv_guard_sw = env_int("FNX_Q8_KV_GUARD", 1);
     if (kv_guard_sw != 0 && kv_guard_sw != 1)
         throw std::runtime_error("FNX_Q8_KV_GUARD: want 0 or 1, got " + std::to_string(kv_guard_sw));
-    const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 0);
+    const long long dyn_pass_sw = env_int("FNX_PF_DYN_PASS", 1);
     if (dyn_pass_sw != 0 && dyn_pass_sw != 1)
         throw std::runtime_error("FNX_PF_DYN_PASS: want 0 or 1, got " + std::to_string(dyn_pass_sw));
     const long long xpass_sw = env_int("FNX_PF_XPASS_PREFETCH", 0);
@@ -2354,7 +2354,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
     static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
     const int eff_hcs_min = v3.hcs_force == 2 ? std::min(hcs_min, 2) : hcs_min;
-    if (v3.hcs_force == 0 || (int) chunks.size() < eff_hcs_min) hs = false;
+    // Dynamic borrowing must not change the default split reduction order.
+    const int base_pass = v3.cards[0].base_pass;
+    const bool gate_on_base = v3.dyn_pass_on && nk > base_pass &&
+                              !std::getenv("FNX_PF_HCS_FORCE") && !std::getenv("FNX_PF_HCSPLIT_MIN");
+    if (v3.hcs_force == 0 || (gate_on_base ? base_pass : nk) < eff_hcs_min) hs = false;
     for (const PfChunk& ck : chunks)
         if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
     auto use = [&](int j) {
