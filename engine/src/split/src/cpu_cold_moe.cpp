@@ -1,5 +1,6 @@
 #include "cpu_cold_moe.hpp"
 #include "env.hpp"
+#include "pf_cpu_cold.cuh"
 #include "tensor_convert.hpp"
 #include <chrono>
 #include <cstdio>
@@ -161,6 +162,14 @@ template <int Type> __m256i unpack(const uint8_t *p, int g, unsigned aux) {
   }
 }
 
+__m256i unpack_q51(const uint8_t *p) {
+  const auto high = _mm256_set1_epi32(int(u32(p + 4)));
+  const auto bytes = _mm256_shuffle_epi8(high, _mm256_set_epi64x(
+      0x0303030303030303LL, 0x0202020202020202LL, 0x0101010101010101LL, 0));
+  const auto bits = _mm256_set1_epi64x(0x8040201008040201ULL);
+  const auto set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits);
+  return _mm256_or_si256(nibbles(p + 8), _mm256_and_si256(set, _mm256_set1_epi8(16)));
+}
 int reduce4(__m128i v) {
   v = _mm_hadd_epi32(v, v);
   return _mm_cvtsi128_si32(_mm_hadd_epi32(v, v));
@@ -254,6 +263,96 @@ void block_dot(const uint8_t *p, const ColdQ8 *const *x, int offset, int n,
 }
 } // namespace
 
+namespace {
+#if defined(__AVX2__) && (defined(_MSC_VER) || (defined(__F16C__) && defined(__FMA__)))
+#define FNX_HALF_SIMD 1
+inline uint16_t to_half(float v) {
+  return uint16_t(_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), 0), 0));
+}
+inline float rounded(float v) { return half(to_half(v)); }
+
+// One activation block feeds four output rows. In MMA mode round each
+// subscale and each reconstructed weight to half before the FP32 dot.
+template<int Type, bool MMA>
+void dot4(const char* row, size_t stride, const void* input, int cols, float* out) {
+  constexpr bool k = Type == T_Q4_K || Type == T_Q5_K;
+  constexpr int bytes = Type == T_Q4_K ? 144 : Type == T_Q5_K ? 176 : Type == T_Q5_1 ? 24 : 34;
+  __m256 acc[4] = {};
+  std::fill_n(out, 4, 0.f);
+  for (int b = 0; b < cols / 32; ++b) {
+    const auto* base = reinterpret_cast<const uint8_t*>(row) + (k ? b / 8 : b) * bytes;
+    const int g = b % 8;
+    __m256 x[4];
+    if constexpr (MMA) {
+      const auto* a = static_cast<const uint16_t*>(input) + b * 32;
+      for (int i = 0; i < 4; ++i)
+        x[i] = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 8*i)));
+    }
+    for (int r = 0; r < 4; ++r) {
+      const auto* p = base + r * stride;
+      const float d = half(u16(p));
+      const float m = Type == T_Q8_0 ? 0 : half(u16(p+2));
+      uint8_t sc = 1, mn = 1;
+      __m256i q;
+      if constexpr (k) {
+        conv::scale_min_k4(g, p+4, sc, mn);
+        q = unpack<Type>(p, g, 0);
+      } else if constexpr (Type == T_Q5_1) q = unpack_q51(p);
+      else q = load32(p+2);
+      if constexpr (MMA) {
+        const auto scale = _mm256_set1_ps(k ? rounded(d*sc) : d);
+        const auto bias = _mm256_set1_ps(k ? rounded(-m*mn) : m);
+        for (int i = 0; i < 4; ++i) {
+          const auto v = _mm256_castsi256_si128(q);
+          const auto codes = Type == T_Q8_0 ? _mm256_cvtepi8_epi32(v) : _mm256_cvtepu8_epi32(v);
+          const auto w = _mm256_fmadd_ps(_mm256_cvtepi32_ps(codes), scale, bias);
+          acc[r] = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm256_cvtps_ph(w, 0)), x[i], acc[r]);
+          q = _mm256_permute4x64_epi64(q, _MM_SHUFFLE(0,3,2,1));
+        }
+      } else {
+        const auto& a = static_cast<const ColdQ8*>(input)[b];
+        auto prod = products<Type == T_Q8_0>(q, a);
+        int dot = reduce4(_mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1)));
+        if constexpr (k) out[r] += half(a.d) * (d * sc * dot - m * mn * a.qsum32);
+        else if constexpr (Type == T_Q5_1) out[r] += rounded(d * half(a.d)) * dot + rounded(m * half(a.sum));
+        else out[r] += d * half(a.d) * dot;
+      }
+    }
+  }
+  if constexpr (MMA) {
+    for (int r = 0; r < 4; ++r) {
+      auto v = _mm_add_ps(_mm256_castps256_ps128(acc[r]), _mm256_extractf128_ps(acc[r], 1));
+      v = _mm_hadd_ps(v,v);
+      out[r] = _mm_cvtss_f32(_mm_hadd_ps(v,v));
+    }
+  }
+}
+#else
+#define FNX_HALF_SIMD 0
+inline uint16_t to_half(float v) { return conv::f2h(v); }
+#endif
+template<bool MMA>
+void run4(int type, const char* row, size_t stride, const void* x, int cols, float* out) {
+#if FNX_HALF_SIMD
+  switch (type) {
+    case T_Q4_K: return dot4<T_Q4_K,MMA>(row,stride,x,cols,out);
+    case T_Q5_K: return dot4<T_Q5_K,MMA>(row,stride,x,cols,out);
+    case T_Q5_1: return dot4<T_Q5_1,MMA>(row,stride,x,cols,out);
+    case T_Q8_0: return dot4<T_Q8_0,MMA>(row,stride,x,cols,out);
+  }
+#endif
+  if constexpr (MMA) throw std::invalid_argument("unsupported CPU half dot");
+  else for (int i = 0; i < 4; ++i)
+    out[i] = cold_dot(type, row+i*stride, static_cast<const ColdQ8*>(x), cols);
+}
+} // namespace
+void cold_half_dot4(int type, const char* row, size_t stride, const uint16_t* x, int cols, float* out) {
+  run4<true>(type,row,stride,x,cols,out);
+}
+void cold_decode_dot4(int type, const char* row, size_t stride, const ColdQ8* x, int cols, float* out) {
+  run4<false>(type,row,stride,x,cols,out);
+}
+
 ColdQ8 cold_quantize(const float *x) {
   ColdWire out{};
   float sum[32], peak = 0;
@@ -279,6 +378,10 @@ bool cold_avx2() {
 #endif
 }
 ColdMode cold_mode(const char *s) {
+#if !FNX_Q4_35B && !FNX_27B
+  if (!s && env_int("FNX_CPU_COLD_HYBRID_MAX", 0) > 0)
+    return ColdMode::on;
+#endif
   if (!s || !std::strcmp(s, "0"))
     return ColdMode::off;
   if (!std::strcmp(s, "1"))
@@ -552,9 +655,9 @@ void CpuColdMoE::dispatch_prefill(PfColdRequest req) {
     throw std::runtime_error("CpuColdMoE: cannot dispatch prefill during an active decode window");
   const size_t need_in = static_cast<size_t>(req.rows) * static_cast<size_t>(n_ / 32);
   const size_t need_hid = static_cast<size_t>(req.count) * static_cast<size_t>(ff_ / 32);
-  if (input_.size() < need_in)
+  if (!req.wait_input.target<PfHalfInput>() && input_.size() < need_in)
     input_.resize(need_in);
-  if (hidden_.size() < need_hid)
+  if (!req.wait_input.target<PfHalfInput>() && hidden_.size() < need_hid)
     hidden_.resize(need_hid);
   pf_err_ = nullptr;
   pf_req_ = std::move(req);
@@ -584,6 +687,16 @@ void CpuColdMoE::wait_prefill() {
     pf_err_ = nullptr;
     std::rethrow_exception(e);
   }
+}
+
+// Read once for the lifetime of the decode pools, like the CUDA planner.
+static bool hybrid_decode() {
+#if FNX_Q4_35B || FNX_27B
+  return false;
+#else
+  static const bool active = env_int("FNX_CPU_COLD_HYBRID_MAX", 0) > 0;
+  return active;
+#endif
 }
 
 void CpuColdMoE::run(int id) {
@@ -656,6 +769,10 @@ void CpuColdMoE::run(int id) {
           if (req == 1)
             std::fprintf(stderr, "fnx: CPU cold card %d: first request, workers=%d avx2=%d spin=%d\n",
                          card_, workers_, int(vectorize_), int(spin_));
+          if (hybrid_decode()) {
+            for (int i = 0; i < b_.mail->rows * (n_ / 32); ++i)
+              input_[i] = expand(b_.x[i]);
+          }
           epoch_.store(req);
           wake();
           compute(id, req);
@@ -677,45 +794,72 @@ void CpuColdMoE::compute_prefill(int id, unsigned seq) {
   const int blocks = ff_ / 32, chunks = n_ / 32;
   const ColdRoute *tasks = pf_req_.tasks;
   float *dst = pf_req_.out;
-  for (int task; (task = next_.fetch_add(8)) < rows * chunks;)
-    for (int i = task; i < std::min(task + 8, rows * chunks); ++i)
-      input_[i] = expand(pf_req_.x[i]);
-  barrier();
-  const ColdQ8 *x[cold_max_rows];
-  float gate[cold_max_rows], up[cold_max_rows], h[cold_max_rows][32];
-  for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
-    const ColdJob job = tasks[task / blocks].job;
-    const int block = task % blocks;
-    const char *base = layer.gu[job.e] + 32 * block * layer.gu_row;
-    for (int off = 0; off < job.n; off += cold_max_rows) {
-      const int sub = std::min(cold_max_rows, job.n - off);
-      for (int i = 0; i < sub; ++i)
-        x[i] = input_.data() + tasks[job.start + off + i].token * chunks;
-      for (int j = 0; j < 32; ++j) {
-        cold_dot_batch(layer.gu_type, base + j * layer.gu_row, x, n_, sub, gate,
-                       vectorize_);
-        cold_dot_batch(layer.gu_type, base + (ff_ + j) * layer.gu_row, x, n_,
-                       sub, up, vectorize_);
-        for (int i = 0; i < sub; ++i)
-          h[i][j] = (gate[i] / (1.f + std::exp(-gate[i]))) * up[i];
+  if (const auto* fp = pf_req_.wait_input.target<PfHalfInput>()) {
+    for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
+      const auto job = tasks[task / blocks].job;
+      const int r = 32 * (task % blocks);
+      for (int i = job.start; i < job.start + job.n; ++i) {
+        const auto* x = fp->x + tasks[i].token * n_;
+        for (int j = r; j < r+32; j += 4) {
+          float g[4], u[4];
+          const auto* base = layer.gu[job.e] + j * layer.gu_row;
+          cold_half_dot4(layer.gu_type, base, layer.gu_row, x, n_, g);
+          cold_half_dot4(layer.gu_type, base + ff_*layer.gu_row, layer.gu_row, x, n_, u);
+          for (int k = 0; k < 4; ++k)
+            fp->hidden[i * ff_ + j+k] = to_half(g[k] / (1.f + std::exp(-g[k])) * u[k]);
+        }
       }
-      for (int i = 0; i < sub; ++i)
-        hidden_[(job.start + off + i) * blocks + block] = cold_quantize(h[i]);
     }
-  }
-  barrier();
-  for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
-    const ColdJob job = tasks[task / chunks].job;
-    const int r = 32 * (task % chunks);
-    for (int off = 0; off < job.n; off += cold_max_rows) {
-      const int sub = std::min(cold_max_rows, job.n - off);
-      for (int i = 0; i < sub; ++i)
-        x[i] = hidden_.data() + (job.start + off + i) * blocks;
-      for (int j = r; j < r + 32; ++j) {
-        cold_dot_batch(layer.down_type, layer.down[job.e] + j * layer.down_row,
-                       x, ff_, sub, gate, vectorize_);
+    barrier();
+    for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
+      const auto job = tasks[task / chunks].job;
+      const int r = 32 * (task % chunks);
+      for (int i = job.start; i < job.start + job.n; ++i)
+        for (int j = r; j < r+32; j += 4)
+          cold_half_dot4(layer.down_type, layer.down[job.e] + j*layer.down_row,
+                         layer.down_row, fp->hidden + i*ff_, ff_, dst + i*n_ + j);
+    }
+  } else {
+    for (int task; (task = next_.fetch_add(8)) < rows * chunks;)
+      for (int i = task; i < std::min(task + 8, rows * chunks); ++i)
+        input_[i] = expand(pf_req_.x[i]);
+    barrier();
+    const ColdQ8 *x[cold_max_rows];
+    float gate[cold_max_rows], up[cold_max_rows], h[cold_max_rows][32];
+    for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
+      const ColdJob job = tasks[task / blocks].job;
+      const int block = task % blocks;
+      const char *base = layer.gu[job.e] + 32 * block * layer.gu_row;
+      for (int off = 0; off < job.n; off += cold_max_rows) {
+        const int sub = std::min(cold_max_rows, job.n - off);
         for (int i = 0; i < sub; ++i)
-          dst[(job.start + off + i) * n_ + j] = gate[i];
+          x[i] = input_.data() + tasks[job.start + off + i].token * chunks;
+        for (int j = 0; j < 32; ++j) {
+          cold_dot_batch(layer.gu_type, base + j * layer.gu_row, x, n_, sub, gate,
+                         vectorize_);
+          cold_dot_batch(layer.gu_type, base + (ff_ + j) * layer.gu_row, x, n_,
+                         sub, up, vectorize_);
+          for (int i = 0; i < sub; ++i)
+            h[i][j] = (gate[i] / (1.f + std::exp(-gate[i]))) * up[i];
+        }
+        for (int i = 0; i < sub; ++i)
+          hidden_[(job.start + off + i) * blocks + block] = cold_quantize(h[i]);
+      }
+    }
+    barrier();
+    for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
+      const ColdJob job = tasks[task / chunks].job;
+      const int r = 32 * (task % chunks);
+      for (int off = 0; off < job.n; off += cold_max_rows) {
+        const int sub = std::min(cold_max_rows, job.n - off);
+        for (int i = 0; i < sub; ++i)
+          x[i] = hidden_.data() + (job.start + off + i) * blocks;
+        for (int j = r; j < r + 32; ++j) {
+          cold_dot_batch(layer.down_type, layer.down[job.e] + j * layer.down_row,
+                         x, ff_, sub, gate, vectorize_);
+          for (int i = 0; i < sub; ++i)
+            dst[(job.start + off + i) * n_ + j] = gate[i];
+        }
       }
     }
   }
@@ -733,49 +877,81 @@ void CpuColdMoE::compute(int id, unsigned req) {
   const int count = b_.mail->count, groups = b_.mail->jobs,
             rows = b_.mail->rows;
   const int blocks = ff_ / 32, chunks = n_ / 32;
-  // Convert the wire blocks once per input token, before fan-out to experts.
-  for (int task; (task = next_.fetch_add(8)) < rows * chunks;)
-    for (int i = task; i < std::min(task + 8, rows * chunks); ++i)
-      input_[i] = expand(b_.x[i]);
-  barrier();
-  const ColdQ8 *x[cold_max_rows];
-  float gate[cold_max_rows], up[cold_max_rows], h[cold_max_rows][32];
-  for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
-    const ColdJob job = b_.pairs[task / blocks].job;
-    const int block = task % blocks;
-    const char *base = layer.gu[job.e] + 32 * block * layer.gu_row;
-    for (int i = 0; i < job.n; ++i)
-      x[i] = input_.data() + b_.pairs[job.start + i].token * chunks;
-    for (int j = 0; j < 32; ++j) {
-      cold_dot_batch(layer.gu_type, base + j * layer.gu_row, x, n_, job.n, gate,
-                     vectorize_);
-      cold_dot_batch(layer.gu_type, base + (ff_ + j) * layer.gu_row, x, n_,
-                     job.n, up, vectorize_);
-      for (int i = 0; i < job.n; ++i)
-        h[i][j] = (gate[i] / (1.f + std::exp(-gate[i]))) * up[i];
-    }
-    for (int i = 0; i < job.n; ++i)
-      hidden_[(job.start + i) * blocks + block] = cold_quantize(h[i]);
-  }
-  barrier();
-  // Do not break an expert group at a mapped-stage boundary. Use the local
-  // buffer for overflow, then publish one stage at a time in routing order.
+  const bool hybrid = hybrid_decode() && count == groups && count <= 2;
   float *dst = count > rows ? output_.data() : b_.part;
-  for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
-    const ColdJob job = b_.pairs[task / chunks].job;
-    const int r = 32 * (task % chunks);
-    for (int i = 0; i < job.n; ++i)
-      x[i] = hidden_.data() + (job.start + i) * blocks;
-    for (int j = r; j < r + 32; ++j) {
-      cold_dot_batch(layer.down_type, layer.down[job.e] + j * layer.down_row, x,
-                     ff_, job.n, gate, vectorize_);
-      for (int i = 0; i < job.n; ++i)
-        dst[(job.start + i) * n_ + j] = gate[i];
+  if (hybrid) {
+    // Hybrid jobs are singleton misses. Input was expanded by the leader
+    // before epoch publication. Only the SwiGLU dependency is a barrier.
+    for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
+      const auto job = b_.pairs[task / blocks].job;
+      const int block = task % blocks;
+      const auto* x = input_.data() + b_.pairs[job.start].token * chunks;
+      float h[32];
+      for (int j = 0; j < 32; j += 4) {
+        float g[4], u[4];
+        const char* base = layer.gu[job.e] + (32*block + j)*layer.gu_row;
+        cold_decode_dot4(layer.gu_type, base, layer.gu_row, x, n_, g);
+        cold_decode_dot4(layer.gu_type, base + ff_*layer.gu_row, layer.gu_row, x, n_, u);
+        for (int k = 0; k < 4; ++k) h[j+k] = g[k] / (1.f + std::exp(-g[k])) * u[k];
+      }
+      hidden_[job.start * blocks + block] = cold_quantize(h);
     }
+    barrier();
+    for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
+      const auto job = b_.pairs[task / chunks].job;
+      const int r = 32 * (task % chunks);
+      for (int j = r; j < r+32; j += 4)
+        cold_decode_dot4(layer.down_type, layer.down[job.e] + j*layer.down_row, layer.down_row,
+                         hidden_.data() + job.start*blocks, ff_, dst + job.start*n_ + j);
+    }
+    // The GPU cannot submit another layer until this last worker publishes done.
+    if (arrived_.fetch_add(1) + 1 != workers_) return;
+    next_ = 0;
+    arrived_ = 0;
+  } else {
+    // Convert the wire blocks once per input token, before fan-out to experts.
+    for (int task; (task = next_.fetch_add(8)) < rows * chunks;)
+      for (int i = task; i < std::min(task + 8, rows * chunks); ++i)
+        input_[i] = expand(b_.x[i]);
+    barrier();
+    const ColdQ8 *x[cold_max_rows];
+    float gate[cold_max_rows], up[cold_max_rows], h[cold_max_rows][32];
+    for (int task; (task = next_.fetch_add(1)) < groups * blocks;) {
+      const ColdJob job = b_.pairs[task / blocks].job;
+      const int block = task % blocks;
+      const char *base = layer.gu[job.e] + 32 * block * layer.gu_row;
+      for (int i = 0; i < job.n; ++i)
+        x[i] = input_.data() + b_.pairs[job.start + i].token * chunks;
+      for (int j = 0; j < 32; ++j) {
+        cold_dot_batch(layer.gu_type, base + j * layer.gu_row, x, n_, job.n, gate,
+                       vectorize_);
+        cold_dot_batch(layer.gu_type, base + (ff_ + j) * layer.gu_row, x, n_,
+                       job.n, up, vectorize_);
+        for (int i = 0; i < job.n; ++i)
+          h[i][j] = (gate[i] / (1.f + std::exp(-gate[i]))) * up[i];
+      }
+      for (int i = 0; i < job.n; ++i)
+        hidden_[(job.start + i) * blocks + block] = cold_quantize(h[i]);
+    }
+    barrier();
+    // Do not break an expert group at a mapped-stage boundary. Use the local
+    // buffer for overflow, then publish one stage at a time in routing order.
+    for (int task; (task = next_.fetch_add(1)) < groups * chunks;) {
+      const ColdJob job = b_.pairs[task / chunks].job;
+      const int r = 32 * (task % chunks);
+      for (int i = 0; i < job.n; ++i)
+        x[i] = hidden_.data() + (job.start + i) * blocks;
+      for (int j = r; j < r + 32; ++j) {
+        cold_dot_batch(layer.down_type, layer.down[job.e] + j * layer.down_row, x,
+                       ff_, job.n, gate, vectorize_);
+        for (int i = 0; i < job.n; ++i)
+          dst[(job.start + i) * n_ + j] = gate[i];
+      }
+    }
+    barrier();
+    if (id != 0)
+      return;
   }
-  barrier();
-  if (id != 0)
-    return;
   if (count > rows) {
     for (int first = 0; first < count; first += rows) {
       int batch = std::min(rows, count - first);

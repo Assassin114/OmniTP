@@ -14,9 +14,13 @@ constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR; 
 
 // Job rows are appended by atomicAdd and need not be in token order.
 __device__ __forceinline__ bool cache_admit(const Job& job, unsigned verified) {
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+    return cold_policy::keep_job(job, uint16_t(verified));
+#else
     for (int i = 0; i < job.n; ++i)
         if ((verified >> job.y[i]) & 1u) return true;
     return false;
+#endif
 }
 
 // One warp pins this layer's hits before assigning its misses. CLOCK skips pinned and lent slots,
@@ -24,7 +28,7 @@ __device__ __forceinline__ bool cache_admit(const Job& job, unsigned verified) {
 // A miss enters at heat one; repeated hits can retain up to three passes of protection.
 template <bool Stats = false, bool Selective = false, bool Probation = false>
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list,
-                           unsigned long long* stats = nullptr, unsigned verified = ~0u) {
+                           unsigned long long* stats = nullptr, unsigned verified = ~0u, const unsigned* rejected = nullptr) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
@@ -46,7 +50,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     for (int j0 = 0; j0 < nj; j0 += 32) {
         const int j = j0 + lane;
         bool missing = j < nj && ec.slot_of[base + jobs[j].w] < 0;
-        if constexpr (Selective) missing = missing && cache_admit(jobs[j], verified);
+        if constexpr (Selective) {
+            missing = missing && cache_admit(jobs[j], verified);
+            if (rejected && ((rejected[j0 / 32] >> lane) & 1u)) missing = false;
+        }
         unsigned miss = __ballot_sync(0xffffffffu, missing);
         while (miss) {
             const int job = j0 + __ffs(miss) - 1;
@@ -119,12 +126,61 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
 }
 
 #if !FNX_HIP && (FNX_KPART == 0 || FNX_KPART == 8)
+#if FNX_KPART == 0 && !FNX_Q4_35B && !FNX_27B
+// The split module owns one decode stream per device. Reset history on a
+// cache switch. All lanes see the pre-plan slots, including the CPU picks.
+struct RecentLayer {
+    unsigned recent_seen[16];
+    unsigned step;
+    const int* owner;
+};
+__device__ RecentLayer recent_layers[NL];
+__device__ __forceinline__ unsigned filter_misses(const ExpertCache& ec, int layer, const Job* jobs,
+        int nj, unsigned* rejected, bool two_hit, int limit) {
+    static_assert(NEXP <= 512);
+    const int lane = threadIdx.x;
+    auto& state = recent_layers[layer];
+    const unsigned step = state.owner == ec.slot_of ? state.step : 0;
+    if (cold_policy::rotate(step) && lane < 16) state.recent_seen[lane] = 0;
+    __syncwarp();
+    if (!lane) {
+        state.owner = ec.slot_of;
+        state.step = step + 1;
+    }
+    int picks = 0, a = -1, b = -1;
+    for (int base = 0; base < nj; base += 32) {
+        const int j = base + lane;
+        bool candidate = false;
+        if (j < nj) {
+            const int e = jobs[j].w;
+            const int slot = ec.slot_of[layer * NEXP + e];
+            const unsigned bit = 1u << (e & 31);
+            const unsigned old = atomicOr(state.recent_seen + (e >> 5), bit);
+            // Nonresident experts own no CLOCK reference. A cache hit
+            // always remains on the GPU, even if its reference aged to 0.
+            candidate = slot < 0 && cold_policy::first_miss(jobs[j].n, 0, old & bit);
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, candidate);
+        unsigned todo = mask, chosen = 0;
+        while (todo && cold_policy::take(picks, limit)) {
+            const int e = jobs[base + __ffs(todo) - 1].w;
+            if (!picks++) a = e; else b = e;
+            chosen |= todo & -todo;
+            todo &= todo - 1;
+        }
+        if (!lane) rejected[base / 32] = two_hit ? mask : chosen;
+    }
+    __syncwarp();
+    return cold_policy::selection(a, b);
+}
+#endif
 // An explicit plan when the router cannot decide the policy itself. Classify
 // against the pre-plan slot table, before any miss is assigned a new slot.
 // Scratch = [CPU active, hits, misses] followed by four P-element Job arrays.
 __device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int* list, const Job* gu,
         const Job* dn, const int* njobs, int pairs, int* scratch, bool cpu, bool automatic, bool overlap,
-        bool protect, bool probation, const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats) {
+        bool protect, bool probation, const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats,
+        bool two_hit = false, int hybrid = 0) {
     const int lane = threadIdx.x, nj = *njobs;
 #if FNX_CPU_COLD_BUILD
     if (automatic) {
@@ -134,6 +190,23 @@ __device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int*
 #endif
     // step() has an independent request in every row. verify_rows() points
     // lane controls at row_pos and supplies all segment starts (zero padded).
+    const unsigned* rejected = nullptr;
+    unsigned selected = 0;
+#if !FNX_Q4_35B && !FNX_27B
+    const uint16_t anchor_row_mask = (protect || probation)
+            ? cold_policy::anchors(pairs / TOPK, lanes != nullptr,
+                    first && row_pos && lanes && lanes[0] == row_pos ? first : nullptr)
+            : 0xffffu;
+    unsigned verified = anchor_row_mask;
+#if FNX_KPART == 0
+    __shared__ unsigned skip[(MAXT * TOPK + 31) / 32];
+    if (two_hit || hybrid) {
+        selected = filter_misses(ec, layer, gu, nj, skip, two_hit, cpu ? hybrid : 0);
+        rejected = skip;
+        if (hybrid) cpu = false; // CPU has an explicit list. CLOCK still handles the rest.
+    }
+#endif
+#else
     unsigned verified = ~0u;
     if (protect || probation) {
         if (!lanes) verified = 1u;
@@ -142,11 +215,13 @@ __device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int*
             for (int i = 0; i < pairs / TOPK; ++i) verified |= 1u << first[i];
         }
     }
+#endif
     // A target-only batch must keep its regular CPU-vs-GPU policy.
     const unsigned all = (1u << (pairs / TOPK)) - 1u;
     protect = protect && (verified & all) != all;
     probation = probation && !protect && !cpu && (verified & all) != all;
-    if (!lane) scratch[0] = cpu;
+    if (!protect && !probation) verified = ~0u;
+    if (!lane) scratch[0] = cpu ? 1 : int(selected);
     if (overlap) {
         Job* hot = reinterpret_cast<Job*>(scratch + 3);
         Job* cold = hot + pairs;
@@ -156,7 +231,11 @@ __device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int*
             const bool hit = j < nj && ec.slot_of[layer * NEXP + gu[j].w] >= 0;
             // When CPU routing is active, only admitted verified misses
             // belong on the second GPU stream. Other misses go to the CPU.
-            const bool copy = j < nj && !hit && (!cpu || (protect && cache_admit(gu[j], verified)));
+            bool copy = j < nj && !hit && (!cpu || (protect && cache_admit(gu[j], verified)));
+#if !FNX_Q4_35B && !FNX_27B
+            if (copy && selected && cold_policy::selected(selected, gu[j].w)) copy = false;
+            if (cpu && rejected && ((rejected[base / 32] >> lane) & 1u)) copy = false;
+#endif
             const unsigned h = __ballot_sync(0xffffffffu, hit);
             const unsigned c = __ballot_sync(0xffffffffu, copy);
             if (hit || copy) {
@@ -175,13 +254,13 @@ __device__ __forceinline__ void plan_jobs(const ExpertCache& ec, int layer, int*
         if (!lane) list[0] = 0;
     }
 #if !FNX_Q4_35B && !FNX_27B
-    else if (probation) {
+    else if (probation && !rejected) {
         if (stats) cache_plan<true, false, true>(gu, nj, layer, ec, list, stats, verified);
         else cache_plan<false, false, true>(gu, nj, layer, ec, list, nullptr, verified);
     }
 #endif
-    else if (stats) cache_plan<true, true>(gu, nj, layer, ec, list, stats, verified);
-    else cache_plan<false, true>(gu, nj, layer, ec, list, nullptr, verified);
+    else if (stats) cache_plan<true, true>(gu, nj, layer, ec, list, stats, verified, rejected);
+    else cache_plan<false, true>(gu, nj, layer, ec, list, nullptr, verified, rejected);
 }
 #endif
 
@@ -190,19 +269,21 @@ __global__ void __launch_bounds__(32) k_moe_split_plan(ExpertCache ec, int layer
         const Job* dn, const int* njobs, int pairs, int* scratch, bool cpu, bool automatic, bool overlap,
         bool protect,
 #if !FNX_Q4_35B && !FNX_27B
-        bool probation,
+        bool probation, bool two_hit, int hybrid,
 #endif
         const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats) {
 #if FNX_Q4_35B || FNX_27B
-    constexpr bool probation = false;
+    constexpr bool probation = false, two_hit = false;
+    constexpr int hybrid = 0;
 #endif
     plan_jobs(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap, protect, probation,
-              lanes, first, row_pos, stats);
+              lanes, first, row_pos, stats, two_hit, hybrid);
 }
 
 // A captured graph must not read the miss count back on the host. Bound
 // launch dimensions by the window, then size the active grid on each replay.
 // Stripe blocks across copies, with a separate stride for each expert.
+template<int Phase = 0>
 __global__ void __launch_bounds__(256) k_cache_copy_split(ExpertCache ec, int p, const int* list) {
     const int n = list[0];
     const int blocks = min(int(gridDim.x), 32 * n);
@@ -214,7 +295,7 @@ __global__ void __launch_bounds__(256) k_cache_copy_split(ExpertCache ec, int p,
     auto* dst = reinterpret_cast<uint4*>(ec.pool[p] + size_t(ec.slot_of[g] - ec.s0[p]) * ec.slot_bytes[p]);
     const auto* src_gu = reinterpret_cast<const uint4*>(ec.host_gu[g]);
     const auto* src_dn = reinterpret_cast<const uint4*>(ec.host_dn[g]);
-    for (size_t i = start; i < total; i += stride) dst[i] = i < gu ? src_gu[i] : src_dn[i - gu];
+    for (size_t i = start + (Phase == 2 ? gu : 0); i < (Phase == 1 ? gu : total); i += stride) dst[i] = i < gu ? src_gu[i] : src_dn[i - gu];
 }
 #endif
 
@@ -938,16 +1019,29 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
 void moe_split_plan(const ExpertCache& ec, int layer, int* list, const Job* gu, const Job* dn, const int* njobs,
                     int pairs, int* scratch, bool cpu, bool automatic, bool overlap, bool protect, bool probation,
                     const int* const* lanes, const int* first, const int* row_pos, unsigned long long* stats, cudaStream_t st) {
+#if !FNX_Q4_35B && !FNX_27B
+    static const bool two_hit = env_flag("FNX_EC_2HIT");
+    static const int hybrid = int(env_int("FNX_CPU_COLD_HYBRID_MAX", 0));
+#endif
     k_moe_split_plan<<<1, 32, 0, st>>>(ec, layer, list, gu, dn, njobs, pairs, scratch, cpu, automatic, overlap, protect,
 #if !FNX_Q4_35B && !FNX_27B
-                                       probation,
+                                       probation, two_hit, cpu ? hybrid : 0,
 #endif
                                        lanes, first, row_pos, stats);
     ck_launch("moe_split_plan");
 }
+#if !FNX_Q4_35B && !FNX_27B
+void moe_split_copy_phase(const ExpertCache& ec, int layer, const int* list, int pairs, bool down, void* stream) {
+    const int blocks = std::min(320, 32 * pairs);
+    auto st = static_cast<cudaStream_t>(stream);
+    if (down) k_cache_copy_split<2><<<blocks, 256, 0, st>>>(ec, ec.pool_of[layer], list);
+    else k_cache_copy_split<1><<<blocks, 256, 0, st>>>(ec, ec.pool_of[layer], list);
+    ck_launch("moe_split_copy_phase");
+}
+#endif
 void moe_split_copy(const ExpertCache& ec, int layer, const int* list, int pairs, cudaStream_t st) {
     const int blocks = std::min(320, 32 * pairs);
-    k_cache_copy_split<<<blocks, 256, 0, st>>>(ec, ec.pool_of[layer], list);
+    k_cache_copy_split<><<<blocks, 256, 0, st>>>(ec, ec.pool_of[layer], list);
     ck_launch("moe_split_copy");
 }
 namespace {

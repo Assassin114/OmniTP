@@ -2502,8 +2502,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     size_t cpu_pairs[NCARD] = {}, cpu_jobs[NCARD] = {};
 #if !FNX_HIP && FNX_CPU_COLD_BUILD && !FNX_Q4_35B && !FNX_27B
     std::shared_ptr<PfCpuColdEngineCtx> pf_cold_ctx;
-    const char* cpu_k_env = std::getenv("FNX_PF_CPU_COLD_MAX_K");
-    if (cpu_k_env && staging && m_.cards[0].ec.n_slots > 0 && !m_.cards[0].L.empty()) {
+    std::vector<CardBuf*> cold_buffers;
+    cold_buffers.reserve(NCARD);
+    for (int c = 0; c < NCARD; ++c) cold_buffers.push_back(cb_[(size_t) c]);
+    pf_cold_start(this, pf_c_, cold_buffers, m_);
+    const bool cold_warming = staging || v3.borrow_active;
+    const char* cpu_k_env = pf_cold_limit(this, m_, pf_[0]->short_stage, cold_warming,
+                                          pf_[0]->moe_q8, rows, [](int) { return 0; });
+    if (cpu_k_env && (staging || pf_half_enabled()) && m_.cards[0].ec.n_slots > 0 && !m_.cards[0].L.empty()) {
         int dom_gu_type = (int) m_.cards[0].L[0].gu_e.type;
         int type_hist[64] = {};
         for (int l = 0; l < NL; ++l) {
@@ -2515,12 +2521,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (pf_cpu_cold_k > 0) {
             pf_cold_ctx = pf_cpu_cold_get_ctx(this);
             bool all_ok = pf_cold_ctx != nullptr;
+            const bool fp16 = pf_half_enabled();
             for (int c = 0; all_ok && c < NCARD; ++c)
-                all_ok = pf_cpu_cold_ensure_card(pf_cold_ctx->cards[c], c, pf_c_, pf_cpu_cold_k, *cb_[(size_t) c], m_.cards[(size_t) c]);
+                all_ok = pf_cpu_cold_ensure_card(pf_cold_ctx->cards[c], c, pf_c_, pf_cpu_cold_k,
+                                                 *cb_[(size_t) c], m_.cards[(size_t) c], fp16);
             if (!all_ok) pf_cpu_cold_k = 0;
         }
     }
 #endif
+    // FP16 short-prompt routing uses host expert views directly. Keep the
+    // on-demand table construction active even when the legacy stage gate
+    // disabled staging for a short prompt.
+    if (pf_half_enabled() && pf_cpu_cold_k > 0) staging = true;
     if (v3.borrow_active) {
         borrow_guard.active = true;
         borrow_guard.keep_alive = v3.keep_borrow_next;
@@ -3232,26 +3244,31 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                                                             , false
 #endif
                                 );
-                                ckc(cudaStreamWaitEvent(cc.cpu_st, cc.ev_mixed[buf], 0), "wait mixed");
-                                ckc(cudaMemcpyAsync(cc.pf_cpu_tok_ids_d, cc.pf_cpu_tok_ids[buf],
-                                                    (size_t) split.n_uniq_tokens * sizeof(int), cudaMemcpyHostToDevice,
-                                                    cc.cpu_st), "tok_ids h2d");
-                                const dim3 qgrid((unsigned) ((N / 32 + 7) / 8), (unsigned) split.n_uniq_tokens);
-                                k_pf_quantize_sel_q8_1<<<qgrid, 256, 0, cc.cpu_st>>>(
-                                    p.mixed, cc.pf_cpu_tok_ids_d, cc.pf_cpu_xq_d, N, split.n_uniq_tokens);
-                                ckc(cudaMemcpyAsync(cc.pf_cpu_xq[buf], cc.pf_cpu_xq_d,
-                                                    (size_t) split.n_uniq_tokens * (size_t) (N / 32) * sizeof(ColdWire),
-                                                    cudaMemcpyDeviceToHost, cc.cpu_st), "cpu_xq d2h");
-                                ckc(cudaEventRecord(cc.ev_cpu_in[buf], cc.cpu_st), "ev_cpu_in");
-                                cc.active_pairs[buf] = split.n_cpu_pairs;
-                                const int dev_id = cc.dev;
-                                cudaEvent_t ev_in = cc.ev_cpu_in[buf];
-                                cc.pool->dispatch_prefill({l, split.n_uniq_tokens, split.n_cpu_jobs, split.n_cpu_pairs,
-                                                           cc.pf_cpu_xq[buf], cc.pf_cpu_tasks[buf], cc.pf_cpu_out[buf],
-                                                           [dev_id, ev_in] {
-                                                               pf_cpu_cold_ck(cudaSetDevice(dev_id), "setDevice");
-                                                               pf_cpu_cold_ck(cudaEventSynchronize(ev_in), "ev_cpu_in sync");
-                                                           }});
+                                if (cc.fp16) {
+                                    pf_half_input(cc, buf, reinterpret_cast<const uint16_t*>(p.xh), C, split);
+                                    if (c == NCARD - 1) pf_half_dispatch(*pf_cold_ctx, l);
+                                } else {
+                                    ckc(cudaStreamWaitEvent(cc.cpu_st, cc.ev_mixed[buf], 0), "wait mixed");
+                                    ckc(cudaMemcpyAsync(cc.pf_cpu_tok_ids_d, cc.pf_cpu_tok_ids[buf],
+                                                        (size_t) split.n_uniq_tokens * sizeof(int), cudaMemcpyHostToDevice,
+                                                        cc.cpu_st), "tok_ids h2d");
+                                    const dim3 qgrid((unsigned) ((N / 32 + 7) / 8), (unsigned) split.n_uniq_tokens);
+                                    k_pf_quantize_sel_q8_1<<<qgrid, 256, 0, cc.cpu_st>>>(
+                                        p.mixed, cc.pf_cpu_tok_ids_d, cc.pf_cpu_xq_d, N, split.n_uniq_tokens);
+                                    ckc(cudaMemcpyAsync(cc.pf_cpu_xq[buf], cc.pf_cpu_xq_d,
+                                                        (size_t) split.n_uniq_tokens * (size_t) (N / 32) * sizeof(ColdWire),
+                                                        cudaMemcpyDeviceToHost, cc.cpu_st), "cpu_xq d2h");
+                                    ckc(cudaEventRecord(cc.ev_cpu_in[buf], cc.cpu_st), "ev_cpu_in");
+                                    cc.active_pairs[buf] = split.n_cpu_pairs;
+                                    const int dev_id = cc.dev;
+                                    cudaEvent_t ev_in = cc.ev_cpu_in[buf];
+                                    cc.pool->dispatch_prefill({l, split.n_uniq_tokens, split.n_cpu_jobs, split.n_cpu_pairs,
+                                                               cc.pf_cpu_xq[buf], cc.pf_cpu_tasks[buf], cc.pf_cpu_out[buf],
+                                                               [dev_id, ev_in] {
+                                                                   pf_cpu_cold_ck(cudaSetDevice(dev_id), "setDevice");
+                                                                   pf_cpu_cold_ck(cudaEventSynchronize(ev_in), "ev_cpu_in sync");
+                                                               }});
+                                }
                             } else {
                                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
@@ -3434,13 +3451,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             for (size_t i = 0; i < (size_t) n_pairs * N; ++i)
                                 if (!std::isfinite(cc.pf_cpu_out[buf][i]))
                                     throw std::runtime_error("nonfinite CPU prefill at layer " + std::to_string(l));
-                        ckc(cudaMemcpyAsync(cc.pf_cpu_out_d, cc.pf_cpu_out[buf], (size_t) n_pairs * N * sizeof(float),
-                                            cudaMemcpyHostToDevice, cc.cpu_st), "cpu_out h2d");
-                        ckc(cudaMemcpyAsync(cc.pf_cpu_pair_ids_d, cc.pf_cpu_pair_ids[buf],
-                                            (size_t) n_pairs * sizeof(int), cudaMemcpyHostToDevice, cc.cpu_st),
-                            "pair_ids h2d");
-                        k_pf_cpu_scatter<<<(unsigned) n_pairs, 256, 0, cc.cpu_st>>>(
-                            p.part, cc.pf_cpu_out_d, cc.pf_cpu_pair_ids_d, N, n_pairs);
+                        if (cc.fp16) {
+                            pf_half_write(cc, buf, p.part);
+                        } else {
+                            ckc(cudaMemcpyAsync(cc.pf_cpu_out_d, cc.pf_cpu_out[buf], (size_t) n_pairs * N * sizeof(float),
+                                                cudaMemcpyHostToDevice, cc.cpu_st), "cpu_out h2d");
+                            ckc(cudaMemcpyAsync(cc.pf_cpu_pair_ids_d, cc.pf_cpu_pair_ids[buf],
+                                                (size_t) n_pairs * sizeof(int), cudaMemcpyHostToDevice, cc.cpu_st),
+                                "pair_ids h2d");
+                            k_pf_cpu_scatter<<<(unsigned) n_pairs, 256, 0, cc.cpu_st>>>(
+                                p.part, cc.pf_cpu_out_d, cc.pf_cpu_pair_ids_d, N, n_pairs);
+                        }
                         ckc(cudaEventRecord(cc.ev_cpu_done[buf], cc.cpu_st), "ev_cpu_done");
                         ckc(cudaStreamWaitEvent(b.st, cc.ev_cpu_done[buf], 0), "wait ev_cpu_done");
                         cc.active_pairs[buf] = 0;

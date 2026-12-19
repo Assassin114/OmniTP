@@ -1,3 +1,7 @@
+#ifndef FNX_NCARD
+#define FNX_NCARD 2
+#endif
+#include "moe_down_k.hpp"
 #include "cpu_cold_moe.hpp"
 #include "pf_cpu_cold.cuh"
 #include "tensor_convert.hpp"
@@ -588,6 +592,124 @@ void hetero_prefill_three_engine_test() {
   std::printf("hetero_3engine_prefill=pass max_combine_err=%g\n", max_combine_err);
   require(max_combine_err < 1e-4f, "F-28: 3-engine heterogeneous prefill error >= 1e-4");
 }
+void policy_v3() {
+  using namespace cold_policy;
+  const int first[16] = {0,4,8,12};
+  auto mask = anchors(16,true,first);
+  require(mask == 0x1111 && anchors(16,true,nullptr) == 65535 &&
+          anchors(16,false,nullptr) == 1, "anchor mask");
+  struct TestJob { int n, y[2]; };
+  for (int i = 0; i < 16; ++i)
+    require(keep_job(TestJob{1,{i,0}},mask) == !(i%4), "wrong anchor");
+  require(keep_job(TestJob{2,{3,12}},mask), "unordered rows");
+  unsigned seen[16]{};
+  for (unsigned step = 0; step < 66; ++step) {
+    if (rotate(step)) std::fill_n(seen,16,0);
+    require(first_miss(1,0,seen[15] >> 31) == !(step%32), "2-hit rotation");
+    seen[15] |= 1u << 31;
+  }
+  require(!first_miss(2,0,false) && !first_miss(1,1,false), "hot admission");
+  for (int k = 0; k <= 2; ++k) {
+    int ids[] = {-1,-1}, n = 0;
+    for (int e : {0,511,13,27}) if (take(n,k)) ids[n++] = e;
+    int count = 0;
+    for (int e = 0; e < 512; ++e) count += selected(selection(ids[0],ids[1]),e);
+    require(count == k && n == k, "hybrid cap");
+  }
+  require(pf_half_gate(true,false,59,100,512) && !pf_half_gate(true,false,60,100,512) &&
+          !pf_half_gate(false,false,59,100,1) && !pf_half_gate(true,true,59,100,1) &&
+          !pf_half_gate(true,false,59,100,513) && !pf_half_gate(true,false,59,100,1024), "half gate");
+}
+
+void half_test() {
+  if (!cold_avx2()) return;
+  constexpr int n = 256;
+  std::mt19937 rng(20261219);
+  auto rh = [](float a) { return conv::h2f(conv::f2h(a)); };
+  uint16_t x[n];
+  ColdQ8 act[n/32];
+  for (int b = 0; b < n/32; ++b) {
+    float a[32];
+    for (int i = 0; i < 32; ++i) {
+      x[b*32+i] = conv::f2h((int(rng()%255)-127)*0.00031f);
+      a[i] = conv::h2f(x[b*32+i]);
+    }
+    act[b] = cold_quantize(a);
+  }
+  float maxerr = 0, delta = 0;
+  for (int type : {T_Q4_K,T_Q5_K,T_Q5_1,T_Q8_0}) {
+    const bool k = type == T_Q4_K || type == T_Q5_K;
+    const int bytes = type == T_Q4_K ? 144 : type == T_Q5_K ? 176 : type == T_Q5_1 ? 24 : 34;
+    const size_t stride = k ? bytes : 8*bytes;
+    std::vector<uint8_t> data(4*stride);
+    for (int rep = 0; rep < 20; ++rep) {
+      for (auto& v : data) v = uint8_t(rng());
+      for (size_t i = 0; i < data.size(); i += bytes) {
+        sethalf(&data[i],0.000213f);
+        if (type != T_Q8_0) sethalf(&data[i+2],-0.00117f);
+      }
+      auto* row = reinterpret_cast<const char*>(data.data());
+      float got[4], decode[4];
+      cold_half_dot4(type,row,stride,x,n,got);
+      cold_decode_dot4(type,row,stride,act,n,decode);
+      for (int r = 0; r < 4; ++r) {
+        float ref = 0;
+        for (int j = 0; j < n; ++j) {
+          auto* p = data.data()+r*stride+(k ? 0 : j/32*bytes);
+          auto h = [&](int offset) { uint16_t v; std::memcpy(&v,p+offset,2); return conv::h2f(v); };
+          int i = j%32, g = j/32;
+          float d = h(0), m = type == T_Q8_0 ? 0 : h(2);
+          int q = 0;
+          if (k) {
+            uint8_t sc,mn;
+            conv::scale_min_k4(g,p+4,sc,mn);
+            d = rh(d*sc); m = rh(-m*mn);
+            q = (p[(type == T_Q4_K ? 16 : 48)+32*(g/2)+i] >> (4*(g%2))) & 15;
+            if (type == T_Q5_K) q += ((p[16+i] >> g)&1)*16;
+          } else if (type == T_Q5_1) {
+            q = ((p[8+i%16] >> (4*(i/16)))&15) + ((p[4+i/8] >> (i%8))&1)*16;
+          } else q = int8_t(p[2+i]);
+          ref = std::fma(rh(std::fma(float(q),d,m)),conv::h2f(x[j]),ref);
+        }
+        maxerr = std::max(maxerr,std::abs(ref-got[r]));
+        delta = std::max(delta,std::abs(decode[r]-cold_dot(type,row+r*stride,act,n,false)));
+      }
+    }
+  }
+  std::printf("half_dot4_max_err=%g decode_dot4_max_err=%g\n",maxerr,delta);
+  require(maxerr < 1e-5f && delta < 1e-5f,"four row dot mismatch");
+
+  constexpr int f = 32;
+  std::vector<uint8_t> gu(2*f*144), dn(n*24);
+  for (int r = 0; r < 2*f; ++r) sethalf(&gu[144*r+2],-0.0123f);
+  for (int r = 0; r < 2*f; ++r) std::fill_n(&gu[144*r+8],4,1);
+  for (int r = 0; r < n; ++r) sethalf(&dn[24*r+2],0.173f);
+  const char* a = reinterpret_cast<const char*>(gu.data());
+  const char* b = reinterpret_cast<const char*>(dn.data());
+  ColdLayer layer{&a,&b,T_Q4_K,T_Q5_1,144,24};
+  CpuColdMoE p0({}, {layer}, n,f,1,4), p1({}, {layer}, n,f,1,4);
+  ColdRoute route{{0,0,1},0,0};
+  uint16_t hidden[2][f]{};
+  float out[2][n]{};
+  float gate[4];
+  cold_half_dot4(T_Q4_K,a,144,x,n,gate);
+  const auto h = rh(gate[0]/(1.f+std::exp(-gate[0]))*gate[0]);
+  require(h != 0,"zero activation");
+  std::atomic<int> ready{0};
+  for (int seq = 0; seq < 100; ++seq) {
+    for (int i : {0,1}) {
+      out[i][0] = -1;
+      (i ? p1 : p0).dispatch_prefill({0,1,1,1,nullptr,&route,out[i],
+        PfHalfInput{x,hidden[i],[&]{ ++ready; }}});
+    }
+    p0.wait_prefill(); p1.wait_prefill();
+    for (int i : {0,1})
+      require(conv::h2f(hidden[i][0]) == h && std::abs(out[i][0]-f*h*rh(0.173f)) < 1e-5f,
+              "half SwiGLU or down mismatch");
+  }
+  require(ready == 200,"lost half wake");
+  std::puts("half_concurrent_wakes=100x2");
+}
 } // namespace
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -605,6 +727,14 @@ int main() {
   require(cold_avx2(), "MSVC x64 test requires /arch:AVX2");
 #endif
   std::printf("avx2=%d\n", int(cold_avx2()));
+  if (env_int("FNX_CPU_COLD_HYBRID_MAX", 0) > 0) {
+    require(cold_mode(nullptr) == ColdMode::on, "hybrid disabled");
+    stress();
+    roundtrip(1, 8, T_Q4_K, T_Q5_1);
+    return 0;
+  }
+  policy_v3();
+  half_test();
   policy_and_routes();
   stress();
   std::mt19937 rng(2026);

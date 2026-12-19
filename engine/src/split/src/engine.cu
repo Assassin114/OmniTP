@@ -1689,6 +1689,12 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     static const bool no_evict = env_flag("FNX_DRAFT_NO_EVICT");
     const bool may_miss = live && (w.ec.n_slots < NL * NEXP || arena_cap_);
 #if !FNX_Q4_35B && !FNX_27B
+    static const bool two_hit = env_flag("FNX_EC_2HIT");
+    static const bool stage_split = env_flag("FNX_COLD_STAGE_SPLIT");
+    static const auto hybrid_max = env_int("FNX_CPU_COLD_HYBRID_MAX", 0);
+    if (hybrid_max < 0 || hybrid_max > 2) throw std::runtime_error("FNX_CPU_COLD_HYBRID_MAX expects 0, 1 or 2");
+    const bool hybrid = cold && hybrid_max > 0;
+    const bool phased = may_miss && stage_split && T == 1 && (!cold || hybrid || automatic);
     static const int mode = [] {
         const char* v = std::getenv("FNX_GPU_COLD_OVERLAP");
         if (!v) return FNX_ARCH == 75 && NCARD == 2 ? 2 : 0;
@@ -1714,13 +1720,21 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
 #endif
     protect = may_miss && no_evict && T > 1;
     overlap = may_miss && gpu_overlap && (!cold || automatic);
+#if !FNX_Q4_35B && !FNX_27B
+    // In step() every row is an independent anchor, even without a lane table.
+    if (target_batch) protect = false;
+    overlap = overlap || hybrid || phased;
+#endif
 #endif
     // Attention output has already been consumed by layer_hc. Reuse its
     // storage until the next mixer, keeping the router's counter njobs[1] intact.
     static_assert(sizeof(float) * N >= 4 * TOPK * sizeof(Job) + 3 * sizeof(int));
     auto* split = reinterpret_cast<int*>(b.bo_a);
     auto* hits = reinterpret_cast<Job*>(split + 3);
-    const bool explicit_plan = automatic || protect || overlap || probation;
+    bool explicit_plan = automatic || protect || overlap || probation;
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+    explicit_plan |= may_miss && two_hit;
+#endif
     const bool plan_in_router = !explicit_plan && !cold && live && !b.probe_cnt && !b.ec_stats;
     bool planned = false;
 #if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
@@ -1730,7 +1744,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
                       gt == T_IQ3_XXS || gt == T_IQ3_S || gt == T_Q4_0 || gt == T_IQ4_NL || gt == T_IQ4_XS;
     // Ordinary low-bit jobs already fuse both shared projections. Also
     // let the router do the formerly separate stats/split/admission plan.
-    planned = route_shared && lowq && sh_in && live && !cold && !b.probe_cnt && (explicit_plan || b.ec_stats);
+    planned = route_shared && !two_hit && lowq && sh_in && live && !cold && !b.probe_cnt && (explicit_plan || b.ec_stats);
     if (planned) {
         const bool batched = unsigned(h_.ctl[1]) != tag_ || h_.ctl[0] != pos_;
         const DecodeCachePlan plan{split, overlap, protect, probation, batched ? b.lane_rows[T] : nullptr,
@@ -1769,6 +1783,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
 #if FNX_CPU_COLD_BUILD
         if (cold) {
             if (automatic) buffers.cpu_enabled = split;
+#if !FNX_Q4_35B && !FNX_27B
+            if (hybrid) buffers.cpu_enabled = split;
+#endif
             cold_moe_route(buffers, b.jobs_gu, b.jobs_dn, b.njobs, w.ec.slot_of + l*NEXP,
                            l, b.cache_list, b.xq, T, b.st);
         }
@@ -1813,18 +1830,36 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (overlap) {
         ck(cudaEventRecord(b.fork, b.st), "cold fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "cold fork wait");
-        moe_split_copy(w.ec, lyr, b.cache_list, P, b.st2);
-        moe_gate_up(L.gu_e, L.gu_e_stride, hits + P, split + 2, P, b.xq, b.gu, b.st2,
-                    nullptr, 0, nullptr, nullptr, wide_iq4);
-        if (split_down) down(hits + 3 * P, split + 2, b.st2);
-        // Any unfused shared expert is earlier on this same stream.
-        ck(cudaEventRecord(b.join, b.st2), "cold join");
+#if !FNX_Q4_35B && !FNX_27B
+        if (phased) {
+            moe_split_copy_phase(w.ec, lyr, b.cache_list, P, false, b.st2);
+            ck(cudaEventRecord(b.join, b.st2), "cold gate weights");
+            moe_split_copy_phase(w.ec, lyr, b.cache_list, P, true, b.st2);
+            ck(cudaEventRecord(b.fork, b.st2), "cold down weights");
+        } else
+#endif
+        {
+            moe_split_copy(w.ec, lyr, b.cache_list, P, b.st2);
+            moe_gate_up(L.gu_e, L.gu_e_stride, hits + P, split + 2, P, b.xq, b.gu, b.st2,
+                        nullptr, 0, nullptr, nullptr, wide_iq4);
+            if (split_down) down(hits + 3 * P, split + 2, b.st2);
+            // Any unfused shared expert is earlier on this same stream.
+            ck(cudaEventRecord(b.join, b.st2), "cold join");
+        }
     }
 #endif
     moe_gate_up(L.gu_e, L.gu_e_stride, overlap ? hits : b.jobs_gu, overlap ? split + 1 : b.njobs, P, b.xq, b.gu, b.st,
                 sh_in ? &L.sh_down.s : nullptr, ffs, b.sh_gu, b.part + (size_t) P * N, wide_iq4);
     if (split_down) down(hits + 2 * P, split + 1, b.st);
     if (overlap) ck(cudaStreamWaitEvent(b.st, b.join, 0), "cold join wait");
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B
+    if (phased) {
+        moe_gate_up(L.gu_e, L.gu_e_stride, hits + P, split + 2, P, b.xq, b.gu, b.st,
+                    nullptr, 0, nullptr, nullptr, wide_iq4);
+        ck(cudaStreamWaitEvent(b.st, b.fork, 0), "cold down wait");
+        down(hits + 3 * P, split + 2, b.st);
+    }
+#endif
     if (!split_down) down(b.jobs_dn, b.njobs, b.st);
     if (!sh_in && !overlap) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
 #if FNX_CPU_COLD_BUILD

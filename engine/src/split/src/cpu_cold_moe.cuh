@@ -10,7 +10,11 @@ __global__ void k_cold_moe_route(ColdBuffers b, Job *gu, Job *dn, int *jobs,
     return;
   for (int j = 0; j < *jobs; ++j) {
     const int expert = gu[j].w;
-    if (slots[expert] >= 0) {
+    bool gpu = slots[expert] >= 0;
+#if !FNX_Q4_35B && !FNX_27B
+    if (b.cpu_enabled && !cold_policy::selected(*b.cpu_enabled, expert)) gpu = true;
+#endif
+    if (gpu) {
       if (j != resident) {
         gu[resident] = gu[j];
         dn[resident] = dn[j];

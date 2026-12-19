@@ -23,6 +23,21 @@
 
 namespace fnx {
 
+// The callback travels with PfColdRequest. Its typed target also owns the
+// FP16 view, so legacy requests and their wire layout stay unchanged.
+struct PfHalfInput {
+    const uint16_t* x;
+    uint16_t* hidden;
+    std::function<void()> ready;
+    void operator()() const { if (ready) ready(); }
+};
+inline bool pf_half_gate(bool short_stage, bool warming, int resident, int total, int rows) {
+    return short_stage && !warming && rows > 0 && rows <= 512 && resident >= 0 &&
+           5LL * resident < 3LL * total;
+}
+void cold_half_dot4(int type, const char* row, size_t stride, const uint16_t* x, int cols, float* out);
+void cold_decode_dot4(int type, const char* row, size_t stride, const ColdQ8* x, int cols, float* out);
+
 // Parse FNX_PF_CPU_COLD_MAX_K:
 //   unset or "0"  -> 0 (disabled, bit-identical default path)
 //   "-1" / "auto" -> quantization-aware automatic K (XL / K-quants / 4-bit+ = 4, IQ3 / IQ2 = 2, Q2_0 = 0)
@@ -256,6 +271,10 @@ struct PfCpuColdCard {
     int dev = 0;
     int pf_c = 0;
     int max_cpu_pairs = 0;
+    bool fp16 = false;
+    uint16_t* xh[2] = {};
+    std::vector<uint16_t> hidden;
+    int pending_jobs[2] = {}, pending_rows[2] = {};
     bool initialized = false;
     bool supported = false;
     // Double-buffered pinned host buffers rotated by (l & 1)
@@ -296,6 +315,7 @@ struct PfCpuColdCard {
                 if (ev_mixed[k]) cudaEventDestroy(ev_mixed[k]);
                 if (ev_cpu_in[k]) cudaEventDestroy(ev_cpu_in[k]);
                 if (ev_cpu_done[k]) cudaEventDestroy(ev_cpu_done[k]);
+                if (xh[k]) cudaFreeHost(xh[k]);
                 if (pf_cpu_xq[k]) cudaFreeHost(pf_cpu_xq[k]);
                 if (pf_cpu_out[k]) cudaFreeHost(pf_cpu_out[k]);
                 if (pf_cpu_tasks[k]) cudaFreeHost(pf_cpu_tasks[k]);
@@ -361,9 +381,11 @@ inline void pf_cpu_cold_ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("pf_cpu_cold: ") + what + ": " + cudaGetErrorString(e));
 }
 
-inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_k, CardBuf& b, const CardW& w) {
+inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_k, CardBuf& b, const CardW& w, bool fp16 = false) {
     if (cc.initialized) return cc.supported;
     cc.initialized = true;
+    cc.fp16 = fp16;
+    if (fp16) pf_c = std::min(512, pf_c);
     cc.card = c;
     cc.dev = b.dev;
     cc.pf_c = pf_c;
@@ -371,7 +393,10 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
         cc.supported = false;
         return false;
     }
+    if (fp16 && !cold_avx2()) return false;
     for (int l = 0; l < NL; ++l) {
+        auto supported = [](int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1 || t == T_Q8_0; };
+        if (fp16 && (!supported(w.L[l].gu_e.type) || !supported(w.L[l].down_e.type))) return false;
         if (!cold_type_supported((int) w.L[(size_t) l].gu_e.type) ||
             !cold_type_supported((int) w.L[(size_t) l].down_e.type)) {
             cc.supported = false;
@@ -406,12 +431,23 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
         }
     }
     cc.max_cpu_pairs = std::min(pf_c * TOPK, std::max(2048, NEXP * std::max(max_k, 4)));
+    if (fp16) {
+        // At most one compact input per pair, including both parity buffers.
+        constexpr int cap = 256;
+        constexpr size_t pinned = 2 * (cap*(N*6 + sizeof(ColdRoute)+4) + 512*4)
+                                  + (512*TOPK+NEXP)*4;
+        static_assert(pinned <= 8u*1024*1024);
+        cc.max_cpu_pairs = std::min(cap, pf_c * TOPK);
+        cc.hidden.resize(size_t(cc.max_cpu_pairs) * (w.ff1 - w.ff0));
+    }
     cc.tok_map.assign((size_t) pf_c, -1);
 
     const size_t xq_words = (size_t) pf_c * (size_t) (N / 32);
     const size_t out_floats = (size_t) cc.max_cpu_pairs * (size_t) N;
     for (int k = 0; k < 2; ++k) {
-        pf_cpu_cold_ck(cudaMallocHost((void**) &cc.pf_cpu_xq[k], xq_words * sizeof(ColdWire)), "pf_cpu_xq");
+        if (fp16)
+            pf_cpu_cold_ck(cudaMallocHost((void**) &cc.xh[k], size_t(cc.max_cpu_pairs)*N*2), "pf_cpu_xh");
+        else pf_cpu_cold_ck(cudaMallocHost((void**) &cc.pf_cpu_xq[k], xq_words * sizeof(ColdWire)), "pf_cpu_xq");
         pf_cpu_cold_ck(cudaMallocHost((void**) &cc.pf_cpu_out[k], out_floats * sizeof(float)), "pf_cpu_out");
         pf_cpu_cold_ck(cudaMallocHost((void**) &cc.pf_cpu_tasks[k], (size_t) cc.max_cpu_pairs * sizeof(ColdRoute)), "pf_cpu_tasks");
         pf_cpu_cold_ck(cudaMallocHost((void**) &cc.pf_cpu_tok_ids[k], (size_t) pf_c * sizeof(int)), "pf_cpu_tok_ids");
@@ -422,10 +458,12 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
     }
     pf_cpu_cold_ck(cudaMallocHost((void**) &cc.topi_h, (size_t) pf_c * TOPK * sizeof(int)), "topi_h");
     pf_cpu_cold_ck(cudaMallocHost((void**) &cc.cnt_gpu_h, (size_t) NEXP * sizeof(int)), "cnt_gpu_h");
-    pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_xq_d, xq_words * sizeof(ColdWire)), "pf_cpu_xq_d");
-    pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_out_d, out_floats * sizeof(float)), "pf_cpu_out_d");
-    pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_tok_ids_d, (size_t) pf_c * sizeof(int)), "pf_cpu_tok_ids_d");
-    pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_pair_ids_d, (size_t) cc.max_cpu_pairs * sizeof(int)), "pf_cpu_pair_ids_d");
+    if (!fp16) {
+        pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_xq_d, xq_words * sizeof(ColdWire)), "pf_cpu_xq_d");
+        pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_out_d, out_floats * sizeof(float)), "pf_cpu_out_d");
+        pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_tok_ids_d, (size_t) pf_c * sizeof(int)), "pf_cpu_tok_ids_d");
+        pf_cpu_cold_ck(cudaMalloc((void**) &cc.pf_cpu_pair_ids_d, (size_t) cc.max_cpu_pairs * sizeof(int)), "pf_cpu_pair_ids_d");
+    }
     pf_cpu_cold_ck(cudaStreamCreateWithFlags(&cc.cpu_st, cudaStreamNonBlocking), "cpu_st");
 
     if (b.cold) {
@@ -448,6 +486,83 @@ inline bool pf_cpu_cold_ensure_card(PfCpuColdCard& cc, int c, int pf_c, int max_
     }
     cc.supported = true;
     return true;
+}
+
+inline bool pf_half_enabled() {
+    static const bool enabled = env_flag("FNX_PF_CPU_COLD_FP16");
+    return enabled;
+}
+
+inline void pf_cold_start(const void* key, int capacity, const std::vector<CardBuf*>& buffers,
+                          const Model& model) {
+    if (!pf_half_enabled() && !std::getenv("FNX_PF_CPU_COLD_MAX_K")) return;
+    pf_cpu_cold_register_engine(key, capacity);
+    if (!pf_half_enabled()) return;
+    auto ctx = pf_cpu_cold_get_ctx(key);
+    int saved = 0;
+    pf_cpu_cold_ck(cudaGetDevice(&saved), "current device");
+    for (int c = 0; c < NCARD; ++c)
+        pf_cpu_cold_ensure_card(ctx->cards[c], c, capacity, 4, *buffers[c], model.cards[c], true);
+    pf_cpu_cold_ck(cudaSetDevice(saved), "restore device");
+}
+
+template<class Lent>
+inline const char* pf_cold_limit(const void* key, const Model& model, bool short_stage, bool warming,
+                                bool q8, int rows, Lent lent) {
+    const char* k = std::getenv("FNX_PF_CPU_COLD_MAX_K");
+    if (!pf_half_enabled()) return k;
+    const auto ctx = pf_cpu_cold_get_ctx(key);
+    if (!ctx || q8) return nullptr;
+    for (int c = 0; c < NCARD; ++c) {
+        const auto& cc = ctx->cards[c];
+        if (!cc.supported || !cc.fp16 || !pf_half_gate(short_stage, warming,
+                model.cards[c].ec.n_slots - lent(c), NL * NEXP, rows)) return nullptr;
+    }
+    return k ? k : "auto";
+}
+
+// Unique tokens are emitted in ascending order. Coalesce adjacent rows
+// directly into the compact host view without a gather kernel or Q8 pack.
+inline void pf_half_input(PfCpuColdCard& cc, int buf, const void* xh, int rows,
+                          const PfHeteroSplitSummary& plan) {
+    const int* ids = cc.pf_cpu_tok_ids[buf];
+    const auto* src = static_cast<const uint16_t*>(xh);
+    pf_cpu_cold_ck(cudaStreamWaitEvent(cc.cpu_st, cc.ev_mixed[buf], 0), "wait mixed");
+    for (int i = 0, j; i < plan.n_uniq_tokens; i = j) {
+        for (j = i+1; j < plan.n_uniq_tokens && ids[j] == ids[j-1]+1; ++j) {}
+        if (ids[i] < 0 || ids[j-1] >= rows) throw std::runtime_error("half token out of range");
+        pf_cpu_cold_ck(cudaMemcpyAsync(cc.xh[buf] + size_t(i)*N, src + size_t(ids[i])*N,
+            size_t(j-i)*N*sizeof(uint16_t), cudaMemcpyDeviceToHost, cc.cpu_st), "xh d2h");
+    }
+    pf_cpu_cold_ck(cudaEventRecord(cc.ev_cpu_in[buf], cc.cpu_st), "xh ready");
+    cc.active_pairs[buf] = plan.n_cpu_pairs;
+    cc.pending_jobs[buf] = plan.n_cpu_jobs;
+    cc.pending_rows[buf] = plan.n_uniq_tokens;
+}
+
+// Called after all cards submitted their GPU experts, before any card joins.
+inline void pf_half_dispatch(PfCpuColdEngineCtx& ctx, int l) {
+    const int k = l & 1;
+    for (auto& cc : ctx.cards) {
+        if (!cc.fp16 || !cc.active_pairs[k]) continue;
+        auto ready = [dev = cc.dev, event = cc.ev_cpu_in[k]] {
+            pf_cpu_cold_ck(cudaSetDevice(dev), "half device");
+            pf_cpu_cold_ck(cudaEventSynchronize(event), "half input");
+        };
+        cc.pool->dispatch_prefill({l, cc.pending_rows[k], cc.pending_jobs[k], cc.active_pairs[k],
+            nullptr, cc.pf_cpu_tasks[k], cc.pf_cpu_out[k], PfHalfInput{cc.xh[k], cc.hidden.data(), ready}});
+    }
+}
+
+// The caller waits for the pool and records the common completion event.
+// GPU BigJobs exclude these pair IDs. No duplicate device output is needed.
+inline void pf_half_write(PfCpuColdCard& cc, int k, float* part) {
+    const int* ids = cc.pf_cpu_pair_ids[k];
+    for (int i = 0, j; i < cc.active_pairs[k]; i = j) {
+        for (j = i+1; j < cc.active_pairs[k] && ids[j] == ids[j-1]+1; ++j) {}
+        pf_cpu_cold_ck(cudaMemcpyAsync(part + size_t(ids[i])*N, cc.pf_cpu_out[k] + size_t(i)*N,
+            size_t(j-i)*N*sizeof(float), cudaMemcpyHostToDevice, cc.cpu_st), "half result");
+    }
 }
 
 #endif  // CUDA && FNX_CPU_COLD_BUILD && !FNX_Q4_35B && !FNX_27B
