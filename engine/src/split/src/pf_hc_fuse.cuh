@@ -18,6 +18,39 @@ constexpr int pf_hc_weight75(int b, int width) {
 
 #ifdef __CUDACC__
 
+// Keep both matrices in separate regions for consecutive hc_phase chunks.
+// Each local group of four threads shares a Q8 scale.
+__global__ void k_hc_trim_unpack75(Q8S down, Q8S up, uint4* dst) {
+    constexpr size_t n8 = size_t(D) * LR / 8;
+    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < 2 * n8; i += gridDim.x * blockDim.x) {
+        const Q8S w = i < n8 ? down : up;
+        dst[i] = pf_q8_unpack8(w.q, w.d, i % n8);
+    }
+}
+
+template<class T>
+__global__ void k_hc_trim_lo75(const T* down, int pairs, __half2* lo) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs; i += gridDim.x * blockDim.x)
+        lo[i] = __floats2half2_rn(pf_silu(float(down[2*i]) / HC), pf_silu(float(down[2*i+1]) / HC));
+}
+
+template<class T>
+__global__ void k_hc_trim_mix75(const float* R, const float* wn, const float* rs, const T* up,
+                                float* dst, __half* dsth) {
+    const int t = blockIdx.x;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float g[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const size_t j = size_t(t)*D + c*N + i;
+            g[c] = pf_sigm(float(up[j])) * (R[j] * wn[c*N+i] * rs[t*HC+c]);
+        }
+        const float m = (g[0] + g[1] + g[2] + g[3]) / float(HC);
+        if (dst) dst[size_t(t)*N+i] = m;
+        if (dsth) dsth[size_t(t)*N+i] = __float2half(m);
+    }
+}
+
 inline bool pf_hc_epilogue() {
     static const bool on = env_flag("FNX_PF_HC_EPILOGUE");
     return on;

@@ -18,13 +18,18 @@ static_assert(ATT_QPK <= 16, "a KV head's query heads in one 16-row tile");
 static_assert(AP_THREADS / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
 static_assert(AP_THREADS / 32 * APC <= AP_LDF && APC % 16 == 0, "the S partials of a tile side by side in st");
 
-#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+#if FNX_ARCH == 75 && !FNX_HIP
 constexpr size_t AP_COMPACT = AP_FULL - sizeof(float) * 16 * AP_LDF;
 static_assert(AP_COMPACT <= 27000 && sizeof(float) * 16 * AP_LDF <= sizeof(__half) * APC * AP_LD);
 // Resolve once at first launch. The launch size and the kernel's default argument
 // must always describe the same layout, including during CUDA graph capture.
 inline bool ap_reuse75() {
+#if FNX_Q4_35B
+    static_assert(ATT_QPK == 8 && AP_FULL == 43456 && AP_COMPACT == 26816);
+    static const bool enabled = env_flag("FNX_Q4_ATTN_SMEM_REUSE");
+#else
     static const bool enabled = env_int("FNX_PF_ATTN_SMEM75", 1) != 0;
+#endif
     return enabled;
 }
 struct ApLaunchBytes {
@@ -40,7 +45,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
                                                         const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
                                                         int C, int r0, float* __restrict__ part) {
-#if FNX_Q4_35B || FNX_ARCH != 75 || FNX_HIP
+#if FNX_ARCH != 75 || FNX_HIP
     constexpr bool Reuse = false;
 #endif
     using namespace nvcuda;
@@ -226,7 +231,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     }
 }
 
-#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+#if FNX_ARCH == 75 && !FNX_HIP
 __global__ void __launch_bounds__(AP_THREADS, 2) k_pf_attn(const float* qg, const __half* kc, const __half* vc,
         KvPages g, const int* pos0p, const int* cells, const int* n_cells, int card, int C, int r0, float* part,
         bool reuse = ap_reuse75()) {

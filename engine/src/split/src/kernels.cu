@@ -1695,18 +1695,41 @@ void idx_score(const float* q, const __half* pooled, KvPages g, float* scores, i
 }
 }  // namespace
 
+void qsa_select_pf(const float*, const uint16_t*, const KvPages&, float*, int*, int*,
+                   int, const int*, int, int, void*, int, unsigned*, size_t);
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st) {
+    qsa_select_pf(q, pooled, g, scores, cells, n_cells, max_pools, pos0, T, card, st, -1, nullptr, 0);
+}
+
+void qsa_select_pf(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st, int start, unsigned* scratch, size_t words) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    const int blocks = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
+    static const bool trim = env_flag("FNX_QSA_GRID_TRIM");
+    const int visible = start < 0 ? max_pools : std::min(max_pools, (start + T) / QSA_POOL);
+    const int keys = trim && start >= 0 ? (visible > QSA_TOP ? visible : 0) : max_pools;
+    const int blocks = (keys + QSC_KEYS - 1) / QSC_KEYS;
 #if !FNX_HIP
     static const auto rows = env_int("FNX_QSA_PF_TILE", 8);
     if (rows != 8 && rows != 16) throw std::runtime_error("FNX_QSA_PF_TILE must be 8 or 16");
-    if (rows == 8) k_idx_score_tc<8><<<dim3(blocks, (T + 7) / 8), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    if (blocks && rows == 8) k_idx_score_tc<8><<<dim3(blocks, (T + 7) / 8), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     else
 #endif
-        k_idx_score_tc<16><<<dim3(blocks, (T + 15) / 16), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    if (blocks) k_idx_score_tc<16><<<dim3(blocks, (T + 15) / 16), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+#if !FNX_HIP
+    static const bool parallel = env_flag("FNX_QSA_PF_PAR_SELECT");
+    if (parallel && visible >= QSA_PAR_MIN && scratch && words >= idx_workspace_words()) {
+        // ctl stores a (position, tag) pair per MAXT rows. The score stride is
+        // always max_pools. Recycle one decode workspace in stream order.
+        for (int r = 0; r < T; r += MAXT)
+            idx_select_split(scores + size_t(r) * max_pools, cells + size_t(r) * QSA_MAXSEL,
+                             n_cells + r, max_pools, pos0 + 2 * (r / MAXT), std::min(MAXT, T - r),
+                             card, LaneRows{}, scratch, s, true);
+        ck_launch("qsa_select_pf");
+        return;
+    }
+#endif
     k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }

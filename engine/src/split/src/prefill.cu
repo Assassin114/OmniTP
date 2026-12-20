@@ -264,6 +264,101 @@ inline bool pf_route_scan() {
     static const bool enabled = env_flag("FNX_PF_ROUTE_SCAN");
     return enabled;
 }
+#endif
+}  // namespace
+
+// Internal prefill-only entry points in kernels.cu and moe_mma.cu.
+void qsa_select_pf(const float*, const uint16_t*, const KvPages&, float*, int*, int*,
+                   int, const int*, int, int, void*, int, unsigned*, size_t);
+#if !FNX_HIP && FNX_ARCH == 75
+bool moe_pair75(const DW&, size_t, const BigJob*, const int*, int, const __half*, int, uint16_t*, cudaStream_t);
+#endif
+
+namespace {
+#if !FNX_HIP && FNX_ARCH == 75 && FNX_Q4_35B
+inline bool q4_vec75() {
+    static const bool enabled = env_flag("FNX_Q4_Q8_VEC");
+    return enabled;
+}
+
+// Local overload for the anonymous namespace's dense and HC launches.
+// Outside it the non-template pf_common kernel still wins overload resolution;
+// the shared expert explicitly selects this overload below.
+template<class Half>
+__global__ void k_q8s_f16(const int8_t* q, const uint16_t* d, size_t n, Half* out, bool vec = q4_vec75()) {
+    const size_t first = blockIdx.x * size_t(blockDim.x) + threadIdx.x;
+    const size_t stride = gridDim.x * size_t(blockDim.x);
+    if (!vec || n % 32 || (uintptr_t(q) & 7) || (uintptr_t(out) & 15)) {
+        for (size_t i = first; i < n; i += stride)
+            out[i] = __float2half(__half2float(__ushort_as_half(d[i/32])) * float(q[i]));
+        return;
+    }
+    for (size_t i = first; i < n / 8; i += stride) {
+        const int lane = threadIdx.x & 3;
+        const unsigned mask = 15u << (threadIdx.x & 28);
+        const float scale = __shfl_sync(mask, lane ? 0.f : __half2float(__ushort_as_half(d[i/4])), 0, 4);
+        const uint2 v = reinterpret_cast<const uint2*>(q)[i];
+        unsigned packed[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned word = (j < 2 ? v.x : v.y) >> (16 * (j % 2));
+            const __half2 h = __floats2half2_rn(scale * float(int8_t(word)), scale * float(int8_t(word >> 8)));
+            packed[j] = __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
+        }
+        reinterpret_cast<uint4*>(out)[i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+}
+#endif
+#if !FNX_HIP && FNX_ARCH == 75 && !FNX_27B
+// One input tile per block. Atomics count only, never allocate output slots.
+__global__ void k_route_hist75(const int* topi, int P, int* bins) {
+    __shared__ int hist[NEXP];
+    const int tid = threadIdx.x, p = blockIdx.x * PF_FILL_THREADS + tid;
+    for (int e = tid; e < NEXP; e += PF_FILL_THREADS) hist[e] = 0;
+    __syncthreads();
+    if (p < P) atomicAdd(hist + topi[p], 1);
+    __syncthreads();
+    for (int e = tid; e < NEXP; e += PF_FILL_THREADS) bins[blockIdx.x * NEXP + e] = hist[e];
+}
+
+__global__ void k_route_prefix75(int* bins, int tiles) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= NEXP) return;
+    int sum = 0;
+    for (int t = 0; t < tiles; ++t) {
+        int& n = bins[t * NEXP + e];
+        const int count = n;
+        n = sum;
+        sum += count;
+    }
+}
+
+__global__ void k_route_scatter75(const int* topi, int P, const int* cnt, const int* jbase,
+                                  const int* bins, BigJob* gu, BigJob* dn) {
+    constexpr int warps = PF_FILL_THREADS / 32;
+    __shared__ unsigned char counts[warps][NEXP];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    for (int i = tid; i < warps * NEXP; i += PF_FILL_THREADS) counts[i / NEXP][i % NEXP] = 0;
+    __syncthreads();
+    const int p = blockIdx.x * PF_FILL_THREADS + tid, e = p < P ? topi[p] : -1;
+    const unsigned peers = __match_any_sync(0xffffffffu, e);
+    const int rank = __popc(peers & ((1u << lane) - 1u));
+    if (e >= 0 && !rank) counts[warp][e] = __popc(peers);
+    __syncthreads();
+    if (p >= P) return;
+    int slot = bins[blockIdx.x * NEXP + e] + rank;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) if (w < warp) slot += counts[w][e];
+    const int j = jbase[e] + slot / PF_JOB, k = slot % PF_JOB;
+    gu[j].y[k] = p / TOPK;
+    gu[j].out[k] = dn[j].y[k] = dn[j].out[k] = p;
+    if (!k) {
+        gu[j].w = dn[j].w = e;
+        gu[j].n = dn[j].n = min(PF_JOB, cnt[e] - slot);
+    }
+}
+#endif
+#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 __device__ __forceinline__ void pf_scan_jobs(const int* topi, int P, const int* cnt, const int* jbase,
                                             BigJob* gu, BigJob* dn) {
     constexpr int group = 8, tile = 1024;
@@ -939,6 +1034,8 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     };
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
 #if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
+    static const bool trim_io = env_flag("FNX_PF_HC_TRIM_IO") && !std::getenv("FNX_PF_HC_CHECK");
+    const bool trim = trim_io && !pipe;
     const bool half_acc = pf_f16acc(p, PfHC);
     int first = 0, nr = C;
 #if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
@@ -949,18 +1046,34 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     }
 #endif
     const __half* input = p.xh + size_t(first)*D;
-    unpack(weights.hc_down[half], peer ? &peer->hc_down[half] : nullptr, (size_t) LR * D / 2);
-    if (pf_hc_epilogue() && !half_acc) {
+    constexpr size_t matrix = size_t(LR) * D;
+    static_assert(2 * matrix <= PF_WH);
+    const auto down = weights.hc_down[half], up = weights.hc_up[half];
+    const bool paired = trim && !peer && !((uintptr_t(down.q) | uintptr_t(up.q)) & 7);
+    // A nonzero row offset or explicit mixh identifies pf_hc_read_rows.
+    // Only hc_phase advances mixedk across consecutive chunks of the same
+    // layer/half. Chunk zero always refreshes wh before any reuse.
+    const bool split_rows = mixh || (p.hcs && R != p.R);
+    if (paired) {
+        if (!split_rows || p.mixed == p.mixedk[0])
+            k_hc_trim_unpack75<<<grid_for(matrix/4), 256, 0, s>>>(down, up, reinterpret_cast<uint4*>(p.wh));
+    } else unpack(down, peer ? &peer->hc_down[half] : nullptr, matrix / 2);
+    if (trim && half_acc) {
+        const __half one = __float2half(1.f), zero = __float2half(0.f);
+        auto tmp = reinterpret_cast<__half*>(p.up32);
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, LR, nr, D, &one, p.wh, CUDA_R_16F, D, input, CUDA_R_16F, D,
+                         &zero, tmp, CUDA_R_16F, LR, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "hc down half");
+        k_hc_trim_lo75<<<grid_for(size_t(nr)*LR/2), 256, 0, s>>>(tmp, nr*LR/2, reinterpret_cast<__half2*>(p.lo16));
+    } else if (!trim && pf_hc_epilogue() && !half_acc) {
         k_hc_down_silu75<<<dim3(LR/32, (nr+63)/64), 128, 0, s>>>(input, p.wh, nr, p.lo16);
-    } else
-    {
-#if !FNX_HIP
+    } else {
         if (!(p.down_lt && !half_acc && pf_down_lt(p, p.wh, input, nr, p.lo32, s)))
-#endif
             pf_gemm(p, p.wh, LR, D, input, nr, p.lo32, LR, s);
-        k_hcb_lo<<<grid_for((size_t) nr * LR), 256, 0, s>>>(p.lo32, nr * LR, p.lo16);
+        if (trim) k_hc_trim_lo75<<<grid_for(size_t(nr)*LR/2), 256, 0, s>>>(p.lo32, nr*LR/2, reinterpret_cast<__half2*>(p.lo16));
+        else k_hcb_lo<<<grid_for((size_t) nr * LR), 256, 0, s>>>(p.lo32, nr * LR, p.lo16);
     }
-    unpack(weights.hc_up[half], peer ? &peer->hc_up[half] : nullptr, (size_t) N * LR / 2);
+    if (!paired) unpack(up, peer ? &peer->hc_up[half] : nullptr, size_t(N) * LR / 2);
+    const auto wh_up = p.wh + (paired ? matrix : 0);
     auto project = [&](int row, int low, int count) {
         const auto lo = p.lo16 + size_t(low)*LR;
         const auto residual = R + size_t(row)*D;
@@ -968,23 +1081,33 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         auto dst = mixed + size_t(row)*N;
         auto dsth = (mixh ? mixh : p.xh) + size_t(row)*N;
         static const bool fuse = env_flag("FNX_PF_HC_UP_MIX") && !std::getenv("FNX_PF_HC_CHECK");
-        if (fuse && !half_acc) {
+        if (!trim && fuse && !half_acc) {
             k_hc_up_mix75<<<dim3(N/32, (count+15)/16), 128, 0, s>>>(lo, p.wh, residual, w_norm, rs, count, dst, dsth);
             return;
         }
+        // swap_join regenerates the other representation for every split row.
+        if (trim && split_rows) {
+            if (mixh) dst = nullptr;
+            else dsth = nullptr;
+        }
         if (half_acc) {
             // Use the tile's xh rows only. Earlier tiles have already stored mixh.
-            auto tmp = p.xh + size_t(row)*D;
+            auto tmp = trim ? reinterpret_cast<__half*>(p.up32) : p.xh + size_t(row)*D;
             const __half one = __float2half(1.0f), zero = __float2half(0.0f);
-            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, count, LR, &one, p.wh, CUDA_R_16F, LR, lo, CUDA_R_16F, LR, &zero, tmp,
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, count, LR, &one, wh_up, CUDA_R_16F, LR, lo, CUDA_R_16F, LR, &zero, tmp,
                              CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
+            if (trim) {
+                k_hc_trim_mix75<<<count, HCM_THREADS, 0, s>>>(residual, w_norm, rs, tmp, dst, dsth);
+                return;
+            }
             k_f16_f32<<<grid_for((size_t) D * count), 256, 0, s>>>(tmp, count, D, p.up32, D);
         } else {
             const float one = 1.0f, zero = 0.0f;
-            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, count, LR, &one, p.wh, CUDA_R_16F, LR, lo, CUDA_R_16F, LR, &zero, p.up32,
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, count, LR, &one, wh_up, CUDA_R_16F, LR, lo, CUDA_R_16F, LR, &zero, p.up32,
                              CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
         }
-        k_hcb_mixinj<<<count, HCM_THREADS, 0, s>>>(residual, w_norm, rs, p.up32, dst, dsth, nullptr, nullptr);
+        if (trim) k_hc_trim_mix75<<<count, HCM_THREADS, 0, s>>>(residual, w_norm, rs, p.up32, dst, dsth);
+        else k_hcb_mixinj<<<count, HCM_THREADS, 0, s>>>(residual, w_norm, rs, p.up32, dst, dsth, nullptr, nullptr);
     };
 #if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     if (pipe) pf_hc_pipe75(p, C, mixed, s, project);
@@ -3074,12 +3197,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         k_qsa_copy_tail<<<QSA_RAW_TAIL, QSA_KEY, 0, s>>>(b.qsa_ring[l], QSA_DECODE_ROWS, b.qsa_ring_scratch, scratch_rows, pos0[j] + C);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
+                    // The dense staging area is idle until the next projection.
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
                     for (int g = 0; g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
-                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                        qsa_select_pf(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
+                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s, pos0[j] + r0,
+                                      reinterpret_cast<unsigned*>(p.wh), PF_WH * sizeof(__half) / sizeof(unsigned));
                         if (!p.attn_dec) continue;
                         attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
@@ -3422,21 +3547,42 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
-                    k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+#if !FNX_HIP && FNX_ARCH == 75 && !FNX_27B
+                    static const bool hist = env_flag("FNX_PF_ROUTE_HIST");
+                    const int tiles = (P + PF_FILL_THREADS - 1) / PF_FILL_THREADS;
+                    if (hist && tiles && size_t(tiles) * NEXP * sizeof(int) <= PF_WH * sizeof(__half)) {
+                        // The shared expert reuses wh only after scatter on this stream.
+                        auto* bins = reinterpret_cast<int*>(p.wh);
+                        k_route_hist75<<<tiles, PF_FILL_THREADS, 0, s>>>(p.topi, P, bins);
+                        k_route_prefix75<<<(NEXP + 63) / 64, 64, 0, s>>>(bins, tiles);
+                        k_route_scatter75<<<tiles, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, bins, p.jobs_gu, p.jobs_dn);
+                    } else
+#endif
+                        k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
                     if (p.moe_q8) {
                         moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                         if (is_down_256(down_e.type)) moe_down_big_k(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                         else moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                     } else {
-                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
-                        swiglu_h16(p.gu, ffs, P, p.h16, s);
+#if !FNX_HIP && FNX_ARCH == 75
+                        if (!moe_pair75(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xh, ffs, p.h16, s))
+#endif
+                        {
+                            moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                            swiglu_h16(p.gu, ffs, P, p.h16, s);
+                        }
                         moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                     }
                     if (staging && (!on_demand || lookahead_on) && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                     // the shared expert: rows P + t of part
                     pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                     k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
+#if !FNX_HIP && FNX_ARCH == 75 && FNX_Q4_35B
+                    k_q8s_f16<__half><<<grid_for(size_t(N)*ffs / (q4_vec75() ? 8 : 1)), 256, 0, s>>>(
+                        L.sh_down.s.q, L.sh_down.s.d, size_t(N)*ffs, p.wh);
+#else
                     k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
+#endif
                     pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
                     ckc(cudaGetLastError(), "ffn");
                 });

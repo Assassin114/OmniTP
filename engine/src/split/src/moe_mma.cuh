@@ -356,7 +356,7 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], uint32_t a0, uint32_t a
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-#elif FNX_ARCH == 75 && !FNX_HIP && !FNX_Q4_35B
+#elif FNX_ARCH == 75 && !FNX_HIP
 // Turing: x4 supplies four consecutive 8-row matrices. The activations
 // are already stored token-major (K contiguous), so B needs no transpose.
 template <int N>
@@ -389,15 +389,16 @@ constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM
 // from shared memory feeds TT or 2 products): warp w takes rows 32 (w % WR) and tokens (64 / WT) (w / WR). A job of at
 // most TT token tiles runs on every warp anyway: the WT warps of a row group then take every WT-th 16 columns of each
 // k-step, summed at the end.
-#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
-template <int TYPE, int BM, int TT, bool Hmma, bool Fast>
+#if FNX_ARCH == 75 && !FNX_HIP
+template <int TYPE, int BM, int TT, bool Hmma, bool Fast, int Phase = 0>
 __device__ __forceinline__ void mm_run(MoeW w, const BigJob& jb, __half* smem,
-                                      const __half* __restrict__ x, int ldx, float* __restrict__ out) {
+                                      const __half* __restrict__ x, int ldx, float* __restrict__ out, __half* h = nullptr) {
 #else
 template <int TYPE, int BM>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const __half* __restrict__ x, int ldx, float* __restrict__ out) {
     constexpr bool Hmma = false, Fast = false;
+    constexpr int Phase = 0;
     constexpr int TT = PF_JOB / 16 / (MM_THREADS / 32 / (BM / 32));
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
@@ -414,7 +415,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #endif
     __half* sw = smem;
     __half* sx = smem + BM * MM_LD;
-    const int n = jb.n, nt = (n + 15) / 16, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM;
+    const int n = jb.n, nt = (n + 15) / 16, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM + (Phase == 2 ? w.nrows / 2 : 0);
     const int rg = warp % WR, tg = warp / WR;
     const bool split = WT > 1 && nt <= TT;
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
@@ -525,7 +526,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
                     for (int u = 0; u < 2 * TT; ++u) mma_16816(acc[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
 #else
-#if FNX_ARCH == 75 && !FNX_Q4_35B
+#if FNX_ARCH == 75
                 if constexpr (Hmma) {
 #pragma unroll
                     for (int h = 0; h < 16; h += 8) {
@@ -623,11 +624,32 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
             for (int g = 1; g < WT; ++g) v += so[g * LO * SLD + j * SLD + r];
         }
-        out[(size_t) jb.out[j] * w.nrows + row] = v;
+#if FNX_ARCH == 75 && !FNX_HIP
+        // The first pass parks the reduced FP32 gate outside the reused MMA tile.
+        if constexpr (Phase == 1) out[e] = v;
+        else if constexpr (Phase == 2)
+            h[size_t(jb.out[j]) * (w.nrows / 2) + row - w.nrows / 2] = __float2half(silu_(out[e]) * v);
+        else
+#endif
+            out[(size_t) jb.out[j] * w.nrows + row] = v;
     }
 }
 
-#if !FNX_Q4_35B && FNX_ARCH == 75 && !FNX_HIP
+#if FNX_ARCH == 75 && !FNX_HIP
+template <int TYPE, bool Hmma, bool Fast>
+__global__ void __launch_bounds__(MM_THREADS) k_moe_swiglu75(MoeW w, const BigJob* jobs, const int* njobs,
+                                                             const __half* x, __half* h) {
+    if (blockIdx.y >= *njobs) return;
+    __shared__ BigJob jb;
+    extern __shared__ __align__(32) __half smem[];
+    load_bigjob(jb, jobs + blockIdx.y);
+    auto* gate = reinterpret_cast<float*>(smem + mm_smem<MM_BM>() / sizeof(__half));
+    // TT=2 keeps the original split-K for <=32 tokens and unsplit order above 32.
+    mm_run<TYPE, MM_BM, 2, Hmma, Fast, 1>(w, jb, smem, x, w.ncols, gate);
+    __syncthreads();
+    mm_run<TYPE, MM_BM, 2, Hmma, Fast, 2>(w, jb, smem, x, w.ncols, gate, h);
+}
+
 template <int TYPE, int BM, bool Hmma = false, bool Fast = false>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const __half* __restrict__ x, int ldx, float* __restrict__ out, bool compact) {
