@@ -363,11 +363,17 @@ def resolve_batch_defaults(batch_slots: int, env: dict | None = None,
             return base_val
         return batch_default if active else 0
 
-    return {
+    resolved = {
         "coalesce_prefill": pick("STRATA_COALESCE_PREFILL", base_coalesce_prefill, BATCH_COALESCE_PREFILL_DEFAULT),
         "coalesce_wait_ms": pick("STRATA_COALESCE_WAIT_MS", base_coalesce_wait_ms, BATCH_COALESCE_WAIT_MS_DEFAULT),
         "admit_short_first": pick("STRATA_ADMIT_SHORT_FIRST", base_admit_short_first, BATCH_ADMIT_SHORT_FIRST_DEFAULT),
     }
+    if pick("STRATA_COALESCE_DIAG", 0, 0):
+        n = resolved["coalesce_prefill"]
+        print(f"coalesce slots={batch_slots} prefill={n} wait_ms={resolved['coalesce_wait_ms']} "
+              f"min_reqs={COALESCE_MIN_REQS} tokens={COALESCE_TOKENS} "
+              f"eligible={int(active and n >= 2)}", file=sys.stderr, flush=True)
+    return resolved
 
 
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen

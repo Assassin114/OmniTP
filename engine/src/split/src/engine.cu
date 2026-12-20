@@ -1472,14 +1472,37 @@ int Engine::add_lane() {
 // the token rows into each of the HC streams, and the PLE rows
 void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
     if (!h_.ple) h_.ple = halloc<float>((size_t) MAXT * N);
+    static const bool pack = env_flag("FNX_GRAPH_IO_PACK");
+    if (pack) {
+        embed_rows(p0, k, tok_at, h_.R0 + (size_t) r * N, h_.ple + (size_t) r * N);
+        return;
+    }
     std::vector<float> emb((size_t) k * N);
     embed_rows(p0, k, tok_at, emb.data(), h_.ple + (size_t) r * N);
     for (int j = 0; j < k; ++j)
         for (int c = 0; c < HC; ++c) std::memcpy(h_.R0 + (size_t) (r + j) * D + c * N, emb.data() + (size_t) j * N, N * sizeof(float));
 }
 
+// The first consumer expands the raw row and unpacks the batch control pair.
+static __global__ void k_expand_input(const float* raw, float* R, int* ctl, const int* pair, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair && i < 2) ctl[i] = pair[i];
+    if (i >= n) return;
+    const float v = raw[i];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) R[(i / N) * D + c * N + i % N] = v;
+}
+
 void Engine::rows_upload(CardBuf& b, int T) {
-    ck(cudaMemcpyAsync(b.R, h_.R0, (size_t) T * D * 4, cudaMemcpyHostToDevice, b.st), "R0");
+    static const bool pack = env_flag("FNX_GRAPH_IO_PACK");
+    if (pack) {
+        ck(cudaMemcpyAsync(b.ple_emb, h_.R0, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "raw embedding");
+        k_expand_input<<<(T * N + 255) / 256, 256, 0, b.st>>>(b.ple_emb, b.R, b.ctl,
+            b.batch_ctl ? b.batch_ctl + 3 * MAXT : nullptr, T * N);
+        ck(cudaGetLastError(), "expand input");
+    } else {
+        ck(cudaMemcpyAsync(b.R, h_.R0, (size_t) T * D * 4, cudaMemcpyHostToDevice, b.st), "R0");
+    }
     ck(cudaMemcpyAsync(b.ple_emb, h_.ple, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "ple");
 }
 

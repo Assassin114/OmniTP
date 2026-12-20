@@ -34,6 +34,24 @@ inline int compute_df2_max_drafts(int K, int batch, int max_t, int k_drafts) {
 // Spilled / low-residency models raise pass rows to pf_rows (4096/8192) to avoid cold-expert thrashing;
 // resident models keep base_pass_rows unless resident_adapt is explicitly enabled (e.g., explicit FNX_CONC_ADAPT=1),
 // in which case they tier by incoming prompt length (512 / 1024 / 2048).
+// A pass includes all its overlapped chunks. Exclude interleaved decode time.
+struct PassBudget {
+    double ms_per_row = 0;
+    void observe(int rows, double ms) {
+        if (rows < 512 || !(ms > 0)) return;
+        const double sample = ms / rows;
+        ms_per_row = ms_per_row > 0 ? (ms_per_row + sample) / 2 : sample;
+    }
+    int pick(int remaining, int cap, int budget_ms) const {
+        int rows = 512;
+        const int limit = std::min(remaining, cap > 0 ? cap : 4096);
+        while (rows < 4096 && 2 * rows <= limit &&
+               (ms_per_row > 0 ? 2 * rows * ms_per_row <= budget_ms : rows < 2048))
+            rows *= 2;
+        return rows;
+    }
+};
+
 inline int adaptive_conc_pass_rows(int prompt_len, bool spilled, int pf_rows, int base_pass_rows,
                                    bool adapt_on, bool explicit_override, bool resident_adapt = true) {
     if (explicit_override || !adapt_on) return base_pass_rows;

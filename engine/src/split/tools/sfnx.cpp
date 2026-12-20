@@ -546,15 +546,21 @@ struct Server {
     const int mid_res_cutoff_slots_ = env_int_range("FNX_MID_RES_CUTOFF_SLOTS", 6, 1, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
     const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
+    const bool q4_budget_ = FNX_Q4_35B && fnx::env_int("FNX_Q4_CONC_ADAPT", 0) != 0;
+    const int pass_ms_ = q4_budget_ ? env_int_range("FNX_CONC_PASS_MS", 500, 1, INT_MAX) : 0;
+    sfnx::PassBudget budget_;
+    const bool co_diag_ = fnx::env_int("STRATA_COALESCE_DIAG", 0) != 0;
     // Keep resident, non-arena and unmeasured builds on their existing policy.
-#if !FNX_Q4_35B && !FNX_27B && !FNX_HIP && FNX_ARCH == 75 && FNX_NCARD == 2
+#if FNX_Q4_35B
+    const bool conc_adapt_ = q4_budget_ || fnx::env_int("FNX_CONC_ADAPT", 0) != 0;
+#elif !FNX_27B && !FNX_HIP && FNX_ARCH == 75 && FNX_NCARD == 2
     const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", m.arena && e.has_spilled_experts()) != 0;
 #else
     const bool conc_adapt_ = fnx::env_int("FNX_CONC_ADAPT", 0) != 0;
 #endif
     const bool conc_adapt_explicit_ = std::getenv("FNX_CONC_ADAPT") != nullptr;
     const bool mtp_resync_ = fnx::env_int("FNX_MTP_RESYNC", 0) != 0;
-    const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", 2, 1, MAX_SLOTS);
+    const int conc_decode_steps_ = env_int_range("FNX_CONC_DECODE_STEPS", q4_budget_ ? 1 : 2, 1, MAX_SLOTS);
     const int force_pass_rows_ = env_int_range("FNX_FORCE_PASS_ROWS", 0, 0, INT_MAX);   // prefill parity tests
 
     // F-11: Dynamic concurrent draft gate aware of live expert residency.
@@ -571,6 +577,9 @@ struct Server {
     // avoid re-streaming cold experts 8x per 4K prompt under concurrent prefill. Resident models keep
     // the original 512-row pass unless FNX_CONC_ADAPT is explicitly set.
     int configure_read(int prompt_len) {
+        if (co_diag_)
+            std::fprintf(stderr, "fnx: coalesce read lane=%d pos=%d prompt=%d pending=%zu decoding=%d\n",
+                         e.lane(), e.pos(), prompt_len, co_pending_.size(), int(any_decoding()));
         if (force_pass_rows_) {
             e.set_pass_rows(force_pass_rows_);
             return 1;
@@ -583,7 +592,8 @@ struct Server {
             e.set_pass_rows(conc_pass_rows_);
             return 1;
         }
-        const int eff_rows = pick_pass_rows(prompt_len);
+        const int eff_rows = q4_budget_ ? budget_.pick(prompt_len, query_pf_pass_rows(e), pass_ms_)
+                                        : pick_pass_rows(prompt_len);
         e.set_pass_rows(eff_rows);
         return 1;
     }
@@ -999,7 +1009,21 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq, int interval) {
-        return [this, slot, seq, interval, passes = 0](int done, int total) mutable {
+        using Clock = std::chrono::steady_clock;
+        const bool timed = q4_budget_ && !force_pass_rows_ && !conc_pass_explicit_ && any_decoding();
+        return [this, slot, seq, interval, passes = 0, timed, last = -1,
+                start = timed ? Clock::now() : Clock::time_point{}](int done, int total) mutable {
+            // A split pass reports both chunks after advancing the entire lane.
+            if (timed && done < e.pos()) return;
+            if (timed) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                // The first callback can include a cache hit. Never count cached rows as work.
+                if (last >= 0) budget_.observe(done - last, ms);
+                last = done;
+                const int next = budget_.pick(total - done, query_pf_pass_rows(e), pass_ms_);
+                if (co_diag_) std::fprintf(stderr, "fnx: coalesce pass slot=%d done=%d ms=%.2f next=%d\n", slot, done, ms, next);
+                e.set_pass_rows(next);
+            }
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             try {
                 for (int step = 0; ; ++step) {
@@ -1009,6 +1033,7 @@ struct Server {
                     if (step == conc_decode_steps_ || !any_decoding()) break;
                     decode_step();
                 }
+                if (timed) start = Clock::now();
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }

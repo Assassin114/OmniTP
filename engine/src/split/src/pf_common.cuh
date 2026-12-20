@@ -4,9 +4,33 @@
 // bit 2 past fp16's range. The ring round itself is pf_ring_run, which both files' ring shapes run.
 #pragma once
 
+#if !defined(FNX_PF_POLICY_ONLY) || defined(FNX_PF_HALF_TEST)
+#include <cuda_fp16.h>
+#endif
+
+namespace fnx {
+// Only a one-chunk pass with a spare set may be split. Keep its exact row budget.
+constexpr int hr_first_rows(int rows, int cap, int sets, bool enabled) {
+    return enabled && sets >= 2 && rows >= 2048 && rows < 8192 && rows <= cap
+        ? (rows / 2 + 127) / 128 * 128 : 0;
+}
+#if !defined(FNX_PF_POLICY_ONLY) || defined(FNX_PF_HALF_TEST)
+// Shared by the mapped-memory kernel and the host-only binary16 oracle test.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float hr_reduce(float local, float remote, bool local_first, bool& overflow) {
+    const float a = local_first ? local : remote, b = local_first ? remote : local;
+    const float sum = __half2float(__float2half_rn(a)) + b;
+    overflow = !(a >= -65504.f && a <= 65504.f && sum >= -65504.f && sum <= 65504.f);
+    return __half2float(__float2half_rn(sum));
+}
+#endif
+}  // namespace fnx
+
+#ifndef FNX_PF_POLICY_ONLY
 #include <cublas_v2.h>
 #include <cuda.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -17,8 +41,11 @@
 #include "kernels.hpp"
 #include "owned.hpp"
 #include "pf_ring_plan.hpp"
-#if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
 #include "env.hpp"
+#if defined(_WIN32) && !FNX_HIP
+#include <chrono>
+#include <future>
+#include <memory>
 #endif
 
 #ifndef FNX_ZERO_DEV
@@ -30,6 +57,44 @@ namespace fnx {
 inline void ckc(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("prefill: ") + what + ": " + cudaGetErrorString(e));
 }
+#if defined(_WIN32) && !FNX_HIP
+inline void CUDART_CB pf_pass_complete(void* raw) {
+    std::unique_ptr<std::promise<void>> signal(static_cast<std::promise<void>*>(raw));
+    signal->set_value();
+}
+
+inline void pf_wait_pass(cudaStream_t stream, std::chrono::steady_clock::time_point deadline) {
+    struct PassEvent {
+        cudaEvent_t ev = nullptr;
+        ~PassEvent() { if (ev) cudaEventDestroy(ev); }
+    } done;
+    ckc(cudaEventCreateWithFlags(&done.ev, cudaEventDisableTiming | cudaEventBlockingSync), "pass event");
+    ckc(cudaEventRecord(done.ev, stream), "pass record");
+    const auto spin = std::chrono::steady_clock::now() + std::chrono::microseconds(40);
+    do {
+        const auto q = cudaEventQuery(done.ev);
+        if (q == cudaSuccess) return;
+        if (q != cudaErrorNotReady) ckc(q, "pass query");
+    } while (std::chrono::steady_clock::now() < spin);
+    // EventSynchronize alone cannot time out. The callback owns the signal
+    // even if the watchdog fires and the caller unwinds before notification.
+    auto signal = std::make_unique<std::promise<void>>();
+    auto ready = signal->get_future();
+    auto* raw = signal.release();
+    const auto status = cudaLaunchHostFunc(stream, pf_pass_complete, raw);
+    if (status != cudaSuccess) {
+        delete raw;
+        ckc(status, "pass notification");
+    }
+    if (ready.wait_until(deadline) != std::future_status::ready) {
+        const auto q = cudaEventQuery(done.ev);
+        if (q == cudaErrorNotReady) throw std::runtime_error("prefill: event timeout after 120 s");
+        ckc(q, "pass watchdog");
+    }
+    ckc(cudaEventSynchronize(done.ev), "pass sync");
+}
+#endif
+
 inline void ckb(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("prefill: cublas ") + what + ": " + std::to_string((int) s));
 }
@@ -326,6 +391,31 @@ static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __r
 // own_out (FNX_PF_HCSPLIT): the sum's consumer works on this card's own part of the rows alone (the part it finishes, (g + 1) % n), so the
 // gather half of the ring is skipped: no PASS, no gather flags, and OUT converts only the finished part into x. The part's values are the
 // ones the full OUT would give.
+#if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_27B
+inline bool hr_small_enabled() {
+    static const bool on = env_int("FNX_PF_HR_SMALL_1HOP", 0) != 0;
+    return on;
+}
+
+// Each mapped gather set temporarily holds the other card's unrounded addend.
+// The following stream flag has a system memory barrier (no NO_MEMORY_BARRIER).
+static __global__ void k_hr_push(const float4* x, float4* dst, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        dst[i] = x[i];
+    __threadfence_system();
+}
+static __global__ void k_hr_local(float* x, const float* src, int n, int split, int g, unsigned* err) {
+    __threadfence_system();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float remote = __ldcv(src + i), local = x[i];
+        const bool first = g == int(i >= split);
+        bool overflow;
+        x[i] = hr_reduce(local, remote, first, overflow);
+        if (overflow) atomicOr(err, 2u);
+    }
+}
+#endif
+
 template <typename Ring>
 inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, bool own_out = false) {
     if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
@@ -340,6 +430,16 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
     auto wait = [&](int step) {
         cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
     };
+#if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_27B
+    if (hr_small_enabled() && C > 0 && C <= 512 && !own_out && !r.dma_check) {
+        const int n = C * N;
+        k_hr_push<<<grid_for(n / 4), 256, 0, s>>>((const float4*) x, (float4*) r.nag[set], n / 4);
+        signal(0);
+        wait(0);
+        k_hr_local<<<grid_for(n), 256, 0, s>>>(x, (const float*) r.ag[set], n, (C / 2) * N, g, err);
+        return;
+    }
+#endif
 #if !FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
     // One hop. Pack into the receiver's inbox. Round again only after
     // adding its local f32. Store the same half2 into both gather buffers.
@@ -501,3 +601,4 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
 }
 
 }  // namespace fnx
+#endif  // FNX_PF_POLICY_ONLY

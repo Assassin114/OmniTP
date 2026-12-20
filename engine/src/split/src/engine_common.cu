@@ -308,13 +308,57 @@ void Engine::set_images(const std::vector<Image>& images) {
     }
 }
 
+namespace {
+bool pack_io() {
+    static const bool on = env_flag("FNX_GRAPH_IO_PACK");
+    return on;
+}
+
+constexpr int RESULT_WORDS = 2 * MAXT + 1;
+static_assert(MAXT * N >= RESULT_WORDS && MAXT * ROW_W >= MAXT * N + NCARD * RESULT_WORDS);
+static __global__ void k_pack_best(unsigned* out, const float* v, const int* id, const unsigned* err, int n) {
+    const int i = threadIdx.x;
+    if (i < n) {
+        out[i] = __float_as_uint(v[i]);
+        out[n + i] = (unsigned) id[i];
+    }
+    if (i == 0) out[2 * n] = *err;
+}
+
+// The PLE input is dead after the forward graph. The unused tail of the pinned
+// input has one private result slice per card, even during parallel submission.
+void download_best(CardBuf& b, int c, int T, float* input, float* bv, int* bi, unsigned* err, bool sample, bool need) {
+    if (pack_io() && !sample) {
+        auto* dst = reinterpret_cast<unsigned*>(b.ple_emb);
+        k_pack_best<<<1, MAXT, 0, b.st>>>(dst, b.best_v, b.best_i, err_word(b), T);
+        ck(cudaGetLastError(), "pack best");
+        ck(cudaMemcpyAsync(input + MAXT * N + c * RESULT_WORDS, dst, (2 * T + 1) * 4, cudaMemcpyDeviceToHost, b.st), "packed best");
+        return;
+    }
+    if (!sample || need) {
+        ck(cudaMemcpyAsync(bv + c * T, b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+        ck(cudaMemcpyAsync(bi + c * T, b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+    }
+    if (!sample) ck(cudaMemcpyAsync(err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+}
+
+void unpack_best(int c, int T, const float* input, float* bv, int* bi, unsigned* err) {
+    if (!pack_io()) return;
+    const float* src = input + MAXT * N + c * RESULT_WORDS;
+    std::memcpy(bv + c * T, src, T * 4);
+    std::memcpy(bi + c * T, src + T, T * 4);
+    std::memcpy(err + c, src + 2 * T, 4);
+}
+}  // namespace
+
 bool Engine::precap() const {
 #if FNX_HIP
     static const bool on = env_int("FNX_PRECAP", 1) != 0;   // AMD: on (measured +18% with FNX_CAPTURE_AFTER=2 at 8 users, same bits; RESULTS-HIP.md section 8)
 #else
     static const bool on = env_int("FNX_PRECAP", 0) != 0;   // NVIDIA: off in 0.2.9 (frozen)
 #endif
-    return on;
+    static const bool verify_cache = env_int("FNX_VERIFY_ROWS_LRU", 0) > 0;
+    return on || verify_cache;
 }
 
 namespace {
@@ -358,14 +402,17 @@ bool Engine::lazy_capture(const std::vector<int>& key) {
 #else
     static const long long after = env_int("FNX_CAPTURE_AFTER", 0);
 #endif
-    if (after < 2 || warming_) return false;
+    static const auto verify_after = env_int("FNX_VERIFY_ROWS_CAPTURE_AFTER", after);
+    if (verify_after < 2 || warming_) return false;
     if (seen_.size() > 8192) seen_.clear();
-    return ++seen_[key] < after;
+    return ++seen_[key] < verify_after;
 }
 
 void Engine::batch_graph_stash(int T) {
     if (!precap() || !cb_[0]->batch_graphs[(size_t) T].exec) return;
-    static const size_t max_graphs = (size_t) std::max<long long>(1, env_int("FNX_PRECAP_GRAPHS", 64));
+    static const auto verify_slots = env_int("FNX_VERIFY_ROWS_LRU", 0);
+    static const size_t max_graphs = verify_slots > 0 ? (size_t) verify_slots :
+        (size_t) std::max<long long>(1, env_int("FNX_PRECAP_GRAPHS", 64));
     size_t total = 0;
     for (const auto& v : cb_[0]->batch_cache) total += v.size();
     int vt = -1;
@@ -408,6 +455,12 @@ void Engine::batch_graph_stash(int T) {
     }
 }
 
+namespace {
+#if !FNX_HIP
+void reserve_checkpoint(int dev, size_t bytes);
+#endif
+}
+
 void Engine::warm_graphs(int max_draft_lanes) {
     const int was = cur_;
     warming_ = true;
@@ -419,6 +472,17 @@ void Engine::warm_graphs(int max_draft_lanes) {
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks
     std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
     prefill(std::vector<int>(1100, tok), tok);
+#if !FNX_HIP
+    if (env_flag("FNX_CKPT_ASYNC")) {
+        for (int c = 0; c < NCARD; ++c) {
+            size_t bytes = 0;
+            for (const auto& piece : state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, false,
+                                                  (tag_ + 1u) & 1u, lanes_[(size_t) cur_].pages))
+                bytes += piece.second;
+            reserve_checkpoint(cb_[c]->dev, bytes);
+        }
+    }
+#endif
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
     reset();
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
@@ -511,6 +575,8 @@ std::vector<unsigned long long> Engine::expert_cache_stats() const {
     return counts;
 }
 
+namespace { void clear_checkpoint_pool(); }
+
 // every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
 // destructor must not throw, and the process may be on its way out)
 Engine::~Engine() {
@@ -537,6 +603,7 @@ Engine::~Engine() {
             for (CardBuf::GraphEntry& e : v)
                 if (e.exec) cudaGraphExecDestroy(e.exec);
     }
+    clear_checkpoint_pool();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();
@@ -588,9 +655,107 @@ size_t Engine::SeqState::total() const {
 namespace {
 PinnedBudget pinned_budget;
 size_t pinned_limit() {
-    static const auto mib = std::max<long long>(0, env_int("FNX_PINNED_CACHE_MIB", 0));
+    static const auto mib = std::max<long long>(0, env_int("FNX_PINNED_CACHE_MIB", env_flag("FNX_CKPT_ASYNC") ? 512 : 0));
     return (size_t) std::min<unsigned long long>(mib, SIZE_MAX >> 20) << 20;
 }
+// The pool owns its streams and page-locked blocks. A saved sequence holds a
+// lease until eviction, even if the engine itself is destroyed first.
+#if !FNX_HIP
+struct CheckpointSlot {
+    int device;
+    size_t bytes;
+    void* host = nullptr;
+    cudaStream_t copy = nullptr;
+    cudaEvent_t ready = nullptr, done = nullptr;
+    CheckpointSlot(int d, size_t n) : device(d), bytes(n) {}
+    ~CheckpointSlot() {
+        int prev = -1;
+        cudaGetDevice(&prev);
+        cudaSetDevice(device);
+        if (copy) cudaStreamSynchronize(copy);
+        if (done) cudaEventDestroy(done);
+        if (ready) cudaEventDestroy(ready);
+        if (copy) cudaStreamDestroy(copy);
+        if (host) cudaFreeHost(host);
+        pinned_budget.release(bytes);
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+};
+std::mutex checkpoint_mutex;
+std::vector<std::shared_ptr<CheckpointSlot>> checkpoint_pool;
+void clear_checkpoint_pool() {
+    std::lock_guard<std::mutex> lock(checkpoint_mutex);
+    checkpoint_pool.clear();
+}
+struct AsyncState : Engine::SeqState {
+    std::array<std::shared_ptr<CheckpointSlot>, NCARD> leases;
+    ~AsyncState() {
+        for (size_t c = 0; c < host.size(); ++c)
+            if (leases[c]) host[c] = nullptr;  // owned by the pool, not SeqState
+    }
+};
+
+std::shared_ptr<CheckpointSlot> acquire_checkpoint(int dev, size_t bytes) {
+    std::lock_guard<std::mutex> lock(checkpoint_mutex);
+    for (const auto& slot : checkpoint_pool) {
+        if (slot.use_count() != 1 || slot->device != dev || slot->bytes < bytes) continue;
+        const auto status = cudaEventQuery(slot->done);
+        if (status == cudaSuccess) return slot;
+        if (status != cudaErrorNotReady) ck(status, "checkpoint completion");
+    }
+    auto slot = std::make_shared<CheckpointSlot>(dev, 0);
+    if (!pinned_budget.reserve(bytes, pinned_limit())) return {};
+    slot->bytes = bytes;
+    if (cudaHostAlloc(&slot->host, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        return {};
+    }
+    ck(cudaStreamCreateWithFlags(&slot->copy, cudaStreamNonBlocking), "checkpoint stream");
+    ck(cudaEventCreateWithFlags(&slot->ready, cudaEventDisableTiming), "checkpoint ready");
+    ck(cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming), "checkpoint done");
+    checkpoint_pool.push_back(slot);
+    return slot;
+}
+
+void reserve_checkpoint(int dev, size_t bytes) {
+    ck(cudaSetDevice(dev), "checkpoint preallocation");
+    (void) acquire_checkpoint(dev, bytes);
+}
+
+bool async_save(CardBuf& b, CheckpointSlot& slot, const std::vector<std::pair<char*, size_t>>& pieces, size_t bytes) {
+    // Freeze the mutable state on the producing stream before decode can
+    // overwrite it. Only the private snapshot crosses streams.
+    char* snap = nullptr;
+    const auto status = cudaMallocAsync((void**) &snap, bytes, b.st);
+    if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported) {
+        cudaGetLastError();
+        return false;
+    }
+    ck(status, "checkpoint snapshot");
+    try {
+        size_t offset = 0;
+        for (const auto& piece : pieces) {
+            if (piece.second) ck(cudaMemcpyAsync(snap + offset, piece.first, piece.second,
+                                                 cudaMemcpyDeviceToDevice, b.st), "checkpoint freeze");
+            offset += piece.second;
+        }
+        ck(cudaEventRecord(slot.ready, b.st), "checkpoint freeze event");
+        ck(cudaStreamWaitEvent(slot.copy, slot.ready, 0), "checkpoint dependency");
+        ck(cudaMemcpyAsync(slot.host, snap, bytes, cudaMemcpyDeviceToHost, slot.copy), "checkpoint transfer");
+        ck(cudaFreeAsync(snap, slot.copy), "checkpoint release");
+        snap = nullptr;
+        ck(cudaEventRecord(slot.done, slot.copy), "checkpoint completion");
+    } catch (...) {
+        cudaStreamSynchronize(b.st);
+        cudaStreamSynchronize(slot.copy);
+        if (snap) cudaFree(snap);
+        throw;
+    }
+    return true;
+}
+#else
+void clear_checkpoint_pool() {}
+#endif
 }
 
 Engine::SeqState::~SeqState() {
@@ -713,7 +878,13 @@ void Engine::invalidate_mtp_from(int lane, int pos) {
 
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("save_state: a window is not committed");
+#if !FNX_HIP
+    static const bool async = env_flag("FNX_CKPT_ASYNC");
+    auto leased = async ? std::make_shared<AsyncState>() : nullptr;
+    std::shared_ptr<SeqState> s = leased ? std::static_pointer_cast<SeqState>(leased) : std::make_shared<SeqState>();
+#else
     auto s = std::make_shared<SeqState>();
+#endif
     s->tokens = history_;
     s->mtp_valid_prefix = mtp_valid_prefix(cur_);
     for (const Image& im : lanes_[(size_t) cur_].images)
@@ -729,6 +900,18 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+#if !FNX_HIP
+        if (async && n && n <= pinned_limit()) {
+            ck(cudaSetDevice(cb_[c]->dev), "checkpoint device");
+            if (auto slot = acquire_checkpoint(cb_[c]->dev, n)) {
+                leased->leases[c] = slot;
+                s->host[c] = slot->host;
+                s->bytes[c] = n;
+                s->is_pinned[c] = 2;
+                continue;
+            }
+        }
+#endif
         if (pinned_budget.reserve(n, pinned_limit())) {
             void* ptr = nullptr;
             if (cudaHostAlloc(&ptr, n, cudaHostAllocPortable) == cudaSuccess) {
@@ -752,6 +935,9 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
+#if !FNX_HIP
+        if (leased && leased->leases[c] && async_save(*cb_[c], *leased->leases[c], pieces[(size_t) c], s->bytes[c])) return;
+#endif
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true, s->is_pinned[c]);
     });
     return s;
@@ -777,6 +963,10 @@ void Engine::load_state(const SeqState& s) {
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
+#if !FNX_HIP
+        if (s.is_pinned[c] == 2)
+            ck(cudaEventSynchronize(static_cast<const AsyncState&>(s).leases[c]->done), "checkpoint restore");
+#endif
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false, s.is_pinned[c]);
     });
     history_ = s.tokens;
@@ -1109,11 +1299,7 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
     };
     auto download = [&](int c, CardBuf& b, const CardW&) {
-        if (!Sample || need_best) {
-            ck(cudaMemcpyAsync(&bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-            ck(cudaMemcpyAsync(&bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
-        }
-        if constexpr (!Sample) ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+        download_best(b, c, T, h_.R0, h_.bv, h_.bi, h_.err, Sample, need_best);
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
 #if FNX_CPU_COLD_BUILD
@@ -1174,6 +1360,7 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, bool need_b
     float min_card_ms = 1e30f;
     each([&](int c, CardBuf& b, const CardW&) {
         ck(cudaStreamSynchronize(b.st), "window sync");
+        if constexpr (!Sample) unpack_best(c, T, h_.R0, h_.bv, h_.bi, h_.err);
         if constexpr (!Sample) err |= h_.err[c];
         float ms = 0.f;
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
@@ -1235,7 +1422,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         h_.bi = halloc<int>(NCARD * MAXT);
         h_.err = halloc<unsigned>(NCARD);
     }
-    if (!h_.batch_ctl) h_.batch_ctl = halloc<int>(3 * MAXT);
+    if (!h_.batch_ctl) h_.batch_ctl = halloc<int>(3 * MAXT + (pack_io() ? 2 : 0));
     int* lane_ctl = h_.batch_ctl;
     try {
         for (int r = 0; r < T; ++r) {
@@ -1256,6 +1443,10 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     }
     h_.ctl[0] = 0;
     h_.ctl[1] = (int) ring_tag();
+    if (pack_io()) {
+        std::fill(lane_ctl + 2 * T, lane_ctl + 3 * MAXT, 0);
+        std::memcpy(lane_ctl + 3 * MAXT, h_.ctl, 2 * sizeof(int));
+    }
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -1264,10 +1455,14 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     };
     each([&](int, CardBuf& b, const CardW&) {
         ck(cudaEventRecord(b.ev0, b.st), "event");
+        if (!b.batch_ctl) b.batch_ctl = dalloc<int>(3 * MAXT + (pack_io() ? 2 : 0));
+        if (pack_io())
+            ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (3 * MAXT + 2) * sizeof(int), cudaMemcpyHostToDevice, b.st), "packed controls");
         rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
-        if (!b.batch_ctl) b.batch_ctl = dalloc<int>(3 * MAXT);
-        ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) 2 * T * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane controls");
+        if (!pack_io()) {
+            ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+            ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) 2 * T * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane controls");
+        }
     });
 #if FNX_CPU_COLD_BUILD
     static const bool cold_batch = env_flag("FNX_CPU_COLD_BATCH");
@@ -1331,15 +1526,14 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
     });
     each([&](int c, CardBuf& b, const CardW&) {
-        ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-        ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
-        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+        download_best(b, c, T, h_.R0, h_.bv, h_.bi, h_.err, false, true);
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
         ck(cudaStreamSynchronize(b.st), "step sync");
+        unpack_best(c, T, h_.R0, h_.bv, h_.bi, h_.err);
         err |= h_.err[c];
         float ms = 0.f;
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
@@ -1353,6 +1547,17 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             if (h_.bv[c * T + r] > h_.bv[best * T + r]) best = c;
         out[r] = h_.bi[best * T + r];
         LaneHost& L = lanes_[(size_t) lanes[r]];
+        static const auto diag = env_int("STRATA_COALESCE_DIAG", 0);
+        if (diag && (T == 1 || diag > 1)) {
+            // A full history checksum at admission; level 2 includes subsequent batches.
+            unsigned hash = 2166136261u;
+            for (int id : L.history) hash = (hash ^ unsigned(id)) * 16777619u;
+            hash = (hash ^ unsigned(tokens[r])) * 16777619u;
+            unsigned score = 0;
+            std::memcpy(&score, h_.bv + best * T + r, 4);
+            std::fprintf(stderr, "fnx: coalesce step lane=%d pos=%d rows=%d hash=%08x best=%08x score=%08x history_ok=%d\n",
+                         lanes[r], L.pos, T, hash, unsigned(out[r]) * 16777619u, score, int(L.history.size() == (size_t) L.pos));
+        }
         L.history.push_back(tokens[r]);
         ++L.pos;
     }
@@ -1469,10 +1674,10 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     for (CardBuf* b : cb_)
         if (!b->batch_ctl) {
             ck(cudaSetDevice(b->dev), "set");
-            b->batch_ctl = dalloc<int>(3 * MAXT);
+            b->batch_ctl = dalloc<int>(3 * MAXT + (pack_io() ? 2 : 0));
         }
     const RowSegs sg = row_segs(counts);
-    if (!h_.batch_ctl) h_.batch_ctl = halloc<int>(3 * MAXT);
+    if (!h_.batch_ctl) h_.batch_ctl = halloc<int>(3 * MAXT + (pack_io() ? 2 : 0));
     int* lane_ctl = h_.batch_ctl;
     std::fill_n(lane_ctl, 2 * MAXT, 0);
     int* row_pos = lane_ctl + 2 * MAXT;
@@ -1499,6 +1704,10 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     for (int i = 0; i < nl; ++i) lanes_[(size_t) lanes[i]].tag = tags[(size_t) i];
     h_.ctl[0] = 0;
     h_.ctl[1] = (int) ring_tag();
+    if (pack_io()) {
+        std::fill(row_pos + T, row_pos + MAXT, 0);
+        std::memcpy(lane_ctl + 3 * MAXT, h_.ctl, 2 * sizeof(int));
+    }
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -1508,11 +1717,15 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     each([&](int, CardBuf& b, const CardW&) {
         ck(cudaEventRecord(b.ev0, b.st), "event");
         if constexpr (Sample) upload_top(b, T, PEN_CAP);
-        rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
         b.row_pos = b.batch_ctl + 2 * MAXT;
-        ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) (2 * MAXT + T) * sizeof(int), cudaMemcpyHostToDevice, b.st),
-           "lane controls and row positions");
+        if (pack_io())
+            ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (3 * MAXT + 2) * sizeof(int), cudaMemcpyHostToDevice, b.st), "packed controls");
+        rows_upload(b, T);
+        if (!pack_io()) {
+            ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+            ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) (2 * MAXT + T) * sizeof(int), cudaMemcpyHostToDevice, b.st),
+               "lane controls and row positions");
+        }
     });
 #if FNX_CPU_COLD_BUILD
     // Page allocation can change residency. Match the captured graph's cache key.
@@ -1663,11 +1876,7 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
         ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
     });
     each([&](int c, CardBuf& b, const CardW&) {
-        if (!Sample || need_best) {
-            ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-            ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
-        }
-        if constexpr (!Sample) ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+        download_best(b, c, T, h_.R0, h_.bv, h_.bi, h_.err, Sample, need_best);
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
     double sub75_submit_ms = 0.0;
@@ -1680,6 +1889,7 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
     float min_card_ms = 1e30f;
     each([&](int c, CardBuf& b, const CardW&) {
         ck(cudaStreamSynchronize(b.st), "verify_rows sync");
+        if constexpr (!Sample) unpack_best(c, T, h_.R0, h_.bv, h_.bi, h_.err);
         if constexpr (!Sample) err |= h_.err[c];
         float ms = 0.f;
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
