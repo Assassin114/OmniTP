@@ -14,10 +14,11 @@
 #include <string>
 
 namespace fnx {
+#if FNX_DF2
+namespace df2 { void set_greedy_hint(bool greedy); }
+#endif
 
 namespace {
-constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
-constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
 // ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
@@ -380,29 +381,17 @@ CacheStats Session::cache_stats() const {
 
 // lookup_drafts with this session's LK, after the draft layer's d1
 void Session::lookup(const std::vector<int>& ctx, int d1, std::vector<int>& drafts) const {
-    if (cache_->suffix) cache_->suffix->query(ctx, LK_, d1, drafts, e_.expert_residency_ratio());
-    else drafts = lookup_drafts(ctx, LK_, d1);
+    const double live_res = (LK_ > 0 && (cache_->suffix || RollingSuffix::cold_cap_enabled())) ? e_.expert_residency_ratio() : 1.0;
+    if (cache_->suffix && RollingSuffix::should_use(ctx.size()))
+        cache_->suffix->query(ctx, LK_, d1, drafts, live_res);
+    else
+        drafts = lookup_drafts_capped(ctx, LK_, d1, live_res, RollingSuffix::cold_cap_enabled(), Engine::IMAGE_TOK);
 }
 
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
-    std::vector<int> r;
-    if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
-    const size_t n0 = ctx.size() - LOOKUP_N;
-    for (size_t s = n0; s-- > 0;)
-        if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
-            if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
-                int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
-                const int k = std::min(lk, std::max(LOOKUP_MIN, m));
-                r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
-            }
-            break;
-        }
-    // an image cell is never a draft (nor anything after it)
-    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
-    return r;
+    return lookup_drafts_capped(ctx, lk, d1, 1.0, false, Engine::IMAGE_TOK);
 }
 
 Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
@@ -424,12 +413,20 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+    const bool df2_cold_adapt_env = env_int("FNX_DF2_COLD_ADAPT", 1) != 0;
+    const bool rowcost_cold_init = env_int("FNX_ROWCOST_COLD_INIT", 0) != 0;
+    const double init_residency = e_.expert_residency_ratio();
+    const double slot_mib = e_.expert_slot_mib();
+    const bool cold_spilled_df2 = e_.df2_on() && df2_cold_adapt_env && e_.has_spilled_experts() &&
+                                  init_residency < 1.0 - 1e-6 && slot_mib > 0.0;
     constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
     RowCost cost;
     cost.round_ms = ROUND_MS;
     cost.row_lo = cost.row_hi = DRAFT_ROW_MS;
     cost.call_ms = cost.chain_ms = DRAFT_CALL_MS;
-    cost.online = speculate && adapt && K_ > 0 && env_int("FNX_EMA_PLANNER", 1);
+    if (rowcost_cold_init || cold_spilled_df2) cost.init_cold(init_residency, slot_mib, NL, TOPK);
+    double cost_cold_res = init_residency;
+    cost.online = speculate && (adapt || cold_spilled_df2) && K_ > 0 && env_int("FNX_EMA_PLANNER", 1) != 0;
     // ROUND_MS already includes the first draft. Once online, learn that call separately.
     if (cost.online) cost.round_ms -= e_.df2_on() ? cost.df2_ms : cost.call_ms;
     std::array<bool, MAXT + 1> measured_width{};
@@ -437,7 +434,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     auto chain_len = [&](double call_ms) {
         int best = K_;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
-        for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
+        if (cost.cold_fit) {
+            const double base_ms = cost.online
+                ? cost.round_ms + cost.rows_ms(1) + (e_.df2_on() ? cost.df2_ms : cost.call_ms)
+                : ROUND_MS;
+            best = 0;
+            best_rate = 1.0 / std::max(0.1, base_ms);
+        }
+        for (int k = 1; k <= K_; ++k) {   // at least d1 unless cold_fit proves k=0 faster
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
             const double verify_and_first = cost.online
                 ? cost.round_ms + cost.rows_ms(k + 1) + (e_.df2_on() ? cost.df2_ms : cost.call_ms)
@@ -480,6 +484,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const bool df2_conf_explicit = std::getenv("FNX_DF2_CONF") != nullptr;
     const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
     const bool df2_marginal = !df2_conf_explicit && env_int("FNX_DRAFT_MARGINAL", 0) != 0;
+    const bool df2_adapt_explicit_off = std::getenv("FNX_DRAFT_ADAPT") != nullptr && !adapt;
+    const bool df2_cold_adapt = df2 && cold_spilled_df2 && !df2_adapt_explicit_off;
+    const bool df2_resident_fixed = df2_conf_explicit && std::getenv("FNX_DRAFT_ADAPT") == nullptr && !df2_cold_adapt;
     std::array<double, df2::kDrafts> df2_pred{}, df2_obs{};
     df2_pred.fill(1.0);
     df2_obs.fill(1.0);
@@ -616,8 +623,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             std::vector<Engine::Df2Req> rq(1);
             rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
-            e_.df2_draft(rq);
-            static const bool df2_ema_pure = env_int("FNX_DF2_EMA_PURE", 0) != 0;
+            {
+#if FNX_DF2
+                struct GreedyScope {
+                    explicit GreedyScope(bool g) { df2::set_greedy_hint(g); }
+                    ~GreedyScope() { df2::set_greedy_hint(false); }
+                } greedy_scope(!sample);
+#endif
+                e_.df2_draft(rq);
+            }
+            static const bool df2_ema_pure = env_int("FNX_DF2_EMA_PURE", 1) != 0;
             const double df2_sample_ms = (df2_ema_pure && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
             cost.observe(cost.df2_ms, df2_sample_ms, .01, 100.);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
@@ -630,7 +645,28 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             const int limit = std::min(K_, rq[0].valid);
             int k = 0;
-            if (adapt && df2_marginal) {
+            if (df2_cold_adapt) {
+                const double live_res = e_.expert_residency_ratio();
+                if (std::abs(live_res - cost_cold_res) > 0.05 && cost.verify_rounds < 8) {
+                    cost.init_cold(live_res, slot_mib, NL, TOPK);
+                    cost_cold_res = live_res;
+                }
+                int kmax = limit;
+                if (df2_conf_explicit) {
+                    kmax = 0;
+                    double cum = 1.0;
+                    for (; kmax < limit; ++kmax) {
+                        cum *= (double) rq[0].probs[kmax];
+                        if (cum < df2_conf) break;
+                    }
+                }
+                k = choose_df2_marginal(rq[0].probs, kmax, df2_pred.data(), df2_obs.data(), cost, ROUND_MS, DRAFT_ROW_MS);
+                const int probe_period = (k == 0 && cost.verify_rounds < 8) ? 4 : 8;
+                if (k < kmax && (mtp_chains++ % probe_period == 0)) {
+                    const double cal_next = std::clamp(df2_obs[(size_t) k] / std::max(1e-6, df2_pred[(size_t) k]), 0.25, 2.0);
+                    if ((double) rq[0].probs[k] * cal_next > 0.05) ++k;
+                }
+            } else if (adapt && df2_marginal) {
                 k = choose_df2_marginal(rq[0].probs, limit, df2_pred.data(), df2_obs.data(), cost, ROUND_MS, DRAFT_ROW_MS);
                 if (k < limit && (++mtp_chains % 8 == 0)) {
                     const double cal_next = std::clamp(df2_obs[(size_t) k] / std::max(1e-6, df2_pred[(size_t) k]), 0.25, 2.0);
@@ -645,7 +681,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 }
                 // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
                 // every 4th round one draft longer so the position past the chosen length stays measured
-                k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
+                k = (!adapt || df2_resident_fixed) ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
             }
             for (int j = 0; j < k && j < df2::kDrafts; ++j) df2_last_probs[(size_t) j] = rq[0].probs[j];
             mtp_round = k > 0;

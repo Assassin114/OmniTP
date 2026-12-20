@@ -8,6 +8,9 @@
 #include <string>
 
 namespace fnx {
+#if FNX_DF2
+namespace df2 { void set_greedy_hint(bool greedy); }
+#endif
 
 namespace {
 constexpr double DECAY = 0.99;   // the acceptance statistics follow the text (Session::generate's is 0.97)
@@ -85,8 +88,11 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     df2_layout_cutoff_ = env_int("FNX_DF2_LAYOUT_CUTOFF", 0) != 0;
     mtp_graph_chain_ = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
     rowcost_cold_init_ = env_int("FNX_ROWCOST_COLD_INIT", 0) != 0;
-    df2_ema_pure_ = env_int("FNX_DF2_EMA_PURE", 0) != 0;
-    if (rowcost_cold_init_)
+    df2_ema_pure_ = env_int("FNX_DF2_EMA_PURE", 1) != 0;
+    const bool df2_cold_adapt = e_.df2_on() && e_.has_spilled_experts() &&
+                                env_int("FNX_DF2_COLD_ADAPT", 1) != 0 &&
+                                (!std::getenv("FNX_ROWCOST_COLD_INIT") || rowcost_cold_init_);
+    if (rowcost_cold_init_ || df2_cold_adapt)
         cost_.init_cold(e_.expert_residency_ratio(), e_.expert_slot_mib(), NL, TOPK);
     df2_conf_ = env_num("FNX_DF2_CONF", 0.35);
     df2_refresh_ = (int) std::max<long long>(1, env_int("FNX_DF2_REFRESH", 8));
@@ -314,11 +320,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<RowOffer> offers(going.size());
     const int ng = (int) going.size();
     const bool light_draft = ng >= 5 && fixed_ < 0;   // O-14.1: 5..8 lanes use K_eff=1 light speculation inside MAXT=16, gated by cost model
-    const double live_residency = suffix_ ? e_.expert_residency_ratio() : 1.;
+    const double live_residency = (LK_ > 0 && (suffix_ || RollingSuffix::cold_cap_enabled())) ? e_.expert_residency_ratio() : 1.;
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        if (suffix_) suffix_->query(L.ctx, LK_, -1, look[g], live_residency);
-        else look[g] = lookup_drafts(L.ctx, LK_, -1);
+        if (suffix_ && RollingSuffix::should_use(L.ctx.size())) suffix_->query(L.ctx, LK_, -1, look[g], live_residency);
+        else look[g] = lookup_drafts_capped(L.ctx, LK_, -1, live_residency, RollingSuffix::cold_cap_enabled(), Engine::IMAGE_TOK);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -352,7 +358,13 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<int> ids;
     ids.reserve(going.size());
     for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
-    const std::vector<std::vector<int>> held = (fixed_ < 0 || (df2 && df2_layout_cutoff_)) ? e_.held_layouts(ids) : std::vector<std::vector<int>>{};
+    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 1) != 0;
+    const int long_ctx_pos = (int) std::max<long long>(1024, env_int("FNX_DF2_LONG_CTX_POS", 32768));
+    int max_lane_pos = 0;
+    if (df2 && long_ctx_align4)
+        for (int i : going) max_lane_pos = std::max(max_lane_pos, e_.lane_pos(lanes[(size_t) i]->lane));
+    const bool need_df2_held = df2 && (df2_layout_cutoff_ || (long_ctx_align4 && max_lane_pos >= long_ctx_pos));
+    const std::vector<std::vector<int>> held = (fixed_ < 0 || need_df2_held) ? e_.held_layouts(ids) : std::vector<std::vector<int>>{};
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -686,15 +698,30 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
     }
     if (trace_) std::fprintf(stderr, "batch df2: run=%zu defer=%zu\n", rq.size(), going.size() - rq.size());
     if (rq.empty()) return;
-    e_.df2_draft(rq);
+    {
+#if FNX_DF2
+        const bool all_greedy = std::all_of(who.begin(), who.end(), [&](size_t g) { return lanes[(size_t) going[g]]->s.temperature <= 0.f; });
+        struct GreedyScope {
+            explicit GreedyScope(bool g) { df2::set_greedy_hint(g); }
+            ~GreedyScope() { df2::set_greedy_hint(true); }
+        } greedy_scope(all_greedy);
+#endif
+        e_.df2_draft(rq);
+    }
     if (trace_) std::fprintf(stderr, "batch df2: core=%.3f catchup=%.3f total=%.3f\n",
                              e_.last_df2_core_ms, e_.last_df2_catchup_ms, e_.last_df2_ms);
     const double df2_sample_ms = (df2_ema_pure_ && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
     cost_.observe_df2((int) rq.size(), df2_sample_ms);
     ++last_calls;
-    if (df2_layout_cutoff_ && going.size() >= 2 && fixed_ < 0) {
-        // O-12.3: Avoid per-lane jagged cutoffs that thrash CUDA graph cache and add group_ms penalties.
-        // Score structured layouts (uniform, held cached graphs, and 2-tier high/low templates) using q.probs.
+    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 1) != 0;
+    const int long_ctx_pos = (int) std::max<long long>(1024, env_int("FNX_DF2_LONG_CTX_POS", 32768));
+    const double align4_pen_ms = std::max(0.0, env_num("FNX_DF2_ALIGN4_PENALTY_MS", 4.0));
+    int max_lane_pos = 0;
+    for (int i : going) max_lane_pos = std::max(max_lane_pos, e_.lane_pos(lanes[(size_t) i]->lane));
+    const bool prefer_align4 = long_ctx_align4 && max_lane_pos >= long_ctx_pos;
+    if ((df2_layout_cutoff_ || prefer_align4) && going.size() >= 2 && fixed_ < 0) {
+        // O-12.3 / V3-08: Avoid per-lane jagged cutoffs that thrash CUDA graph cache, add group_ms penalties,
+        // or break sg.r0[i] % 4 == 0 grouped 256K QSA selection on long contexts (>= 32K).
         const size_t ng = going.size();
         std::vector<std::vector<double>> reach(ng);
         std::vector<int> caps(ng, 0);
@@ -732,7 +759,9 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
             }
         }
         const double base_ms = cost_.round_ms + cost_.rows_ms((int) ng) + cost_.df2_round_ms((int) rq.size());
-        const std::vector<int> cut_plan = choose_df2_layout(reach, caps, fixed_k, MAXT, base_ms, cost_, held, capture_ms_ / horizon_);
+        const std::vector<int> cut_plan = choose_df2_layout(reach, caps, fixed_k, MAXT, base_ms, cost_, held,
+                                                            capture_ms_ / horizon_, prefer_align4,
+                                                            prefer_align4 ? align4_pen_ms : 0.0);
         for (size_t g = 0; g < ng; ++g) {
             if (fixed_k[g] >= 0 || req_of[g] < 0) continue;
             BatchLane& L = *lanes[(size_t) going[g]];

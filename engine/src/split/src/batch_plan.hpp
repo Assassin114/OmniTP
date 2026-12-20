@@ -364,9 +364,20 @@ inline std::vector<int> choose_rows(const std::vector<RowOffer>& lanes, int max_
     return !best_held || is_held(x) ? x : best;
 }
 
-// O-12.3: Multi-lane structured DFlash2 cutoff (FNX_DF2_LAYOUT_CUTOFF=1).
-// Evaluates uniform [k,..,k], held cached graph layouts, and 2-tier high/low templates ranked by each
-// adjustable lane's expected draft gain from q.probs, maximizing expected tokens/ms while favoring held graphs.
+// V3-08: True when every lane after lane 0 starts on a 4-row boundary (sg.r0[i] % 4 == 0),
+// preserving engine.cu:1860's grouped 256K QSA selection fast path.
+inline bool layout_qsa_aligned(const std::vector<int>& drafts) {
+    int r0 = 0;
+    for (size_t i = 0; i < drafts.size(); ++i) {
+        if (i > 0 && (r0 % 4) != 0) return false;
+        r0 += drafts[i] + 1;
+    }
+    return true;
+}
+
+// O-12.3 / V3-08: Multi-lane structured DFlash2 cutoff (FNX_DF2_LAYOUT_CUTOFF=1 / FNX_DF2_LONG_CTX_ALIGN4=1).
+// Evaluates uniform [k,..,k], held cached graph layouts, 2-tier high/low templates, and (when prefer_align4 is true
+// on long contexts >= 32K) 4-row-aligned templates that protect sg.r0[i] % 4 == 0 grouped QSA selection.
 inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>& reach,
                                           const std::vector<int>& caps,
                                           const std::vector<int>& fixed_k,
@@ -374,7 +385,9 @@ inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>
                                           double base_ms,
                                           const RowCost& c,
                                           const std::vector<std::vector<int>>& held,
-                                          double capture_ms) {
+                                          double capture_ms,
+                                          bool prefer_align4 = false,
+                                          double unaligned_penalty_ms = 0.0) {
     const size_t n = reach.size();
     if (n == 0) return {};
     if ((int) n > max_rows || caps.size() != n || fixed_k.size() != n)
@@ -406,6 +419,7 @@ inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>
     auto eval = [&](const std::vector<int>& d, bool h) -> double {
         double tokens = (double) n;
         double ms = base_ms + (h ? 0.0 : capture_ms);
+        if (prefer_align4 && !layout_qsa_aligned(d)) ms += unaligned_penalty_ms;
         int rows = (int) n;
         for (size_t i = 0; i < n; ++i) {
             for (int j = 0; j < d[i]; ++j) {
@@ -422,15 +436,20 @@ inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>
     for (size_t i = 0; i < n; ++i)
         if (fixed_k[i] >= 0) best[i] = fixed_k[i];
     bool best_held = is_held(best);
+    bool best_aligned = layout_qsa_aligned(best);
     double best_rate = is_valid(best) ? eval(best, best_held) : -1.0;
     auto consider = [&](const std::vector<int>& cand) {
         if (!is_valid(cand)) return;
         const bool h = is_held(cand);
+        const bool a = layout_qsa_aligned(cand);
         const double r = eval(cand, h);
-        if (r > best_rate + 1e-12 || (std::abs(r - best_rate) <= 1e-12 && h && !best_held)) {
+        const bool better_tie = std::abs(r - best_rate) <= 1e-12 &&
+                                ((prefer_align4 && a != best_aligned) ? a : (h && !best_held));
+        if (r > best_rate + 1e-12 || better_tie) {
             best = cand;
             best_rate = r;
             best_held = h;
+            best_aligned = a;
         }
     };
     int max_cap = 0;
@@ -476,6 +495,30 @@ inline std::vector<int> choose_df2_layout(const std::vector<std::vector<double>>
                     }
                     consider(d);
                 }
+            }
+        }
+    }
+    // 4. V3-08: Explicit 4-row-aligned templates for long contexts (>=32K) to protect sg.r0[i] % 4 == 0.
+    // Every prefix lane i < n - 1 takes 4 (d=3) or 8 (d=7) rows; the final lane may take any valid draft count.
+    if (prefer_align4 && n >= 2) {
+        const int last_lim = fixed_k[n - 1] >= 0 ? fixed_k[n - 1] : std::min(caps[n - 1], (int) reach[n - 1].size());
+        const int last_lo = fixed_k[n - 1] >= 0 ? fixed_k[n - 1] : 0;
+        for (int prefix_d : {3, 7}) {
+            std::vector<int> d(n, 0);
+            bool prefix_ok = true;
+            for (size_t i = 0; i + 1 < n; ++i) {
+                if (fixed_k[i] >= 0) {
+                    d[i] = fixed_k[i];
+                } else {
+                    const int lim = std::min(caps[i], (int) reach[i].size());
+                    if (prefix_d > lim) { prefix_ok = false; break; }
+                    d[i] = prefix_d;
+                }
+            }
+            if (!prefix_ok) continue;
+            for (int ld = last_lo; ld <= last_lim; ++ld) {
+                d[n - 1] = ld;
+                if (layout_qsa_aligned(d)) consider(d);
             }
         }
     }

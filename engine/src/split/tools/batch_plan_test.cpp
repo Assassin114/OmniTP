@@ -12,6 +12,8 @@
 
 #include "../src/batch_plan.hpp"
 #include "../src/df2_bridge.hpp"
+#define FNX_DF2_HEAD_SPLIT_CPU_ONLY 1
+#include "../src/df2_tp2_head.cuh"
 
 namespace {
 constexpr int ROWS = 16;   // MAXT
@@ -504,6 +506,191 @@ int main() {
             fnx::should_explore_chain(3, 2) || fnx::should_explore_chain(3, 14) ||
             !fnx::should_explore_chain(3, 15)) {
             std::printf("F-11 exploration backoff check failed\n");
+            ++fails;
+        }
+        ++cases;
+    }
+    // V3-08: Long-context (>=32K) 4-row-aligned layout convergence protecting sg.r0[i] % 4 == 0 QSA grouping.
+    {
+        if (!fnx::layout_qsa_aligned({3, 3, 3, 3}) || !fnx::layout_qsa_aligned({3, 3, 3, 1}) ||
+            !fnx::layout_qsa_aligned({7, 0}) || !fnx::layout_qsa_aligned({2}) ||
+            fnx::layout_qsa_aligned({2, 3, 3, 3}) || fnx::layout_qsa_aligned({3, 2, 3, 3})) {
+            std::printf("V3-08 layout_qsa_aligned predicate failed\n");
+            ++fails;
+        }
+        ++cases;
+
+        fnx::RowCost v2;
+        v2.round_ms = 10.8;
+        v2.row_lo = 1.5;
+        v2.row_hi = 1.8;
+        v2.df2_cost_v2 = true;
+        const std::vector<std::vector<double>> reach = {
+            {0.92, 0.85, 0.45},
+            {0.92, 0.85, 0.45},
+            {0.92, 0.85, 0.45},
+            {0.92, 0.85, 0.25},
+        };
+        const std::vector<int> caps = {3, 3, 3, 3};
+        const std::vector<int> fixed_k = {-1, -1, -1, -1};
+        const double base_ms = v2.round_ms + v2.rows_ms(4) + v2.df2_round_ms(4);
+        const auto aligned_pick = fnx::choose_df2_layout(reach, caps, fixed_k, ROWS, base_ms, v2, {}, 0.0, true, 4.0);
+        if (!fnx::layout_qsa_aligned(aligned_pick)) {
+            std::printf("V3-08 long-ctx prefer_align4 failed: [%d,%d,%d,%d]\n",
+                        aligned_pick[0], aligned_pick[1], aligned_pick[2], aligned_pick[3]);
+            ++fails;
+        }
+        ++cases;
+    }
+    // V3-08 & V3-09: Dual-GPU auto budget check and asymmetric TP2 head split (80%-100% bias onto Card 1).
+    {
+        const uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t MiB = 1024ull * 1024ull;
+        if (!fnx::df2::dual_gpu_auto_fits(6 * GiB, 640 * MiB, 340 * MiB, 2, 4 * GiB) ||
+            fnx::df2::dual_gpu_auto_fits(4 * GiB, 640 * MiB, 340 * MiB, 2, 4 * GiB)) {
+            std::printf("V3-08 dual_gpu_auto_fits threshold check failed\n");
+            ++fails;
+        }
+        ++cases;
+
+        const size_t full_vocab = 248320;
+        const size_t q8_row = fnx::df2::head_row_bytes_for(fnx::df2::kTiledQ8, 2560);
+        const size_t q4_row = fnx::df2::head_row_bytes_for(fnx::df2::kTiledQ4, 2560);
+        if (q8_row != 2720 || q4_row != 1440 ||
+            fnx::df2::head_stride_tiled(fnx::df2::kTiledQ4, 100) != 112 ||
+            fnx::df2::head_stride_tiled(fnx::df2::kTiledQ4, full_vocab) != full_vocab) {
+            std::printf("V3-09 head row bytes / stride check failed: q8=%zu q4=%zu\n", q8_row, q4_row);
+            ++fails;
+        }
+        ++cases;
+
+        // Symmetric default (no bias env)
+        const auto sym = fnx::df2::plan_tp2_head_split(full_vocab, 4 * GiB, 4 * GiB, q8_row, 28, nullptr, true);
+        if (sym.local_rows != full_vocab / 2 || sym.remote_first != sym.local_rows || sym.remote_count != full_vocab - sym.local_rows) {
+            std::printf("V3-09 symmetric TP2 head split failed: local=%zu remote=%zu\n", sym.local_rows, sym.remote_count);
+            ++fails;
+        }
+        // Explicit 80% bias onto Card 1 saves ~200+ MiB on Card 0 vs 50/50
+        const auto b80 = fnx::df2::plan_tp2_head_split(full_vocab, 2 * GiB, 6 * GiB, q8_row, 28, "0.8", true);
+        const double saved80_mib = double(sym.local_rows - b80.local_rows) * double(q8_row) / double(MiB);
+        if (b80.local_rows % 16 != 0 || b80.remote_count + b80.local_rows != full_vocab || saved80_mib < 190.0) {
+            std::printf("V3-09 80%% TP2 head bias failed: local=%zu saved=%.1f MiB\n", b80.local_rows, saved80_mib);
+            ++fails;
+        }
+        // Explicit 100% remote (local_rows == 0)
+        const auto b100 = fnx::df2::plan_tp2_head_split(full_vocab, 2 * GiB, 6 * GiB, q8_row, 28, "1.0", true);
+        const double saved100_mib = double(sym.local_rows - b100.local_rows) * double(q8_row) / double(MiB);
+        if (b100.local_rows != 0 || b100.remote_first != 0 || b100.remote_count != full_vocab || saved100_mib < 300.0) {
+            std::printf("V3-09 100%% TP2 head bias failed: local=%zu saved=%.1f MiB\n", b100.local_rows, saved100_mib);
+            ++fails;
+        }
+        // Auto mode: ample Card 1 headroom -> >=80% onto Card 1; tight Card 1 -> clamps safely
+        const auto auto_hi = fnx::df2::plan_tp2_head_split(full_vocab, 1500 * MiB, 5500 * MiB, q8_row, 28, "auto", true);
+        const auto auto_tight = fnx::df2::plan_tp2_head_split(full_vocab, 4000 * MiB, 1400 * MiB, q8_row, 28, "auto", true);
+        if (auto_hi.remote_count * 10 < full_vocab * 8 || auto_hi.local_rows + auto_hi.remote_count != full_vocab ||
+            auto_tight.remote_count >= auto_hi.remote_count || auto_tight.local_rows + auto_tight.remote_count != full_vocab) {
+            std::printf("V3-09 auto TP2 head bias failed: hi_remote=%zu tight_remote=%zu\n",
+                        auto_hi.remote_count, auto_tight.remote_count);
+            ++fails;
+        }
+        ++cases;
+    }
+    // V3-10 (F-07 / F-08): SM75 TC GEMM gating (batched ncols>=16 or Q8_0) and Q4 rows<=1024 R=2 guard.
+    {
+        if (fnx::df2::sm75_tc_gemm_allowed(true, 8, false) || fnx::df2::sm75_tc_gemm_allowed(true, 16, false) ||
+            !fnx::df2::sm75_tc_gemm_allowed(false, 8, false) ||
+            fnx::df2::sm75_tc_gemm_allowed(true, 8, true) || fnx::df2::sm75_tc_gemm_allowed(true, 12, true) ||
+            !fnx::df2::sm75_tc_gemm_allowed(true, 16, true) || !fnx::df2::sm75_tc_gemm_allowed(true, 32, true) ||
+            !fnx::df2::sm75_tc_gemm_allowed(false, 8, true) || fnx::df2::sm75_tc_gemm_allowed(false, 4, true)) {
+            std::printf("F-07 sm75_tc_gemm_allowed gate check failed\n");
+            ++fails;
+        }
+        if (fnx::df2::sm75_q4_variant_for_rows(256, true) != 17 || fnx::df2::sm75_q4_variant_for_rows(1024, true) != 17 ||
+            fnx::df2::sm75_q4_variant_for_rows(2048, true) != 17 || fnx::df2::sm75_q4_variant_for_rows(8192, true) != 11 ||
+            fnx::df2::sm75_q4_variant_for_rows(8192, false) != 17) {
+            std::printf("F-07 sm75_q4_variant_for_rows R=2 guard failed\n");
+            ++fails;
+        }
+        ++cases;
+    }
+    // V3-09: Q4_0 head block quantization & planar Q8 dot math + single-pass greedy Top-1 + sum_exp reference.
+    {
+        constexpr int K = 256;
+        constexpr int NB = K / 32;
+        std::vector<uint8_t> q8_w(NB * 34);
+        std::vector<uint8_t> q4_w(NB * 18);
+        std::vector<int8_t> x_q(K);
+        std::vector<float> x_s(NB), w_f(K), x_f(K);
+        std::normal_distribution<float> norm(0.0f, 1.0f);
+        for (int b = 0; b < NB; ++b) {
+            float amax_w = 0.0f, amax_x = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                w_f[b * 32 + i] = norm(rng);
+                x_f[b * 32 + i] = norm(rng);
+                amax_w = std::max(amax_w, std::fabs(w_f[b * 32 + i]));
+                amax_x = std::max(amax_x, std::fabs(x_f[b * 32 + i]));
+            }
+            const float dw = amax_w / 127.0f;
+            const uint16_t dw16 = fnx::df2::float_to_fp16_bits_ref(dw);
+            const float dw_rt = fnx::df2::fp16_bits_to_float_ref(dw16);
+            q8_w[b * 34] = uint8_t(dw16 & 0xFFu);
+            q8_w[b * 34 + 1] = uint8_t((dw16 >> 8) & 0xFFu);
+            for (int i = 0; i < 32; ++i) {
+                const int q = std::clamp(int(std::lrintf(w_f[b * 32 + i] / dw_rt)), -127, 127);
+                q8_w[b * 34 + 2 + i] = uint8_t(int8_t(q));
+            }
+            fnx::df2::q8_0_to_q4_0_block_ref(q8_w.data() + b * 34, q4_w.data() + b * 18);
+            const float dx = amax_x / 127.0f;
+            x_s[b] = dx;
+            for (int i = 0; i < 32; ++i) x_q[b * 32 + i] = int8_t(std::clamp(int(std::lrintf(x_f[b * 32 + i] / dx)), -127, 127));
+        }
+        double ref_dot = 0.0, norm_w = 0.0, norm_x = 0.0;
+        for (int i = 0; i < K; ++i) {
+            ref_dot += double(w_f[i]) * double(x_f[i]);
+            norm_w += double(w_f[i]) * double(w_f[i]);
+            norm_x += double(x_f[i]) * double(x_f[i]);
+        }
+        const float q4_dot = fnx::df2::q4_0_dot_planar_q8_ref(q4_w.data(), x_q.data(), x_s.data(), K);
+        const double scale = std::sqrt(norm_w * norm_x);
+        if (!std::isfinite(q4_dot) || std::fabs(double(q4_dot) - ref_dot) > 0.18 * scale) {
+            std::printf("V3-09 Q4_0 head dot math failed: q4=%.4f ref=%.4f scale=%.4f\n", q4_dot, ref_dot, scale);
+            ++fails;
+        }
+        ++cases;
+
+        // Single-pass Top-1 + sum_exp exactness (including large shift, tie-breaking, and TP2 merge + remote_only).
+        const std::vector<float> logits = {101.2f, 104.5f, 103.0f, 104.5f, 99.1f, 102.7f};
+        const std::vector<int32_t> vocab = {10, 20, 30, 40, 50, 60};
+        const auto full_t1 = fnx::df2::top1_sum_exp_ref(logits.data(), int(logits.size()), vocab.data());
+        const auto left_t1 = fnx::df2::top1_sum_exp_ref(logits.data(), 3, vocab.data());
+        const auto right_t1 = fnx::df2::top1_sum_exp_ref(logits.data() + 3, 3, vocab.data() + 3);
+        const auto merged = fnx::df2::merge_top1_ref(left_t1, right_t1, false);
+        const auto rem_only = fnx::df2::merge_top1_ref(fnx::df2::Top1Summary{}, full_t1, true);
+        double exact_sum = 0.0;
+        for (float v : logits) exact_sum += std::exp(double(v) - 104.5);
+        const double exact_prob = 1.0 / exact_sum;
+        if (full_t1.tok != 20 || merged.tok != 20 || rem_only.tok != 20 ||
+            std::fabs(double(full_t1.prob()) - exact_prob) > 1e-5 ||
+            std::fabs(double(merged.prob()) - exact_prob) > 1e-5 ||
+            std::fabs(double(rem_only.prob()) - exact_prob) > 1e-5) {
+            std::printf("V3-09 Top-1 sum_exp merge failed: tok=%d/%d/%d prob=%.6f/%.6f exact=%.6f\n",
+                        full_t1.tok, merged.tok, rem_only.tok, full_t1.prob(), merged.prob(), exact_prob);
+            ++fails;
+        }
+        ++cases;
+
+        // Cold-expert dynamic spec_k via init_cold + choose_df2_marginal prunes negative-yield steps on spilled models.
+        fnx::RowCost res_mc, cold_mc;
+        res_mc.round_ms = cold_mc.round_ms = 8.7;
+        res_mc.row_lo = res_mc.row_hi = cold_mc.row_lo = cold_mc.row_hi = 1.3;
+        res_mc.df2_ms = cold_mc.df2_ms = 2.5;
+        cold_mc.init_cold(0.44, 1.38, 48, 8, 12.0);
+        const float mid_p[7] = {0.85f, 0.78f, 0.65f, 0.55f, 0.45f, 0.35f, 0.25f};
+        double p1[7] = {1, 1, 1, 1, 1, 1, 1}, o1[7] = {1, 1, 1, 1, 1, 1, 1};
+        const int k_res = fnx::choose_df2_marginal(mid_p, 7, p1, o1, res_mc, 11.2, 1.3);
+        const int k_cold = fnx::choose_df2_marginal(mid_p, 7, p1, o1, cold_mc, 11.2, 1.3);
+        if (k_res < 3 || k_cold >= k_res) {
+            std::printf("V3-09 cold-expert dynamic spec_k failed: k_res=%d k_cold=%d\n", k_res, k_cold);
             ++fails;
         }
         ++cases;

@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace fnx {
@@ -18,22 +20,48 @@ public:
     static constexpr size_t lookbehind = 64;
     static constexpr int max_drafts = 15;
     static constexpr int image_token = 1 << 30;
+    static constexpr size_t default_auto_min_ctx = 8192;
+    static constexpr size_t three_ways = 16;
+    static constexpr size_t six_ways = 12;
 
     struct Policy {
-        size_t min_match = 4;
+        size_t min_match = 3;
         int max_len = max_drafts;
     };
 
     RollingSuffix() : ring_(capacity), three_(buckets), six_(buckets) { refresh_env(); }
 
-    static bool enabled(int lk) { return lk > 0 && env_int("FNX_ROLLING_SUFFIX", 0) != 0; }
+    // FNX_ROLLING_SUFFIX:
+    //   0 / off  -> disabled (always use linear lookup_drafts_capped)
+    //   auto     -> default: use linear lookup_drafts_capped for ctx <= 8192 and RollingSuffix for ctx > 8192
+    //   1 / on   -> enabled for all ctx > FNX_ROLLING_SUFFIX_MIN_CTX (default 0 when explicitly forced =1)
+    static int mode() {
+        const char* v = std::getenv("FNX_ROLLING_SUFFIX");
+        if (!v || !*v) return 2;  // auto (ctx > 8192)
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
+        if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) return 2;
+        return env_int("FNX_ROLLING_SUFFIX", 1) != 0 ? 1 : 0;
+    }
+    static bool enabled(int lk) { return lk > 0 && mode() != 0; }
+    static size_t min_ctx_len() {
+        const int m = mode();
+        const long long def = (m == 1) ? 0 : static_cast<long long>(default_auto_min_ctx);
+        return static_cast<size_t>(std::max<long long>(0, env_int("FNX_ROLLING_SUFFIX_MIN_CTX", def)));
+    }
+    static bool should_use(size_t ctx_len) {
+        const int m = mode();
+        if (m == 0) return false;
+        return ctx_len > min_ctx_len();
+    }
+    // V3-10 (F-13): Default min_match restored to 3 (matching lookup_drafts) so short 3-gram matches are not lost.
     static size_t default_min_match() {
-        return static_cast<size_t>(std::clamp<long long>(env_int("FNX_SUFFIX_MIN_MATCH", 4), 3, static_cast<long long>(lookbehind)));
+        return static_cast<size_t>(std::clamp<long long>(env_int("FNX_SUFFIX_MIN_MATCH", 3), 3, static_cast<long long>(lookbehind)));
     }
     static bool cold_cap_enabled() { return env_int("FNX_SUFFIX_COLD_CAP", 1) != 0; }
+    static bool cursor_hint_enabled() { return env_int("FNX_SUFFIX_CURSOR_HINT", 1) != 0; }
 
-    // F-13: Residency-aware wide-window suffix policy.
-    // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 4)
+    // F-13 / V3-10: Residency-aware wide-window suffix policy (shared by RollingSuffix and lookup_drafts_capped).
+    // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 3)
     // - 0.55 <= residency < 0.85: cap drafts at min(lk, 6)
     // - residency < 0.55: require match >= max(base_min_match, 6) and cap drafts at min(lk, 4)
     static Policy policy_for(int lk, double residency = 1.0, size_t base_min_match = default_min_match(),
@@ -54,6 +82,7 @@ public:
     void refresh_env() {
         min_match_ = default_min_match();
         cold_cap_ = cold_cap_enabled();
+        cursor_hint_ = cursor_hint_enabled();
     }
 
     void append_token(int tok) {
@@ -90,6 +119,32 @@ public:
         const uint64_t oldest = total_written_ > capacity ? total_written_ - capacity : 0;
         size_t best = 0;
         uint64_t newest = 0;
+        auto probe_pos = [&](uint64_t pos, size_t min_req) {
+            if (pos < oldest + min_req || pos >= total_written_) return;
+            const int cont = get(pos);
+            if (cont < 0 || (d1 >= 0 && cont != d1)) return;
+            const size_t limit = static_cast<size_t>(std::min<uint64_t>(cap, pos - oldest));
+            size_t len = 0;
+            while (len < limit) {
+                const int tok = get(pos - len - 1);
+                if (tok < 0 || tok != ctx[ctx.size() - len - 1]) break;
+                ++len;
+            }
+            if (len >= min_req && (len > best || (len == best && pos > newest))) {
+                best = len;
+                newest = pos;
+            }
+        };
+        // V3-10 (F-13): O(1) advancing cursor hint rescues contiguous verbatim copy runs even if a hot hash bucket evicted the 3-gram.
+        if (cursor_hint_) {
+            for (const CursorHint& h : hints_) {
+                if (h.match_pos == 0 || ctx.size() <= h.ctx_len) continue;
+                const size_t delta = ctx.size() - h.ctx_len;
+                if (delta <= static_cast<size_t>(max_drafts + 1)) {
+                    probe_pos(h.match_pos + delta, pol.min_match);
+                }
+            }
+        }
         auto search = [&](const auto& table, size_t k) {
             if (cap < k) return;
             uint32_t h = 0;
@@ -123,6 +178,9 @@ public:
             out[n] = get(newest + n);
             ++n;
         }
+        if (n > 0 && cursor_hint_) {
+            hints_[hint_next_++ & 3] = CursorHint{newest, ctx.size()};
+        }
         return n;
     }
     void query(const std::vector<int>& ctx, int lk, int d1, std::vector<int>& result, double residency = 1.0) const {
@@ -137,15 +195,22 @@ public:
     }
 
 private:
+    struct CursorHint {
+        uint64_t match_pos = 0;
+        size_t ctx_len = 0;
+    };
     static constexpr size_t buckets = 65536;
     std::vector<int32_t> ring_;
     template<size_t ways> using Table = std::vector<std::array<uint64_t, ways>>;
-    Table<8> three_;
-    Table<6> six_;
+    Table<three_ways> three_;
+    Table<six_ways> six_;
     uint64_t total_written_ = 0;
     int valid_ = 0, lane_ = -1;
-    size_t min_match_ = 4;
+    size_t min_match_ = 3;
     bool cold_cap_ = true;
+    bool cursor_hint_ = true;
+    mutable std::array<CursorHint, 4> hints_{};
+    mutable size_t hint_next_ = 0;
 
     int get(uint64_t pos) const { return ring_[pos & (capacity - 1)]; }
     static uint32_t mix(uint32_t h, uint32_t tok) { return (h * 16777619u) ^ (tok ^ (tok >> 16)); }
@@ -158,5 +223,37 @@ private:
         bucket.front() = total_written_;
     }
 };
+
+// V3-10 (F-13): Direct cold_cap injection into linear lookup_drafts.
+// Preserves exact 3-gram linear scan semantics at high residency (>=0.85 or cold_cap=false),
+// caps drafts to <=6 at mid residency [0.55, 0.85), and enforces min_match >= 6, max_len <= 4 at low residency (<0.55).
+inline std::vector<int> lookup_drafts_capped(const std::vector<int>& ctx,
+                                             int lk,
+                                             int d1,
+                                             double residency = 1.0,
+                                             bool cold_cap = RollingSuffix::cold_cap_enabled(),
+                                             int image_tok = RollingSuffix::image_token) {
+    std::vector<int> r;
+    const RollingSuffix::Policy pol = RollingSuffix::policy_for(lk, residency, 3, cold_cap);
+    if (pol.max_len <= 0 || ctx.size() <= pol.min_match) return r;
+    const size_t min_m = pol.min_match;
+    const size_t n0 = ctx.size() - min_m;
+    for (size_t s = n0; s-- > 0;) {
+        if (std::equal(ctx.begin() + s, ctx.begin() + s + min_m, ctx.begin() + n0)) {
+            if (s + min_m < ctx.size() && (d1 < 0 || ctx[s + min_m] == d1)) {
+                int m = static_cast<int>(min_m);
+                while (m < pol.max_len && static_cast<size_t>(m - static_cast<int>(min_m)) < s &&
+                       ctx[s - 1 - (m - static_cast<int>(min_m))] == ctx[n0 - 1 - (m - static_cast<int>(min_m))]) {
+                    ++m;
+                }
+                const int k = std::min(pol.max_len, std::max(3, m));
+                r.assign(ctx.begin() + s + min_m, ctx.begin() + std::min(ctx.size(), s + min_m + k));
+            }
+            break;
+        }
+    }
+    r.erase(std::find_if(r.begin(), r.end(), [image_tok](int t) { return t >= image_tok; }), r.end());
+    return r;
+}
 
 }  // namespace fnx

@@ -69,11 +69,14 @@ int main() {
     check_reference(3);
     check_reference(4);
     toggle("");
-    check(!RollingSuffix::enabled(15), "default toggle");
+    check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0), "default auto toggle enables suffix index");
+    check(!RollingSuffix::should_use(1024) && !RollingSuffix::should_use(8192) && RollingSuffix::should_use(8193),
+          "default auto toggle activates only for ctx > 8192");
     toggle("1");
-    check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0), "enabled toggle");
+    check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0) && RollingSuffix::should_use(16), "enabled toggle");
     toggle("0");
-    check(!RollingSuffix::enabled(15), "disabled toggle");
+    check(!RollingSuffix::enabled(15) && !RollingSuffix::should_use(16384), "disabled toggle");
+    toggle("");
 
     // Legacy 3-gram coverage with explicit FNX_SUFFIX_MIN_MATCH=3
     set_env("FNX_SUFFIX_MIN_MATCH", "3");
@@ -95,8 +98,10 @@ int main() {
     check(r.query({9,9,10}, 15, -1).empty(), "request boundary");
     add(r, {8,8,8});
     check(r.query({8,8,8}, 15, -1) == Tokens({81}), "persistent");
-    // Two keys deliberately fold to the same hash. Repeated insertions
-    // evict the 3-gram entry, leaving the earlier exact 6-gram discoverable.
+    // Two keys deliberately fold to the same hash. Expanded 16-way bucket absorbs 10 collisions,
+    // while 20 insertions evict the 3-gram entry, leaving the earlier exact 6-gram discoverable.
+    for (int i = 0; i < 10; ++i) add(r, {4,5,6 ^ 65537,92});
+    check(r.query({4,5,6}, 15, -1) == Tokens({42}), "16-way bucket survives 10 collisions");
     for (int i = 0; i < 10; ++i) add(r, {4,5,6 ^ 65537,92});
     check(r.query({4,5,6}, 15, -1).empty(), "collision");
     check(r.query({1,2,3,4,5,6}, 15, -1) == Tokens({7,8,9}), "six ways");
@@ -119,16 +124,50 @@ int main() {
     r.record(0, a, a.size(), &next, 1);
     check(r.query(a, 15, -1) == Tokens({24}) && r.query(b, 15, -1).empty(), "interleaved lanes");
 
-    // F-13: Default min_match=4 and residency-aware cold-expert window capping (FNX_SUFFIX_COLD_CAP)
+    // V3-10 (F-13): Default min_match=3 restored, cursor hint rescues evicted verbatim runs,
+    // and direct cold_cap injection into lookup_drafts_capped.
     set_env("FNX_SUFFIX_MIN_MATCH", "");
     set_env("FNX_SUFFIX_COLD_CAP", "");
-    check(RollingSuffix::default_min_match() == 4, "default min_match is 4");
+    set_env("FNX_SUFFIX_CURSOR_HINT", "");
+    check(RollingSuffix::default_min_match() == 3, "default min_match is 3");
     check(RollingSuffix::cold_cap_enabled(), "default cold_cap is enabled");
+    check(RollingSuffix::cursor_hint_enabled(), "default cursor_hint is enabled");
     RollingSuffix rf;
     add(rf, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35});
-    // 3-gram match is rejected under default min_match=4, while 4-gram match succeeds.
-    check(rf.query({10, 11, 12}, 15, -1, 1.0).empty(), "min_match=4 rejects 3-gram");
-    check(rf.query({10, 11, 12, 13}, 15, -1, 1.0) == Tokens({14, 15, 16, 17}), "min_match=4 accepts 4-gram");
+    // 3-gram match is accepted under default min_match=3 at high residency; explicit FNX_SUFFIX_MIN_MATCH=4 still rejects it.
+    check(rf.query({10, 11, 12}, 15, -1, 1.0) == Tokens({13, 14, 15}), "default min_match=3 accepts 3-gram");
+    check(rf.query({10, 11, 12, 13}, 15, -1, 1.0) == Tokens({14, 15, 16, 17}), "min_match=3 accepts 4-gram");
+    set_env("FNX_SUFFIX_MIN_MATCH", "4");
+    rf.refresh_env();
+    check(rf.query({10, 11, 12}, 15, -1, 1.0).empty(), "explicit min_match=4 rejects 3-gram");
+    set_env("FNX_SUFFIX_MIN_MATCH", "");
+    rf.refresh_env();
+    // Cursor hint test: after matching {200,201,202}, flood hash bucket for {201,202,203} with 24 collisions;
+    // advancing context by 1 token still finds {204,205,206} via cursor hint.
+    {
+        RollingSuffix ch;
+        add(ch, {200, 201, 202, 203, 204, 205, 206, 207});
+        check(ch.query({200, 201, 202}, 15, -1, 1.0) == Tokens({203, 204, 205}), "cursor hint seed query");
+        for (int i = 0; i < 24; ++i) add(ch, {201, 202, 203 ^ 65537, 999});
+        check(ch.query({200, 201, 202, 203}, 15, -1, 1.0) == Tokens({204, 205, 206, 207}),
+              "cursor hint rescues advancing verbatim copy after bucket eviction");
+    }
+    // Direct cold_cap injection in lookup_drafts_capped (linear scan for ctx <= 8192).
+    {
+        Tokens linear_ctx = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+        // Append 3-gram repeat [10,11,12]
+        Tokens c3 = linear_ctx;
+        c3.insert(c3.end(), {10, 11, 12});
+        check(fnx::lookup_drafts_capped(c3, 15, -1, 1.0, true) == Tokens({13, 14, 15}), "linear capped accepts 3-gram at high res");
+        check(fnx::lookup_drafts_capped(c3, 15, -1, 0.42, true).empty(), "linear capped rejects 3-gram at low res");
+        // Append 10-gram repeat [10..19]
+        Tokens c10 = linear_ctx;
+        c10.insert(c10.end(), {10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
+        check(fnx::lookup_drafts_capped(c10, 15, 20, 1.0, true).size() == 10, "linear capped allows wide match at high res");
+        check(fnx::lookup_drafts_capped(c10, 15, 20, 0.75, true).size() == 6, "linear capped caps at 6 at mid res");
+        check(fnx::lookup_drafts_capped(c10, 15, 20, 0.42, true) == Tokens({20, 21, 22, 23}), "linear capped caps >=6 match at 4 at low res");
+        check(fnx::lookup_drafts_capped(c10, 15, 20, 0.42, false).size() == 10, "linear cold_cap=false restores full width");
+    }
     // Full 15-token wide window at high residency (>= 0.85) with d1 consensus gate.
     Tokens long_ctx{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
     check(rf.query(long_ctx, 15, 26, 1.0).size() == 10, "high residency allows wide window up to available/15");

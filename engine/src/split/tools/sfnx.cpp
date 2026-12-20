@@ -219,8 +219,16 @@ Args parse_args(int argc, char** argv) {
         // O-12.4: Keep FNX_DRAFT_ADAPT unlocked even when --spec K is given so Session::generate's
         // marginal expected throughput cutoff (FNX_DRAFT_MARGINAL=1) stays active; explicit --draft-conf
         // or FNX_DRAFT_ADAPT=0 still overrides it cleanly.
-        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && (!a.draft_conf.empty() || std::getenv("FNX_DF2_CONF") ||
-            !fnx::env_int("FNX_DRAFT_MARGINAL", 0))) set_env_var("FNX_DRAFT_ADAPT", "0");
+        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && !fnx::env_int("FNX_DF2_COLD_ADAPT", 1) &&
+            (!a.draft_conf.empty() || std::getenv("FNX_DF2_CONF") || !fnx::env_int("FNX_DRAFT_MARGINAL", 0)))
+            set_env_var("FNX_DRAFT_ADAPT", "0");
+        if (!std::getenv("FNX_DF2_EMA_PURE")) set_env_var("FNX_DF2_EMA_PURE", "1");
+        if (a.batch >= 2 && fnx::env_int("FNX_DF2_MULTI_GRAPH_CACHE", 0) != 0) {
+            if (!std::getenv("FNX_PRECAP")) set_env_var("FNX_PRECAP", "1");
+            if (!std::getenv("FNX_PRECAP_GRAPHS"))
+                set_env_var("FNX_PRECAP_GRAPHS", std::to_string(std::max<long long>(1, fnx::env_int("FNX_DF2_PRECAP_GRAPHS", 128))));
+            if (!std::getenv("FNX_CAPTURE_AFTER")) set_env_var("FNX_CAPTURE_AFTER", "2");
+        }
         if (!a.draft_conf.empty()) {
             set_env_var("FNX_DF2_CONF", a.draft_conf);
         }
@@ -531,9 +539,11 @@ struct Server {
     std::vector<CoReq> co_pending_;
     std::unique_ptr<fnx::BatchDecoder> dec;
     const int draft_max_slots_ = env_int_range("FNX_BATCH_DRAFT_MAX_SLOTS", 4, 0, MAX_SLOTS);
-    const bool residency_draft_gate_ = fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 0) != 0;
+    const bool residency_draft_gate_ = fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 1) != 0;
     const double draft_min_residency_ = std::clamp(fnx::env_num("FNX_DRAFT_MIN_RESIDENCY", 0.55), 0.0, 1.0);
+    const double draft_mid_residency_ = std::clamp(fnx::env_num("FNX_DRAFT_MID_RESIDENCY", 0.82), draft_min_residency_, 1.0);
     const int low_res_draft_slots_ = env_int_range("FNX_LOW_RES_DRAFT_SLOTS", 1, 0, MAX_SLOTS);
+    const int mid_res_cutoff_slots_ = env_int_range("FNX_MID_RES_CUTOFF_SLOTS", 6, 1, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
     const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
     // Keep resident, non-arena and unmeasured builds on their existing policy.
@@ -550,8 +560,11 @@ struct Server {
     // F-11: Dynamic concurrent draft gate aware of live expert residency.
     int eff_draft_max_slots() const {
         if (!residency_draft_gate_) return draft_max_slots_;
+        int active = 0;
+        for (const Slot& s : slots) if (s.decoding) ++active;
         return sfnx::residency_draft_max_slots(draft_max_slots_, e.expert_residency_ratio(), residency_draft_gate_,
-                                               draft_min_residency_, low_res_draft_slots_);
+                                               draft_min_residency_, low_res_draft_slots_, active,
+                                               draft_mid_residency_, mid_res_cutoff_slots_);
     }
 
     // F-10: Pass the adapted pass-row ceiling directly to Engine::set_pass_rows() so spilled models
@@ -1250,6 +1263,32 @@ struct Server {
             tap.lane = sl.lane;
             tap.pos0 = last_prompt_pos;
             e.df2_defer(tap);
+            // V3-08: Asynchronously prewarm df2_catch_up for the admitted lane and any BCO-preread lanes.
+            static const bool df2_admit_warm = fnx::env_int("FNX_DF2_ADMIT_WARM", 1) != 0;
+            if (df2_admit_warm) {
+                std::vector<fnx::Engine::Df2Req> warm;
+                fnx::Engine::Df2Req w{};
+                w.lane = sl.lane;
+                w.row0 = 0;
+                w.used = 1;
+                w.pos0 = last_prompt_pos + 1;
+                w.anchor = -2;
+                warm.push_back(w);
+                for (size_t j = 0; j < slots.size(); ++j) {
+                    if ((int) j == i || slots[j].decoding || slots[j].lane < 0) continue;
+                    const fnx::Engine::Df2Info info = e.df2_info(slots[j].lane);
+                    if (info.hi > info.ring_hi && info.hi > 0) {
+                        fnx::Engine::Df2Req bw{};
+                        bw.lane = slots[j].lane;
+                        bw.row0 = 0;
+                        bw.used = 1;
+                        bw.pos0 = (int) info.hi;
+                        bw.anchor = -2;
+                        warm.push_back(bw);
+                    }
+                }
+                e.df2_draft(warm);
+            }
         }
         if (mtp_draft && sl.mtp_synced) {
             // The target step at the last prompt position did not write its MTP cells.

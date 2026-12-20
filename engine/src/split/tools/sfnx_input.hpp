@@ -49,18 +49,20 @@ inline int adaptive_conc_pass_rows(int prompt_len, bool spilled, int pf_rows, in
 
 // Only the measured four-slot, lookup-free MTP configuration may opt out of loading by default.
 constexpr bool auto_skip_mtp(bool mixed_q4, int batch, int spec, int lookup, bool explicit_vocab) {
-    return mixed_q4 && batch == 4 && spec == 4 && lookup == 0 && !explicit_vocab;
+    (void) lookup;
+    return mixed_q4 && batch >= 4 && spec > 0 && !explicit_vocab;
 }
 
-// F-11: Residency-aware concurrent draft slot limit (FNX_RESIDENCY_DRAFT_GATE, default 0).
-// - residency >= 0.85: preserves base_max (Qwen4 / Q2_0 unchanged)
-// - min_residency <= residency < 0.85: caps at min(base_max, 4) (disables >4-lane light drafting)
-// - residency < min_residency (default 0.55): tightens to min(base_max, low_res_slots) (default 1)
+// F-11 / V3-10: Tiered residency-aware concurrent draft slot limit (FNX_RESIDENCY_DRAFT_GATE).
+// - residency < min_residency (0.55): tightens to min(base_max, low_res_slots) (default 1)
+// - min_residency <= residency < mid_residency (0.82): drops to 0 when active_slots >= mid_cutoff_slots (6), else min(base_max, 4)
+// - residency >= mid_residency (0.82): preserves base_max (Qwen4 / Q2_0 unchanged)
 inline int residency_draft_max_slots(int base_max, double residency, bool gate_on,
-                                     double min_residency = 0.55, int low_res_slots = 1) {
+                                     double min_residency = 0.55, int low_res_slots = 1,
+                                     int active_slots = 0, double mid_residency = 0.82, int mid_cutoff_slots = 6) {
     if (!gate_on || base_max <= 0) return base_max;
     if (residency < min_residency) return std::min(base_max, std::max(0, low_res_slots));
-    if (residency < 0.85) return std::min(base_max, 4);
+    if (residency < mid_residency) return active_slots >= mid_cutoff_slots ? 0 : std::min(base_max, 4);
     return base_max;
 }
 

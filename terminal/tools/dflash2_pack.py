@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector] [--q4_0-head HEAD_SAFETENSORS]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
     python tools/dflash2_pack.py --build-vocab-64k draft_vocab_qwen_64k.bin [--source terminal/data/draft_vocab.bin]
+    python tools/dflash2_pack.py --build-vocab-bilingual draft_vocab_qwen_bilingual.bin [--size 116000] [--source terminal/data/draft_vocab.bin]
+    python tools/dflash2_pack.py --pack-q4-head head.safetensors out_head.q4_0.bin [--tensor lm_head.weight] [--vocab draft_vocab.bin]
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
 the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines: "cfg <key> <value>", "t <name> <dtype> <rows>
@@ -106,7 +108,7 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, q4_head_path=None, q4_head_tensor="lm_head.weight"):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -153,6 +155,11 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
             continue
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
+    if q4_head_path:
+        hf = SafeTensors(q4_head_path)
+        hw = load_tensor(hf, q4_head_tensor)
+        assert hw.ndim == 2
+        add("lm_head.weight", "q4_0", hw.shape, quant_q4_0(hw))
 
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
@@ -289,6 +296,103 @@ def build_vocab_64k(source, output):
     output.write_bytes(np.flatnonzero(chosen).astype("<i4").tobytes())
 
 
+def build_vocab_bilingual(source, output, target_size=116000, vocab_size=248320):
+    """Build a 96K..128K English + Code + CJK bilingual union draft vocabulary (superset of the 64K subset).
+
+    Never modifies `source` or any existing repository `data/` binary; writes sorted unique little-endian int32 IDs to `output`."""
+    source, output = Path(source), Path(output)
+    if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
+        raise ValueError("refusing to overwrite the source vocabulary")
+    if target_size < 96000 or target_size > 128000 or target_size > vocab_size:
+        raise ValueError("target_size must be in 96000..128000 and <= vocab_size")
+    if source.stat().st_size != 106299 * 4:
+        raise ValueError("expected 106299 little-endian int32 token IDs")
+    ids = np.fromfile(source, dtype="<i4")
+    if ids.min() < 0 or ids.max() >= vocab_size or np.unique(ids).size != 106299:
+        raise ValueError("invalid or duplicate Qwen token IDs")
+
+    english, cjk = ids[:40525], ids[40525:]
+    keep_core = ((95726 <= cjk) & (cjk <= 107667)) | ((107670 <= cjk) & (cjk <= 110047))
+    if not np.all(cjk[1:] > cjk[:-1]) or keep_core.sum() != 13999:
+        raise ValueError("expected the Qwen English + CJK draft vocabulary")
+
+    # 1. Start from the exact 64K bilingual subset so 96K..128K is a strict superset of 64K.
+    chosen = np.zeros(vocab_size, dtype=bool)
+    chosen[english] = True
+    chosen[cjk[keep_core]] = True
+    chosen[np.flatnonzero(~chosen)[:64000 - int(chosen.sum())]] = True
+
+    # 2. Union remaining CJK / multilingual IDs from the 106299 reference table in ascending ID order.
+    extra_cjk = cjk[~chosen[cjk]]
+    need = target_size - int(chosen.sum())
+    if need > 0 and extra_cjk.size > 0:
+        chosen[extra_cjk[:need]] = True
+
+    # 3. For sizes > union(64K, 106299), top up by lowest BPE merge rank (ascending token ID).
+    need = target_size - int(chosen.sum())
+    if need > 0:
+        chosen[np.flatnonzero(~chosen)[:need]] = True
+
+    out_ids = np.flatnonzero(chosen).astype("<i4")
+    if out_ids.size != target_size:
+        raise ValueError("internal error: generated %d IDs instead of %d" % (out_ids.size, target_size))
+    output.write_bytes(out_ids.tobytes())
+    return int(out_ids.size)
+
+
+def pack_q4_head_file(st_path, out_path, tensor_name="lm_head.weight", vocab_path=None, say=print, rows_per_step=16384):
+    """Quantize a full or subset LM head tensor from safetensors into ggml Q4_0 blocks (18 bytes / 32 values), streaming in chunks."""
+    f = SafeTensors(st_path)
+    dtype, shape, data = f.raw(tensor_name)
+    if len(shape) != 2:
+        raise ValueError("%s: expected 2D matrix, got shape %r" % (tensor_name, shape))
+    rows, cols = int(shape[0]), int(shape[1])
+    if cols % 32 != 0:
+        raise ValueError("%s: cols=%d must be divisible by 32" % (tensor_name, cols))
+    row_idx = None
+    if vocab_path is not None:
+        row_idx = np.fromfile(vocab_path, dtype="<i4")
+        if row_idx.size == 0 or row_idx.min() < 0 or row_idx.max() >= rows:
+            raise ValueError("vocab IDs out of range for %d head rows" % rows)
+    elem_bytes = 2 if dtype in ("BF16", "F16") else (4 if dtype == "F32" else 0)
+    if elem_bytes == 0:
+        raise ValueError("%s: unsupported dtype %s" % (tensor_name, dtype))
+
+    def decode_rows(indices):
+        raw = np.empty((len(indices), cols * elem_bytes), dtype=np.uint8)
+        row_stride = cols * elem_bytes
+        for k, r in enumerate(indices):
+            off = int(r) * row_stride
+            raw[k] = data[off:off + row_stride]
+        if dtype == "BF16":
+            return (np.frombuffer(raw.tobytes(), dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(len(indices), cols)
+        if dtype == "F16":
+            return np.frombuffer(raw.tobytes(), dtype=np.float16).astype(np.float32).reshape(len(indices), cols)
+        return np.frombuffer(raw.tobytes(), dtype=np.float32).reshape(len(indices), cols)
+
+    total_rows = int(row_idx.size) if row_idx is not None else rows
+    written = 0
+    with open(out_path, "wb") as out:
+        for r0 in range(0, total_rows, rows_per_step):
+            n = min(rows_per_step, total_rows - r0)
+            if row_idx is not None:
+                w = decode_rows(row_idx[r0:r0 + n])
+            else:
+                off0 = r0 * cols * elem_bytes
+                chunk = data[off0:off0 + n * cols * elem_bytes]
+                if dtype == "BF16":
+                    w = (np.frombuffer(chunk, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(n, cols)
+                elif dtype == "F16":
+                    w = np.frombuffer(chunk, dtype=np.float16).astype(np.float32).reshape(n, cols)
+                else:
+                    w = np.frombuffer(chunk, dtype=np.float32).reshape(n, cols)
+            blob = quant_q4_0(w)
+            out.write(blob)
+            written += len(blob)
+    say("wrote %s: %d x %d Q4_0 head, %.1f MB" % (out_path, total_rows, cols, written / 1e6))
+    return written
+
+
 def main():
     if sys.argv[1:2] == ["--build-vocab-64k"]:
         import argparse
@@ -303,14 +407,60 @@ def main():
             parser.error(str(exc))
         print(f"Wrote 64000 Qwen token IDs to {args.output}")
         return
+    if sys.argv[1:2] == ["--build-vocab-bilingual"]:
+        import argparse
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --build-vocab-bilingual", description=build_vocab_bilingual.__doc__)
+        parser.add_argument("output", nargs="?", default="draft_vocab_qwen_bilingual.bin")
+        parser.add_argument("--size", type=int, default=116000, help="target vocabulary size in 96000..128000 (default 116000)")
+        parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "data/draft_vocab.bin",
+                            help="original 106299-row English + CJK vocabulary")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            n = build_vocab_bilingual(args.source, args.output, target_size=args.size)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(f"Wrote {n} Qwen bilingual union token IDs to {args.output}")
+        return
+    if sys.argv[1:2] == ["--pack-q4-head"]:
+        import argparse
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --pack-q4-head", description=pack_q4_head_file.__doc__)
+        parser.add_argument("safetensors", help="target model safetensors containing lm_head.weight")
+        parser.add_argument("output", help="output raw Q4_0 head file")
+        parser.add_argument("--tensor", default="lm_head.weight", help="tensor name in safetensors")
+        parser.add_argument("--vocab", type=Path, default=None, help="optional little-endian int32 vocab subset file")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            pack_q4_head_file(args.safetensors, args.output, tensor_name=args.tensor, vocab_path=args.vocab)
+        except (ValueError, OSError, KeyError) as exc:
+            parser.error(str(exc))
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--convert-selector":
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
-    flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
-    if len(args) < 3:
+    q4_head_path = None
+    q4_head_tensor = "lm_head.weight"
+    pos = []
+    q4_flag = False
+    q4_sel_flag = False
+    i = 1
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a == "--q4_0":
+            q4_flag = True
+        elif a == "--q4_0-selector":
+            q4_sel_flag = True
+        elif a == "--q4_0-head" and i + 1 < len(sys.argv):
+            q4_head_path = sys.argv[i + 1]
+            i += 1
+        elif a == "--q4_0-head-tensor" and i + 1 < len(sys.argv):
+            q4_head_tensor = sys.argv[i + 1]
+            i += 1
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    pack(*pos[:3], q4=q4_flag or q4_sel_flag, q4_selector=q4_sel_flag, q4_head_path=q4_head_path, q4_head_tensor=q4_head_tensor)
 
 
 if __name__ == "__main__":

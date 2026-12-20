@@ -99,6 +99,25 @@ int main() try {
     expect(resolve(true, old), data / name);
     std::ofstream(old, std::ios::app | std::ios::binary).put('x');
     expect(resolve(true, old), old);
+    // V3-09: Bilingual union (96K..128K) auto vocab discovery, fallback to 64K, and "full" opt-out.
+    const fs::path bi_name = "draft_vocab_qwen_bilingual.bin";
+    const fs::path k128_name = "draft_vocab_qwen_128k.bin";
+    const fs::path k96_name = "draft_vocab_qwen_96k.bin";
+    setting("FNX_DF2_AUTO_VOCAB", "full");
+    expect(resolve(), {});
+    setting("FNX_DF2_AUTO_VOCAB", "bilingual");
+    expect(resolve(), data / name);   // falls back to 64K when bilingual bin does not exist yet
+    write_ids(data / bi_name, 112000);
+    expect(resolve(), data / bi_name);
+    write_ids(data / k128_name, 128000);
+    setting("FNX_DF2_AUTO_VOCAB", "128k");
+    expect(resolve(), data / k128_name);
+    write_ids(data / k96_name, 96000);
+    setting("FNX_DF2_AUTO_VOCAB", "96k");
+    expect(resolve(), data / k96_name);
+    // Reject invalid size (95999) and fall back to valid bilingual bin
+    write_ids(data / k96_name, 95999);
+    expect(resolve(), data / bi_name);
     std::cout << "draft_vocab_auto: OK\n";
     return 0;
 } catch (const std::exception& ex) {

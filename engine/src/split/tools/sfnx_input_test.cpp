@@ -34,11 +34,14 @@ struct Fed {
 }  // namespace
 
 int main() {
-    expect(sfnx::auto_skip_mtp(true, 4, 4, 0, false), "mixed Q4 four-slot MTP allows low-residency skip");
-    expect(!sfnx::auto_skip_mtp(true, 1, 4, 0, false) && !sfnx::auto_skip_mtp(false, 4, 4, 0, false) &&
-           !sfnx::auto_skip_mtp(true, 8, 4, 0, false) && !sfnx::auto_skip_mtp(true, 4, 6, 0, false) &&
-           !sfnx::auto_skip_mtp(true, 4, 4, 12, false) && !sfnx::auto_skip_mtp(true, 4, 4, 0, true),
-           "keep MTP for single slots, other models, untested shapes, lookup and explicit vocab");
+    expect(sfnx::auto_skip_mtp(true, 4, 4, 0, false) && sfnx::auto_skip_mtp(true, 8, 4, 0, false) &&
+           sfnx::auto_skip_mtp(true, 4, 6, 0, false) && sfnx::auto_skip_mtp(true, 4, 4, 12, false) &&
+           sfnx::auto_skip_mtp(true, 16, 1, 15, false),
+           "V3-10: mixed Q4 batch>=4 spec>0 allows low-residency skip (with or without lookup)");
+    expect(!sfnx::auto_skip_mtp(true, 1, 4, 0, false) && !sfnx::auto_skip_mtp(true, 3, 4, 0, false) &&
+           !sfnx::auto_skip_mtp(false, 4, 4, 0, false) && !sfnx::auto_skip_mtp(true, 4, 0, 0, false) &&
+           !sfnx::auto_skip_mtp(true, 4, 4, 0, true),
+           "keep MTP for batch<4, other models, spec==0 and explicit vocab");
     {
         Fed f("GEN 5 1,2\nBGEN 1 5 3\nQUIT\n");
         expect(f.q.size() == 3 && f.q[0].second == 1 && f.q[1].second == 2 && f.q[2].second == 0,
@@ -188,16 +191,20 @@ int main() {
                "FNX_CONC_ADAPT=0 or explicit FNX_CONC_PASS_ROWS keeps fixed chunk size");
     }
     {
-        // F-11: Residency-aware concurrent draft slot gate
-        expect(sfnx::residency_draft_max_slots(4, 1.0, true, 0.55, 1) == 4 &&
-               sfnx::residency_draft_max_slots(8, 0.90, true, 0.55, 1) == 8,
-               "high residency (>=0.85) preserves base_max draft slots");
-        expect(sfnx::residency_draft_max_slots(8, 0.75, true, 0.55, 1) == 4 &&
-               sfnx::residency_draft_max_slots(4, 0.70, true, 0.55, 1) == 4,
-               "mid residency [0.55, 0.85) caps draft slots at 4 (disables >4-lane light draft)");
-        expect(sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 1) == 1 &&
-               sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 0) == 0 &&
-               sfnx::residency_draft_max_slots(4, 0.416, false, 0.55, 1) == 4,
+        // F-11 / V3-10: Tiered residency-aware concurrent draft slot gate
+        expect(sfnx::residency_draft_max_slots(4, 1.0, true, 0.55, 1, 8) == 4 &&
+               sfnx::residency_draft_max_slots(8, 0.82, true, 0.55, 1, 8) == 8 &&
+               sfnx::residency_draft_max_slots(8, 0.90, true, 0.55, 1, 8) == 8,
+               "high residency (>=0.82) preserves base_max draft slots");
+        expect(sfnx::residency_draft_max_slots(8, 0.75, true, 0.55, 1, 4) == 4 &&
+               sfnx::residency_draft_max_slots(4, 0.70, true, 0.55, 1, 5) == 4 &&
+               sfnx::residency_draft_max_slots(8, 0.75, true, 0.55, 1, 6) == 0 &&
+               sfnx::residency_draft_max_slots(4, 0.81, true, 0.55, 1, 8) == 0,
+               "mid residency [0.55, 0.82) caps at 4 for <6 active slots and drops to 0 for >=6 active slots");
+        expect(sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 1, 4) == 1 &&
+               sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 1, 8) == 1 &&
+               sfnx::residency_draft_max_slots(4, 0.416, true, 0.55, 0, 4) == 0 &&
+               sfnx::residency_draft_max_slots(4, 0.416, false, 0.55, 1, 8) == 4,
                "low residency (<0.55) tightens to low_res_slots unless gate is disabled");
     }
     {
