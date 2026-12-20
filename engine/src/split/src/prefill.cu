@@ -1511,6 +1511,12 @@ void Engine::prefill_alloc() {
             else
 #endif
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
+#if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_27B
+            // For a cap below 1024 the original fp16 sets cannot fit 512 fp32 rows.
+            if (hr_small_enabled() && pf_c_ < 1024)
+                for (int k = 0; k < 2; ++k)
+                    r.ag[k] = hpalloc<__half>((size_t) 2 * std::min(512, pf_c_) * N);
+#endif
 #if FNX_HIP || !FNX_HOSTRING
             if (
 #if FNX_HIP
@@ -2118,8 +2124,19 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const bool staging = can_stage && (int) tokens.size() >= pf_[0]->stage_rows;
     int base_K = PF_PASS;
     for (int c = 0; c < NCARD; ++c) base_K = std::min(base_K, v3.cards[c].base_pass);
-    const int chunk_cap = pass_rows_ > 0 && pass_rows_ < pf_c_ ? std::max(MAXT, pass_rows_ / MAXT * MAXT) : pf_c_;
-    if (pass_rows_ > 0) base_K = std::max(1, std::min(base_K, pass_rows_ / chunk_cap));
+    const int initial_cap = pass_rows_ > 0 && pass_rows_ < pf_c_ ? std::max(MAXT, pass_rows_ / MAXT * MAXT) : pf_c_;
+    const int chunk_cap = initial_cap;
+    const int sets = base_K;
+    if (pass_rows_ > 0) base_K = std::max(1, std::min(base_K, pass_rows_ / initial_cap));
+    const bool adaptive = FNX_Q4_35B && pass_rows_ > 0 && env_int("FNX_Q4_CONC_ADAPT", 0) &&
+                          !std::getenv("FNX_CONC_PASS_ROWS") && !env_int("FNX_FORCE_PASS_ROWS", 0);
+    bool split_one = false;
+#if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP
+    split_one = env_int("FNX_PF_HR_SPLIT_NK1", 0) && pf_[0]->overlap && !pf_[0]->ring_sm &&
+                (tokens.size() <= (size_t) initial_cap || (pass_rows_ > 0 && base_K == 1)) &&
+                tokens.size() >= 2048 && sets >= 2 && (adaptive ? pf_c_ : initial_cap) >= 2048;
+    if (split_one) base_K = 2;
+#endif
 
     auto ensure_host_set = [&](int s) {
         if (s < 0 || s >= PF_SETS || pf_emb_[s]) return;
@@ -2306,7 +2323,14 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const int lone_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);   // fewer whole chunks than this: the tail stays with them (one pass, the chunks hide each other's sums)
     auto chunks_of = [&](size_t i0, int half, int k_lim) {
         std::vector<PfChunk> ch;
-        for (size_t i = i0; i < nt && (int) ch.size() < k_lim; i += chunk_cap) {
+        // The next pass is embedded one pass ahead. A new budget applies to
+        // the next unprepared pass, without invalidating either pinned set.
+        const int limit = adaptive ? std::min(pf_c_, pass_rows_) : initial_cap;
+        const int budget = (int) std::min(nt - i0, (size_t) limit);
+        const int first = hr_first_rows(budget, limit, sets, split_one);
+        const size_t end = split_one || adaptive ? i0 + budget : nt;
+        for (size_t i = i0; i < end && (int) ch.size() < k_lim; i += ch.back().tokens.size()) {
+            const int chunk_cap = first && i == i0 ? first : (split_one || adaptive) ? (int) (end - i) : limit;
             const size_t e = std::min(nt, i + chunk_cap);
             if (lone_tail && (int) ch.size() >= lone_min && e - i != (size_t) chunk_cap) break;
             const int s = half * PF_PASS + (int) ch.size();
@@ -2503,7 +2527,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     static const int hs_full = (int) env_int("FNX_PF_HCSPLIT_FULL", 0);   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
-    static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
+    const bool co_diag = env_flag("STRATA_COALESCE_DIAG");
+    if (co_diag) {
+        unsigned hash = 2166136261u;
+        for (const auto& chunk : chunks)
+            for (int token : chunk.tokens) hash = (hash ^ unsigned(token)) * 16777619u;
+        std::fprintf(stderr, "fnx: coalesce prefill lane=%d pos=%d rows=%d chunks=%d hash=%08x history_ok=%d\n",
+                     cur_, pos_, rows, nk, hash, int(history_.size() == (size_t) pos_));
+    }
+    const bool wide_pair = nk == 2 && rows >= 2048 && pass_rows_ > 0 && FNX_Q4_35B &&
+                           env_int("FNX_Q4_CONC_ADAPT", 0);
+    const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", wide_pair ? 2 : 3);
     const int eff_hcs_min = v3.hcs_force == 2 ? std::min(hcs_min, 2) : hcs_min;
     // Dynamic borrowing must not change the default split reduction order.
     const int base_pass = v3.cards[0].base_pass;
@@ -3651,6 +3685,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     each([&](int, CardBuf& b, const CardW&, Pf&) {
+#if defined(_WIN32) && !FNX_HIP
+        static const bool event_wait = env_int("FNX_WAIT_EVENT_SYNC", 0) != 0;
+        if (event_wait) pf_wait_pass(b.st, deadline);
+        else
+#endif
         for (;;) {
             const cudaError_t q = cudaStreamQuery(b.st);
             if (q == cudaSuccess) break;
