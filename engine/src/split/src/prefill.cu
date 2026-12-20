@@ -2532,7 +2532,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // FP16 short-prompt routing uses host expert views directly. Keep the
     // on-demand table construction active even when the legacy stage gate
     // disabled staging for a short prompt.
+#if !FNX_HIP && FNX_CPU_COLD_BUILD && !FNX_Q4_35B && !FNX_27B
     if (pf_half_enabled() && pf_cpu_cold_k > 0) staging = true;
+#endif
     if (v3.borrow_active) {
         borrow_guard.active = true;
         borrow_guard.keep_alive = v3.keep_borrow_next;
