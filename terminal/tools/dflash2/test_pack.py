@@ -32,6 +32,21 @@ def test_bilingual_vocab_rejects_overwrite_and_invalid_sizes(tmp_path):
     assert source.read_bytes() == b"original"
 
 
+def test_pack_rejects_input_as_output(tmp_path):
+    source = tmp_path / "input.bin"
+    source.write_bytes(b"original")
+    alias = tmp_path / "alias.bin"
+    alias.hardlink_to(source)
+    for output in (source, alias):
+        with pytest.raises(ValueError, match="overwrite"):
+            pack.pack(source, tmp_path / "config.json", output, q4=True)
+        with pytest.raises(ValueError, match="overwrite"):
+            pack.convert_selector_q4(source, output)
+        with pytest.raises(ValueError, match="overwrite"):
+            pack.pack_q4_head_file(source, output)
+        assert source.read_bytes() == b"original"
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_q4_head_streaming_preserves_vocab_order(tmp_path, dtype):
     save_file = pytest.importorskip("safetensors.torch").save_file

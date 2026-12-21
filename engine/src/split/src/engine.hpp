@@ -288,8 +288,8 @@ private:
     void tags_room(unsigned n);
     void clear_rings();
     void pf_clear_ring(int c);   // card c's prompt ring (prefill.cu), when it has buffers of its own
-    // the prompt path's copy-engine ring and attention exchange wait for flags >= their sum's number (Pf::seq, the same
-    // on every card), which would read every old flag as done once the u32 wrapped: every card idle, the flags zeroed,
+    // Prompt reductions (Pf::ring_seq) and attention exchanges (Pf::seq) wait for flags >= their respective
+    // sequence numbers, identical across cards. Before either u32 wraps, all cards go idle, flags are zeroed and
     // the numbers start again from `start` (prefill() does it between reads once they pass PF_SEQ_RESET; a read takes
     // well under 2^20 of them). FNX_PF_SEQ_START sets the first start (a test)
     static constexpr unsigned PF_SEQ_RESET = 1u << 31;

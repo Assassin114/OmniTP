@@ -38,17 +38,17 @@ Flash-Next 在动态显存池放不下全部专家时自动调整并发预填充
 |---|---|---|---:|---:|---:|---:|
 |Flash-Next Q2_0|1×4K|无草稿|2,554.73|1,887.38|87.59|82.65|
 |Flash-Next Q2_0|1×16K|无草稿|2,780.77|2,572.30|86.55|82.20|
-|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87|306.67|
-|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96|186.48|
-|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74|253.83|
+|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87（21.93/路）|306.67（19.17/路）|
+|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96（50.24/路）|186.48（46.62/路）|
+|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74（17.80/路）|253.83（15.86/路）|
 |Flash-Next UD-Q4_K_XL|1×4K|MTP|1,120.23|930.17|67.98|63.95|
-|Flash-Next UD-Q4_K_XL|4×4K|MTP → 跳过|1,069.94|892.52|110.37|106.67|
-|Flash-Next UD-Q4_K_XL|8×4K|无草稿|1,029.02|863.11|120.90|117.60|
+|Flash-Next UD-Q4_K_XL|4×4K|MTP → 跳过|1,069.94|892.52|110.37（27.59/路）|106.67（26.67/路）|
+|Flash-Next UD-Q4_K_XL|8×4K|无草稿|1,029.02|863.11|120.90（15.11/路）|117.60（14.70/路）|
 |Qwen4 UD-IQ4_XS|1×8K|DFlash2|4,009.40|3,894.09|244.55|222.76|
 |Qwen4 UD-IQ4_XS|1×480K|DFlash2|2,494.29|2,404.58|199.53|184.40|
-|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20|392.96|
+|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20（109.05/路）|392.96（98.24/路）|
 
-Qwen4 UD-IQ4_XS 用 DFlash2 时，NVLink 单路 8K 和 480K 分别达到 **244.6** 和 **199.5** 词元/秒。**原生预读补测**中，4×256K MTP 用 `prefix64` 实现四路重叠，NVLink 合计 **341.3** 词元/秒。该值仅适用于预读协议。
+Qwen4 UD-IQ4_XS 用 DFlash2 时，NVLink 单路 8K 和 480K 分别达到 **244.6** 和 **199.5** 词元/秒。**原生预读补测**中，4×256K MTP 用 `prefix64` 实现四路重叠，NVLink 合计 **341.3** 词元/秒（每路 85.33）。该值仅适用于预读协议。
 
 Windows 绿色包自带运行库和服务脚本。[完整报告](docs/BENCHMARKS_V020_2080TI.md)列出首轮 15 项和第二轮 28 项优化、输出差异、回退项目及最终包验证。下方历史图表均为 v0.1.0。
 
@@ -62,8 +62,8 @@ Windows 绿色包自带运行库和服务脚本。[完整报告](docs/BENCHMARKS
 <td width="50%" valign="top"><h3>129.4 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 单路 480K</b><br>NVLink + MTP 解码 · 同配置大海捞针命中</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><h3>609.4 / 545.1 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 16 × 8K</b><br>MTP 聚合解码 · 稳态全重叠窗口 5.15 s / 5.75 s（NVLink / HostRing）</td>
-<td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K 池 · 16 × 8K</b><br>MTP 全重叠聚合解码 · NVLink / HostRing · 100% 路由专家驻显存</td>
+<td width="50%" valign="top"><h3>609.4 / 545.1 tok/s</h3><b>Qwen4 Q4 · 512K 池 · 16 × 8K</b><br>每路 38.09 / 34.07 tok/s<br>MTP 聚合解码 · 稳态全重叠窗口 5.15 s / 5.75 s（NVLink / HostRing）</td>
+<td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K 池 · 16 × 8K</b><br>每路 32.37 / 29.45 tok/s<br>MTP 全重叠聚合解码 · NVLink / HostRing · 100% 路由专家驻显存</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><h3>319.6 / 289.2 tok/s</h3><b>Qwen4 Q4 · 4 × 256K（每路 79.9 / 72.3）</b><br>扩池 114 万+ 槽位 · MTP 聚合解码 · 全重叠窗口 3.52 s / 3.73 s（NVLink / HostRing）</td>
@@ -112,15 +112,15 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 
 下列吞吐依次为 NVLink / HostRing。
 
-**Qwen4-35B-A3B · Q4 (UD-IQ4_XS)** — 100% 路由专家常驻显存，16 路聚合解码为 609.4 / 545.1 tok/s。
+**Qwen4-35B-A3B · Q4 (UD-IQ4_XS)** — 100% 路由专家常驻显存，16 路聚合解码为 609.4 / 545.1 tok/s，每路 38.09 / 34.07 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q4-conc-zh.svg" alt="Qwen4-35B-A3B · Q4 (UD-IQ4_XS) 的聚合解码和预填充并发对照" width="960"></p>
 
-**Qwen4-35B-A3B · Q6 (UD-Q6_K_XL)** — 100% 路由专家常驻显存且 0 次借位，16 路聚合解码为 517.9 / 471.1 tok/s。
+**Qwen4-35B-A3B · Q6 (UD-Q6_K_XL)** — 100% 路由专家常驻显存且 0 次借位，16 路聚合解码为 517.9 / 471.1 tok/s，每路 32.37 / 29.45 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q6-conc-zh.svg" alt="Qwen4-35B-A3B · Q6 (UD-Q6_K_XL) 的聚合解码和预填充并发对照" width="960"></p>
 
-**Qwen4-35B-A3B · Q8_0** — 86.9%–91.3% 的路由专家驻显存，其余以原 `Q8_0` 格式驻内存，8 路聚合解码达峰，为 398.8 / 360.4 tok/s。
+**Qwen4-35B-A3B · Q8_0** — 86.9%–91.3% 的路由专家驻显存，其余以原 `Q8_0` 格式驻内存，8 路聚合解码达峰，为 398.8 / 360.4 tok/s，每路 49.86 / 45.05 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q8-conc-zh.svg" alt="Qwen4-35B-A3B · Q8_0 的聚合解码和预填充并发对照" width="960"></p>
 
@@ -133,8 +133,8 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 | 1 × 64K | 3,922.7 / 182.7 | 3,450.3 / 167.2 |
 | 1 × 256K | 3,073.1 / 146.7 | 未测 |
 | 1 × 480K | 2,406.7 / 129.4 | 未测 |
-| 4 × 120K | 3,521.5 / 381.0 | 3,268.8 / 325.0 |
-| 4 × 256K | 3,000.9 / 319.6 | 2,776.5 / 289.2 |
+| 4 × 120K | 3,521.5 / 381.0（每路 95.2） | 3,268.8 / 325.0（每路 81.2） |
+| 4 × 256K | 3,000.9 / 319.6（每路 79.9） | 2,776.5 / 289.2（每路 72.3） |
 
 4 × 120K 共读入 480K，全重叠窗口为 0.70 s / 0.84 s，每路平均为 95.2 / 81.2 tok/s（NVLink / HostRing）。
 
@@ -164,15 +164,15 @@ OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfin
 
 `v0.1.0` 已跑通以下三种量化的双卡并发，统一加载外置 MTP（`--spec 4`）。16 × 8K 探测未获得全重叠窗口，正式矩阵统一为每路 4K。下列吞吐依次为 NVLink / HostRing。
 
-**Qwen3.8-Flash-Next · Q2_0** — 16 路聚合解码为 348.4 / 305.5 tok/s。
+**Qwen3.8-Flash-Next · Q2_0** — 16 路聚合解码为 348.4 / 305.5 tok/s，每路 21.77 / 19.10 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/flash-next-q2-conc-zh.svg" alt="Qwen3.8-Flash-Next · Q2_0 的聚合解码和预填充并发对照" width="960"></p>
 
-**Qwen3.8-Flash-Next · IQ3_XXS** — 16 路聚合解码为 276.6 / 244.8 tok/s。
+**Qwen3.8-Flash-Next · IQ3_XXS** — 16 路聚合解码为 276.6 / 244.8 tok/s，每路 17.28 / 15.30 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/flash-next-iq3-conc-zh.svg" alt="Qwen3.8-Flash-Next · IQ3_XXS 的聚合解码和预填充并发对照" width="960"></p>
 
-**Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)** — 37.8%–40.4% 的路由专家驻双卡显存，其余以原量化从内存按需读回，8 路聚合解码达峰，为 91.8 / 89.5 tok/s。
+**Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)** — 37.8%–40.4% 的路由专家驻双卡显存，其余以原量化从内存按需读回，8 路聚合解码达峰，为 91.8 / 89.5 tok/s，每路 11.48 / 11.19 tok/s。
 
 <p align="center"><img src="docs/media/omnitp/flash-next-q4-conc-zh.svg" alt="Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL) 的聚合解码和预填充并发对照" width="960"></p>
 

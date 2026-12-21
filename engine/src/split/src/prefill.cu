@@ -518,6 +518,7 @@ struct Engine::Pf {
     std::vector<std::function<void()>> post;
     int dev = 0;
     unsigned seq = 0;
+    unsigned ring_seq = 0;
 #if FNX_HIP || !FNX_HOSTRING
     // FNX_PF_PEER small-chunk sum (pf_common.cuh k_pfa_*): this card's mailbox [2 sets][NCARD senders][a2a_rows * N] f32 and flags [NCARD], the peers' pointers, the push kernel's counter
     int a2a_rows = 0;
@@ -1217,7 +1218,9 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool own_out = false) {
     auto measure=p.timing.scope("ring_ce",s);
-    const unsigned seq = ++p.seq;
+    // Count reductions separately from attention exchanges so seq & 1u always alternates.
+    // FNX_PF_HR_SMALL_1HOP must not overwrite r.ag[set] while the peer still reads it.
+    const unsigned seq = ++p.ring_seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C);
 #if FNX_HIP
     if (p.rccl) {
@@ -1350,7 +1353,7 @@ void Engine::pf_seq_reset(unsigned start) {
 #endif
             p.hg_seq = p.rg_seq = 0;
         }
-        p.seq = p.att_seq[0] = p.att_seq[1] = start;
+        p.seq = p.ring_seq = p.att_seq[0] = p.att_seq[1] = start;
     }
     for (CardBuf* b : cb_) { ckc(cudaSetDevice(b->dev), "set"); ckc(cudaDeviceSynchronize(), "prompt sequence reset sync"); }
 }
@@ -2062,8 +2065,9 @@ void Engine::prefill_draft(int C, int set, int pos) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
-    if (pf_[0]->seq >= PF_SEQ_RESET) {
-        std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
+    if (pf_[0]->seq >= PF_SEQ_RESET || pf_[0]->ring_seq >= PF_SEQ_RESET) {
+        std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n",
+                     std::max(pf_[0]->seq, pf_[0]->ring_seq));
         pf_seq_reset(0);
     }
     const long long refill_sw = env_int("FNX_PF_STAGE_REFILL", 0);

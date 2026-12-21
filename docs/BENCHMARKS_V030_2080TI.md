@@ -13,7 +13,7 @@ Qwen4 的主要收益在预填充。以 NVLink 的 IQ4 四路 MTP 为例，预�
 
 ### 二进制指纹
 
-下列 SHA-256 与实测文件逐一核对。两份 HostRing 模块的 `dumpbin /imports` 导入表均有有效记录，分别检索 `Peer` 和 `P2P` 均为零命中。该证据限于静态导入表。
+下表为 41 项实测所用模块的 SHA-256（引擎提交 `81c7b1477`），已与实测文件逐一核对。两份 HostRing 模块的 `dumpbin /imports` 导入表均有有效记录，分别检索 `Peer` 和 `P2P` 均为零命中。该证据限于静态导入表。
 
 |模块|SHA-256|
 |---|---|
@@ -21,6 +21,20 @@ Qwen4 的主要收益在预填充。以 NVLink 的 IQ4 四路 MTP 为例，预�
 |`omnitp-fnx-sm75-tp2-hostring.exe`|`3A53956237AA5BE8C802277865CC2A92CD70C5DA125C107CC67ACFFEA88D9620`|
 |`omnitp-q4_35b-sm75-tp2-nvlink.exe`|`D702FE229D739CD4A6E5F257B5FB7BB469DB84171A71DDFBF919ECFA0D86D556`|
 |`omnitp-q4_35b-sm75-tp2-hostring.exe`|`C92254EBBC842CCC0F315CA63401284BBF5FEA194B6FC7DAC3B74D441562976D`|
+
+### 正式发版二进制 SHA-256
+
+相较实测版，正式发版引擎仅合入 `Pf::ring_seq` 同步修复。归约与注意力交换分开计数，确保相邻归约交替使用两组缓冲区。CUDA 内核算术、默认开关和实测配置均未变更。41 项性能数据来自上表对应的实测版，未用下表产物重跑。
+
+|文件|SHA-256|
+|---|---|
+|`omnitp.exe`|`052879F2964D0ADD7230E1E48522D997E467AFE86FF57D145459A81015D03C4B`|
+|`omnitp-fnx-sm75-tp2-nvlink.exe`|`9059E1717F6E4989A28CD3871D750244CF4555073EE738E228D80E4A4605E7D2`|
+|`omnitp-fnx-sm75-tp2-hostring.exe`|`1E10F9A6F886A0031FA48DF861F80123A9FD5D1C70B4FBE182F0A3A2A3E225D1`|
+|`omnitp-q4_35b-sm75-tp2-nvlink.exe`|`3381452EE37EF88987B91A3BA73C90973019CBCD45330D67165E39E2F5AEE130`|
+|`omnitp-q4_35b-sm75-tp2-hostring.exe`|`C451549BE52503AF61C36A636325902772F1291EF6BFB92BEC389FCE5E0AB255`|
+
+本次仅复跑 CPU 测例。NVLink 和 HostRing 各自通过 Flash-Next 20/20、Qwen4 18/18，两份 HostRing 模块的静态导入表中均未检出 `Peer`、`P2P` 或 `IPC`。
 
 ## 默认优化与回退
 

@@ -38,17 +38,17 @@ Flash-Next adjusts concurrent prefill chunks automatically when the dynamic VRAM
 |---|---|---|---:|---:|---:|---:|
 |Flash-Next Q2_0|1×4K|None|2,554.73|1,887.38|87.59|82.65|
 |Flash-Next Q2_0|1×16K|None|2,780.77|2,572.30|86.55|82.20|
-|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87|306.67|
-|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96|186.48|
-|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74|253.83|
+|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87 (21.93 per request)|306.67 (19.17 per request)|
+|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96 (50.24 per request)|186.48 (46.62 per request)|
+|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74 (17.80 per request)|253.83 (15.86 per request)|
 |Flash-Next UD-Q4_K_XL|1×4K|MTP|1,120.23|930.17|67.98|63.95|
-|Flash-Next UD-Q4_K_XL|4×4K|MTP → skipped|1,069.94|892.52|110.37|106.67|
-|Flash-Next UD-Q4_K_XL|8×4K|None|1,029.02|863.11|120.90|117.60|
+|Flash-Next UD-Q4_K_XL|4×4K|MTP → skipped|1,069.94|892.52|110.37 (27.59 per request)|106.67 (26.67 per request)|
+|Flash-Next UD-Q4_K_XL|8×4K|None|1,029.02|863.11|120.90 (15.11 per request)|117.60 (14.70 per request)|
 |Qwen4 UD-IQ4_XS|1×8K|DFlash2|4,009.40|3,894.09|244.55|222.76|
 |Qwen4 UD-IQ4_XS|1×480K|DFlash2|2,494.29|2,404.58|199.53|184.40|
-|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20|392.96|
+|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20 (109.05 per request)|392.96 (98.24 per request)|
 
-With DFlash2, Qwen4 UD-IQ4_XS decoded **244.6** and **199.5** tokens per second over NVLink at 8K and 480K respectively. In a **separate native pre-read test**, 4×256K MTP with `prefix64` reached **341.3** tokens per second across all four active requests over NVLink. This result applies only to that pre-read protocol.
+With DFlash2, Qwen4 UD-IQ4_XS decoded **244.6** and **199.5** tokens per second over NVLink at 8K and 480K respectively. In a **separate native pre-read test**, 4×256K MTP with `prefix64` reached **341.3** tokens per second across all four active requests over NVLink (85.33 per request). This result applies only to that pre-read protocol.
 
 The Windows package includes runtime libraries and service scripts. The [full report](docs/BENCHMARKS_V020_2080TI.md) covers 15 first-round and 28 second-round optimizations, output differences, regressions and final package verification. The historical charts below show v0.1.0.
 
@@ -62,8 +62,8 @@ The `v0.1.0` results below come from one Windows 11 PC and cover the [concurrenc
 <td width="50%" valign="top"><h3>129.4 tok/s</h3><b>Qwen4 Q4 · 512K pool · one 480K prompt</b><br>NVLink + MTP decode · exact needle recall in the same setup</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><h3>609.4 / 545.1 tok/s</h3><b>Qwen4 Q4 · 512K pool · 16 × 8K</b><br>MTP aggregate decode · 5.15 s / 5.75 s of steady full overlap (NVLink / HostRing)</td>
-<td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K pool · 16 × 8K</b><br>MTP total decode in the full-overlap window · NVLink / HostRing · 100% of routed experts in VRAM</td>
+<td width="50%" valign="top"><h3>609.4 / 545.1 tok/s</h3><b>Qwen4 Q4 · 512K pool · 16 × 8K</b><br>38.09 / 34.07 tok/s per request<br>MTP aggregate decode · 5.15 s / 5.75 s of steady full overlap (NVLink / HostRing)</td>
+<td width="50%" valign="top"><h3>517.9 / 471.1 tok/s</h3><b>Qwen4 Q6 · 512K pool · 16 × 8K</b><br>32.37 / 29.45 tok/s per request<br>MTP total decode in the full-overlap window · NVLink / HostRing · 100% of routed experts in VRAM</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><h3>319.6 / 289.2 tok/s</h3><b>Qwen4 Q4 · 4 × 256K (79.9 / 72.3 per request)</b><br>Expanded KV pool with 1.14 million+ slots · MTP aggregate decode · 3.52 s / 3.73 s of full overlap (NVLink / HostRing)</td>
@@ -112,15 +112,15 @@ The 60-case concurrency matrix and the original 5 benchmark groups use the initi
 
 Throughput is listed as NVLink / HostRing.
 
-**Qwen4-35B-A3B · Q4 (UD-IQ4_XS)** — 100% of routed experts stay in VRAM, with total decode of 609.4 / 545.1 tok/s at 16 requests.
+**Qwen4-35B-A3B · Q4 (UD-IQ4_XS)** — 100% of routed experts stay in VRAM, with total decode of 609.4 / 545.1 tok/s at 16 requests (38.09 / 34.07 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q4-conc-en.svg" alt="Qwen4-35B-A3B · Q4 (UD-IQ4_XS) concurrency: total decode and prefill" width="960"></p>
 
-**Qwen4-35B-A3B · Q6 (UD-Q6_K_XL)** — 100% of routed experts stay in VRAM with zero lends, and total decode reaches 517.9 / 471.1 tok/s at 16 requests.
+**Qwen4-35B-A3B · Q6 (UD-Q6_K_XL)** — 100% of routed experts stay in VRAM with zero lends, and total decode reaches 517.9 / 471.1 tok/s at 16 requests (32.37 / 29.45 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q6-conc-en.svg" alt="Qwen4-35B-A3B · Q6 (UD-Q6_K_XL) concurrency: total decode and prefill" width="960"></p>
 
-**Qwen4-35B-A3B · Q8_0** — 86.9%–91.3% of routed experts stay in VRAM. The rest keep their original `Q8_0` quantization in RAM. Total decode peaks at 398.8 / 360.4 tok/s at 8 requests.
+**Qwen4-35B-A3B · Q8_0** — 86.9%–91.3% of routed experts stay in VRAM. The rest keep their original `Q8_0` quantization in RAM. Total decode peaks at 398.8 / 360.4 tok/s at 8 requests (49.86 / 45.05 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/qwen4-q8-conc-en.svg" alt="Qwen4-35B-A3B · Q8_0 concurrency: total decode and prefill" width="960"></p>
 
@@ -133,8 +133,8 @@ Throughput is listed as NVLink / HostRing.
 | 1 × 64K | 3,922.7 / 182.7 | 3,450.3 / 167.2 |
 | 1 × 256K | 3,073.1 / 146.7 | Not measured |
 | 1 × 480K | 2,406.7 / 129.4 | Not measured |
-| 4 × 120K | 3,521.5 / 381.0 | 3,268.8 / 325.0 |
-| 4 × 256K | 3,000.9 / 319.6 | 2,776.5 / 289.2 |
+| 4 × 120K | 3,521.5 / 381.0 (95.2 per request) | 3,268.8 / 325.0 (81.2 per request) |
+| 4 × 256K | 3,000.9 / 319.6 (79.9 per request) | 2,776.5 / 289.2 (72.3 per request) |
 
 The 4 × 120K run reads 480K prompt tokens in total. The full-overlap windows lasted 0.70 s / 0.84 s, with a mean of 95.2 / 81.2 tok/s per request (NVLink / HostRing).
 
@@ -164,15 +164,15 @@ Against llama.cpp's faster `layer` mode, OmniTP NVLink decodes after 8K at 1.84�
 
 Two-GPU concurrency is working in `v0.1.0` for the three quantizations below, all with external MTP (`--spec 4`). The 16 × 8K probe produced no full-overlap window, so the formal matrix uses 4K per request. Throughput is listed as NVLink / HostRing.
 
-**Qwen3.8-Flash-Next · Q2_0** — Total decode reaches 348.4 / 305.5 tok/s at 16 requests.
+**Qwen3.8-Flash-Next · Q2_0** — Total decode reaches 348.4 / 305.5 tok/s at 16 requests (21.77 / 19.10 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/flash-next-q2-conc-en.svg" alt="Qwen3.8-Flash-Next · Q2_0 concurrency: total decode and prefill" width="960"></p>
 
-**Qwen3.8-Flash-Next · IQ3_XXS** — Total decode reaches 276.6 / 244.8 tok/s at 16 requests.
+**Qwen3.8-Flash-Next · IQ3_XXS** — Total decode reaches 276.6 / 244.8 tok/s at 16 requests (17.28 / 15.30 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/flash-next-iq3-conc-en.svg" alt="Qwen3.8-Flash-Next · IQ3_XXS concurrency: total decode and prefill" width="960"></p>
 
-**Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)** — 37.8%–40.4% of routed experts stay in VRAM across the two GPUs, and the rest are read back from RAM on demand at original quantization. Total decode peaks at 91.8 / 89.5 tok/s at 8 requests.
+**Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL)** — 37.8%–40.4% of routed experts stay in VRAM across the two GPUs, and the rest are read back from RAM on demand at original quantization. Total decode peaks at 91.8 / 89.5 tok/s at 8 requests (11.48 / 11.19 tok/s per request).
 
 <p align="center"><img src="docs/media/omnitp/flash-next-q4-conc-en.svg" alt="Qwen3.8-Flash-Next · Q4 (UD-Q4_K_XL) concurrency: total decode and prefill" width="960"></p>
 

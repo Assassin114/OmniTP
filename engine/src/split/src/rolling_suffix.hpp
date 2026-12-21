@@ -32,8 +32,8 @@ public:
     RollingSuffix() : ring_(capacity), three_(buckets), six_(buckets) { refresh_env(); }
 
     // FNX_ROLLING_SUFFIX:
-    //   0 / off  -> disabled (always use linear lookup_drafts_capped)
-    //   auto     -> default: use linear lookup_drafts_capped for ctx <= 8192 and RollingSuffix for ctx > 8192
+    //   0 / off  -> default: disabled (always use linear lookup_drafts_capped)
+    //   auto     -> use linear lookup_drafts_capped for ctx <= 8192 and RollingSuffix for ctx > 8192
     //   1 / on   -> enabled for all ctx > FNX_ROLLING_SUFFIX_MIN_CTX (default 0 when explicitly forced =1)
     static int mode() {
         const char* v = std::getenv("FNX_ROLLING_SUFFIX");

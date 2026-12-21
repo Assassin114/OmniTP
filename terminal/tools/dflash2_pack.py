@@ -23,6 +23,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -108,8 +109,20 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
+def _check_output(output, *sources):
+    target = os.path.realpath(output)
+    for source in sources:
+        if source is None:
+            continue
+        if target == os.path.realpath(source) or (
+            os.path.exists(source) and os.path.exists(target) and os.path.samefile(source, target)
+        ):
+            raise ValueError(f"refusing to overwrite input file: {source}")
+
+
 def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, q4_head_path=None, q4_head_tensor="lm_head.weight"):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
+    _check_output(out_path, st_path, cfg_path, q4_head_path)
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
@@ -203,6 +216,7 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
     ggml's quantize_row_q4_0_ref.  The result is byte-identical to `pack(..., q4=True, q4_selector=True)` from the same safetensors file (and the codebooks are the
     bytes of the community GGUF nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF, selector_predecessor / selector_successor).  Memory stays under ~300 MB: the codebooks go
     through `rows_per_step` rows at a time.  Returns the size written.  Needs only numpy, no network."""
+    _check_output(dst_path, src_path)
     with open(src_path, "rb") as fh:
         if fh.read(4) != b"DF2P":
             raise ValueError("not a DF2P pack")
@@ -342,6 +356,7 @@ def build_vocab_bilingual(source, output, target_size=116000, vocab_size=248320)
 
 def pack_q4_head_file(st_path, out_path, tensor_name="lm_head.weight", vocab_path=None, say=print, rows_per_step=16384):
     """Quantize a full or subset LM head tensor from safetensors into ggml Q4_0 blocks (18 bytes / 32 values), streaming in chunks."""
+    _check_output(out_path, st_path, vocab_path)
     f = SafeTensors(st_path)
     dtype, shape, data = f.raw(tensor_name)
     if len(shape) != 2:

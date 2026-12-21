@@ -394,7 +394,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         if (!I.d.back()->clone_alloc(parent, err)) return false;
     }
     size_t local_rows = vocab.size();
-    // V3-08 (O-02): Open SM75 TC Attention for multi-lane and dual-GPU Qwen4 / Flash-Next as well (FNX_DF2_SM75_TC_ATTN=0 to disable).
+    // v0.2.0 default: one lane, hidden width 2048 or 2560, dual mode off. Override with FNX_DF2_SM75_TC_ATTN.
     const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", lanes == 1 && (parent.n_embd() == 2048 || parent.n_embd() == 2560) && !(dual && *dual && *dual != '0'));
     for (auto& dr : I.d) dr->set_sm75_attention(tc);
     const size_t src_row_bytes = row_bytes;
