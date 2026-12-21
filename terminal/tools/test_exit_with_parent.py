@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# A Windows venv launcher stays between a process and its direct child.
+# Exercise the direct-parent protocol without that intermediary. The explicit
+# PID test below still covers the venv launcher.
+DIRECT_PYTHON = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
 
 
 def _alive(pid: int) -> bool:
@@ -64,7 +68,7 @@ class ExitWithParent(unittest.TestCase):
         parent_code = ("import subprocess,sys,os; env=dict(os.environ, STRATA_EXIT_WITH_PARENT='1'); "
                        "p=subprocess.Popen([sys.executable,'-c',%r], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); "
                        "print(p.pid, flush=True); p.stdout.readline(); print('ready', flush=True); sys.stdout.flush(); os._exit(0)" % child_code)
-        r = subprocess.Popen([sys.executable, "-c", parent_code], stdout=subprocess.PIPE, text=True)
+        r = subprocess.Popen([DIRECT_PYTHON, "-c", parent_code], stdout=subprocess.PIPE, text=True)
         pid = int(r.stdout.readline())
         r.stdout.readline()
         r.wait(30)
@@ -88,7 +92,7 @@ class ExitWithParent(unittest.TestCase):
         parent_code = ("import subprocess,sys,os; env=dict(os.environ, STRATA_EXIT_WITH_PARENT='1'); "
                        "p=subprocess.Popen([sys.executable,'-c',%r], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); "
                        "print(p.pid, flush=True); p.stdout.readline(); print('ready', flush=True); sys.stdout.flush(); os._exit(0)" % child_code)
-        r = subprocess.Popen([sys.executable, "-c", parent_code], stdout=subprocess.PIPE, text=True)
+        r = subprocess.Popen([DIRECT_PYTHON, "-c", parent_code], stdout=subprocess.PIPE, text=True)
         pid = int(r.stdout.readline())
         r.stdout.readline()
         r.wait(30)

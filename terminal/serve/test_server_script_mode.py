@@ -58,14 +58,8 @@ class ScriptMode(unittest.TestCase):
                         time.sleep(0.3)
                 self.assertEqual(status, 200)
             finally:
-                p.terminate()
-                try:
-                    p.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(timeout=15)
-                if p.stdout:
-                    p.stdout.close()
+                from tests.mock_server import stop_mock_server
+                stop_mock_server(p)
 
     def test_setup_py_starts_the_server_by_that_path(self):
         # the two places setup.py starts it; if setup.py changes how it starts the server these tests must follow

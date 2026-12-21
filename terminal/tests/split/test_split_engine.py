@@ -84,8 +84,9 @@ class Rule(unittest.TestCase):
         self.assertIn("RAM", d.line)
 
     def test_only_the_quant_types_it_reads(self):
+        self.assertTrue(decide(model=udq4(routed_types={"Q6_K": 48})).use_split)
         for model in (udq4(layers=64), udq4(routed_types={}),
-                      udq4(routed_types={"Q6_K": 48}),                                  # UD-Q6_K_XL-like experts: no kernel
+                      udq4(routed_types={"Q3_K": 48}),
                       udq4(embd_type="IQ4_XS"),                                         # a K-quant set is not converted at load
                       udq4(shexp_types={"BF16": 48, "IQ4_NL": 47}),
                       udq4(output_type="Q6_K"),
@@ -248,7 +249,7 @@ class Apply(unittest.TestCase):
             self.assertTrue(d.use_split, d.reasons)
             self.assertFalse(d.quiet)
             self.assertEqual(cfg["exe"], "/e/strata-split-2")
-            for kw in (dict(cards_=cards(1)), dict(avail=20.0), dict(exe=None), dict(system="windows"), dict(model=udq4(routed_types={"Q6_K": 48})),
+            for kw in (dict(cards_=cards(1)), dict(avail=20.0), dict(exe=None), dict(system="windows"), dict(model=udq4(routed_types={"Q3_K": 48})),
                        dict(cards_=cards(3)), dict(cards_=cards(2, cc=89))):
                 cfg = self.cfg(tmp)
                 del cfg["split_engine"]
@@ -765,9 +766,12 @@ class NoPeerAccess(unittest.TestCase):
             if p.suffix in (".cu", ".cuh", ".cpp", ".hpp", ".h") and p.name not in ("rccl.h", "rccl_dl.hpp", "prefill.cu", "engine.cu", "engine.hpp"):
                 self.assertNotIn("rccl.h>", p.read_text(encoding="utf-8", errors="ignore"), p.name)
 
-    def test_the_peer_probe_and_the_27b_files_are_gone(self):
+    def test_peer_probe_only_builds_with_nvlink_and_27b_files_are_gone(self):
         names = {p.name for p in (ROOT.parent / "engine" / "src" / "split" / "src").iterdir()}
-        self.assertNotIn("peer_probe.cu", names)
+        cmake = (ROOT.parent / "engine/src/split/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertEqual(cmake.count("peer_probe.cu"), 1)
+        self.assertRegex(cmake, r"if\(STRATA_SPLIT_NVLINK_P2P AND NOT _fnx_hip\)\s+"
+                                r"list\(APPEND _sp_engine \$\{_sp\}/src/peer_probe\.cu\)\s+endif\(\)")
         self.assertFalse([n for n in names if n.startswith("s27_")])
 
     def test_the_licence_and_the_credit_travel_with_the_code(self):

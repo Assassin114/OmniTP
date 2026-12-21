@@ -246,12 +246,47 @@ def render(series, matrix, lang):
     return "\n".join((*chart.parts, "</svg>", ""))
 
 
+def render_v030(lang):
+    """Pair only measurements with identical quantization, input and draft mode."""
+    zh = lang == "zh"
+    with (DOCS / "benchmarks/v030-matrix.csv").open(encoding="utf-8") as source:
+        rows = {row["name"]: row for row in csv.DictReader(source)}
+    title = "Qwen4-35B · MTP · " + ("并发解码" if zh else "Concurrent decoding")
+    subtitle = "OmniTP v0.3.0   /   Windows 11   /   2 × RTX 2080 Ti 22GB   /   CUDA 13.5"
+    setup = ("顺序接入 · 每路生成 256 词元 · 仅计全重叠窗口" if zh else
+             "Sequential admission · 256 tokens per request · full overlap only")
+    chart = Chart(lang, title, subtitle, setup)
+    chart.text(LEFT, 143, "量化 · 路数 × 输入" if zh else "Quant · requests × input", 14, MUTED)
+    chart.text(755, 143, "总速 / 单路 (tok/s)" if zh else "Total / request (tok/s)", 14, MUTED)
+    groups = ("IQ4_4x8K", "IQ4_8x4K", "IQ4_16x4K", "Q8_4x4K", "Q8_8x4K")
+    for index, group in enumerate(groups):
+        quant, size = group.split("_")
+        top = 160 + index * 110
+        chart.line(LEFT, top, RIGHT, top, "#31414e")
+        chart.text(LEFT, top + 59, quant + " · " + size.replace("x", "×"), 19, weight=600)
+        for lane, (transport, color) in enumerate(zip(TRANSPORTS, COLORS)):
+            row = rows[f"{quant}_{transport.lower()}_{size}_mtp"]
+            total, each = float(row["decode"]), float(row["each"])
+            y = top + 34 + lane * 39
+            chart.text(211, y + 5, transport, 15, color)
+            chart.rect(300, y - 9, 425, 18, "#22313e", 4)
+            chart.rect(300, y - 9, 425 * total / 650, 18, color, 4)
+            chart.text(RIGHT, y + 6, f"{total:.2f} / {each:.2f}", 18, weight=600, anchor="end")
+    chart.text(LEFT, 746, "IQ4 = UD-IQ4_XS   ·   Q8 = Q8_0   ·   " +
+               ("条长表示总吞吐，单路均速为总吞吐除以路数。" if zh else
+                "Bar length shows total throughput. Per-request speed is the total divided by concurrency."), 14, MUTED)
+    return "\n".join((*chart.parts, "</svg>", ""))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary_csv", nargs="?", type=Path, default=DEFAULT_MATRIX,
                         help="Override the repository's measured concurrency CSV")
     args = parser.parse_args()
     matrix = read_matrix(args.summary_csv)
+    for lang in ("zh", "en"):
+        path = OUT / f"v030-qwen4-{lang}.svg"
+        path.write_text(render_v030(lang), encoding="utf-8", newline="\n")
     for series in SERIES:
         for lang in ("zh", "en"):
             path = OUT / f"{series.stem}-conc-{lang}.svg"

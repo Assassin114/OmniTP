@@ -215,15 +215,12 @@ class _MockServerHarness:
                     out = self.proc.stdout.read() if self.proc.stdout else ""
                     raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out}")
                 time.sleep(0.1)
+        self.__exit__()
         raise RuntimeError("server did not become healthy in time")
 
     def __exit__(self, *_exc):
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        from tests.mock_server import stop_mock_server
+        stop_mock_server(self.proc)
 
 
 class TestInklingServeE2E(unittest.TestCase):

@@ -112,9 +112,8 @@ class SlotRouting(unittest.TestCase):
                     c.chat([{"role": "user", "content": "Name this conversation in three words."}])
                     msgs = next_turn(msgs, reply, "again")
                     reply, _, _ = c.chat(msgs)
-                h.proc.terminate()
-                out = h.proc.stdout.read()
-                h.proc.stdout.close()
+                from tests.mock_server import stop_mock_server
+                out = stop_mock_server(h.proc, read_output=True)
         return [x for x in out.splitlines() if "a side request" in x]
 
     def test_one_slot_says_once_that_a_side_request_replaced_the_chat(self):

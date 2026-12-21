@@ -1,16 +1,11 @@
 """The NVIDIA split's prompt-path defaults (src/split), as pictures of the sources (no GPU).
 
-0.2.10.1 (owner 11-03, "do all 5"):
-  * FNX_PF_ROWS: 8192 prompt rows a chunk on NVIDIA (the expert kernels cost ~30 percent less a token); FNX_PF_ROWS=4096 is the old chunk.
-  * FNX_PF_HCSPLIT: the hyper-connection read of a chunk runs on one card's rows each. Mode 2 is the default, used only when every card's start-up calibration
-    found the cublasLt algorithm (else the read stays on both cards); mode 1 is bit-identical to the unsplit read (whole 4096-row chunks only); 0 turns it off.
-  * FNX_PFX_ATTN_I8 on, FNX_PFX_GDN_TC on except for the IQ3_S-type files (routed experts in IQ2_S/IQ3_XXS/IQ3_S/Q2_0), decided in the engine from the file;
-    the variables override both ways.
+The SM75 paths select rows after decode allocation. Other NVIDIA paths start
+at 8192 rows. HCS mode 2 remains the fallback unless explicitly overridden.
 """
 
 from __future__ import annotations
 
-import re
 import unittest
 from pathlib import Path
 
@@ -25,7 +20,7 @@ def text(name: str) -> str:
 class HcSplit(unittest.TestCase):
     def test_default_is_on_and_needs_the_calibrated_algorithm(self):
         s = text("prefill.cu")
-        self.assertRegex(s, r'p->hcs_mode = \(int\) env_int\("FNX_PF_HCSPLIT", 2\)')
+        self.assertRegex(s, r'p->hcs_mode = hcs_force >= 0 \? \(int\) hcs_force : \(int\) env_int\("FNX_PF_HCSPLIT", 2\)')
         # the split runs on every card or on none, and only with the calibrated algorithm on every card (either mode)
         self.assertRegex(s, r"all = all && pf_\[c\]->hcs && pf_\[c\]->down_lt;")
         # mode 1 (exact): a pass is split only when every chunk is a whole 4096 rows, the sizes the algorithm was calibrated at
@@ -35,15 +30,15 @@ class HcSplit(unittest.TestCase):
 
     def test_nvidia_only(self):
         s = text("prefill.cu")
-        i = s.index('p->hcs_mode = (int) env_int("FNX_PF_HCSPLIT"')
-        self.assertIn("#if !FNX_HIP", s[i - 200:i])   # the AMD build never splits the read
-        self.assertIn("NCARD == 2", s[i:i + 400])
+        i = s.index('const long long hcs_force = env_int("FNX_PF_HCS_FORCE", -1)')
+        self.assertTrue(s[:i].rstrip().endswith("#if !FNX_HIP"))
+        self.assertIn("p->hcs = NCARD == 2 && p->overlap && !p->ring_sm && p->hcs_mode != 0;", s[i:s.index("#endif", i)])
         self.assertIn("CUDA::cublasLt", (ROOT.parent / "engine" / "src" / "split" / "CMakeLists.txt").read_text(encoding="utf-8"))
 
     def test_chunk_of_8192_rows_on_nvidia_only_and_sized_to_the_free_memory(self):
         e = text("engine.cu")
-        i = e.index("        rows = 8192;")
-        self.assertIn("#if !FNX_HIP", e[i - 80:i])                       # the AMD build keeps 4096
+        i = e.index("rows = q4_auto_pick || fnx_auto_pick ? 4096 : 8192;")
+        self.assertIn("#if !FNX_HIP", e[i - 140:i])                       # the AMD build keeps 4096
         self.assertIn('env_int("FNX_PF_ROWS", rows)', e)                  # set by hand: used as given
         # the sizes tried, largest first, with the bytes they take per card (measured): UD-Q4_K_XL on 2 x 48 GB keeps only 6.5 GB and must not take 8192 x 4
         # (the table is kPfPicks[] in pf_pick.hpp since #5496; engine.cu asks it through pf_pick())
@@ -58,7 +53,11 @@ class HcSplit(unittest.TestCase):
 
     def test_passes_stay_short_while_other_requests_decode(self):
         sf = (ROOT.parent / "engine" / "src" / "split" / "tools" / "sfnx.cpp").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"e\.set_pass_rows\(any_decoding\(\) \? 8192 : 0\)", sf)), 2)   # solo and batch admissions
+        self.assertRegex(sf, r"if \(!any_decoding\(\)\) \{\s+e\.set_pass_rows\(0\);")
+        self.assertRegex(sf, r"if \(!conc_adapt_ \|\| conc_pass_explicit_\) \{\s+e\.set_pass_rows\(conc_pass_rows_\);")
+        self.assertIn('env_int("FNX_Q4_CONC_ADAPT", 1)', sf)
+        self.assertIn("q4_budget_ ? budget_.pick(prompt_len, query_pf_pass_rows(e), pass_ms_)", sf)
+        self.assertIn("e.set_pass_rows(eff_rows);", sf)
         self.assertIn("void set_pass_rows(int rows)", text("engine.hpp"))
 
 
@@ -73,7 +72,8 @@ class PerFileSwitches(unittest.TestCase):
     def test_gdn_scan_is_decided_by_the_files_expert_types(self):
         k, g, m = text("kernels.cu"), text("gguf.cpp"), text("engine.cu")
         # the rule: IQ-type routed experts (the set convert_small_tensors converts) -> off; the variable overrides
-        self.assertRegex(g, r"mixed \|= kv\.second\.type == T_IQ2_S \|\| kv\.second\.type == T_IQ3_XXS \|\| kv\.second\.type == T_IQ3_S \|\| kv\.second\.type == T_Q2_0;")
+        self.assertIn("mixed |= tp == T_IQ2_XXS || tp == T_IQ2_XS || tp == T_IQ2_S || tp == T_IQ3_XXS || "
+                      "tp == T_IQ3_S || tp == T_Q2_0 || tp == T_IQ1_M;", g)
         self.assertIn("iq_experts_ = mixed;", g)
         self.assertIn("gdn_tc_set_default(!m_.g.iq_experts());", m)
         self.assertRegex(k, r'gdn_tc_env = \(int\) fnx::env_int\("FNX_PFX_GDN_TC", -1\)')
@@ -82,7 +82,7 @@ class PerFileSwitches(unittest.TestCase):
 
     def test_the_rule_in_python_terms(self):
         """The same rule as a function, over the type names a GGUF's routed experts carry (what strata_control/split_engine.py reads)."""
-        iq = {"IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0"}
+        iq = {"IQ2_XXS", "IQ2_XS", "IQ1_M", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0"}
 
         def gdn_tc(expert_types, env=None):
             if env is not None:
@@ -95,8 +95,10 @@ class PerFileSwitches(unittest.TestCase):
         self.assertTrue(gdn_tc({"IQ3_S"}, env="1"))
         self.assertFalse(gdn_tc({"Q4_K"}, env="0"))
 
-    def test_one_hop_stays_a_screen_switch(self):
-        self.assertRegex(text("engine.cu"), r'env_int\("FNX_ONEHOP", 1\) == 2')
+    def test_one_hop_defaults_on_for_fp16_only(self):
+        self.assertIn('const bool onehop = NCARD >= 2 && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;',
+                      text("engine.cu"))
+        self.assertIn('env_int("FNX_PF_HR_SMALL_1HOP", 1) != 0', text("pf_common.cuh"))
 
 
 if __name__ == "__main__":

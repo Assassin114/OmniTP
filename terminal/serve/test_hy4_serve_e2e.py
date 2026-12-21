@@ -102,18 +102,8 @@ class Hy4Serve(unittest.TestCase):
 
     @classmethod
     def stop(cls):
-        cls.out = ""
-        if cls.proc is not None and cls.proc.poll() is None:
-            cls.proc.terminate()
-            try:
-                cls.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                cls.proc.kill()
-        if cls.proc is not None:
-            try:
-                cls.out = cls.proc.stdout.read() or ""
-            except (OSError, ValueError):
-                pass
+        from tests.mock_server import stop_mock_server
+        cls.out = stop_mock_server(cls.proc, read_output=True)
         cls.proc = None
 
     def ids_of(self, text: str) -> list[int]:

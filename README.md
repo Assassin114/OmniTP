@@ -2,16 +2,31 @@
 
 **在两张 RTX 2080 Ti 22GB 上，用原生 Windows 双卡张量并行跑 512K 长上下文的本地推理引擎。**
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%20%7C%20Linux%20%E6%BA%90%E7%A0%81%E9%80%82%E9%85%8D-informational)](#硬件和平台验证)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%EF%BC%88sm__80%E2%80%93sm__120%20%E6%BA%90%E7%A0%81%EF%BC%89-76b900)](#硬件和平台验证)
 
-**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
+**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
 
 > 当前实测覆盖：Windows 11 · 双 RTX 2080 Ti 22GB（扩容版）。其他平台的状态见[硬件和平台验证](#硬件和平台验证)。
 
 OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。
+
+## OmniTP v0.3.0 · Qwen4-35B UD-IQ4_XS
+
+双 RTX 2080 Ti 22GB 走 NVLink，4×8K MTP 预填充较 v0.2.0 提高 **39.98%**，解码下降 **2.26%**。16×4K MTP 解码总吞吐 / 单路均速达到 **603.62 / 37.73 tok/s**。
+
+|路数 × 输入|草稿|预填充 (tok/s)|解码总速 / 单路 (tok/s)|平均 TTFT (ms)|较 v0.2.0 预填充 / 解码|对 llama.cpp 预填充 / 解码|
+|---|---|---:|---:|---:|---:|---:|
+|1×8K|DFlash2|4263.56|239.36 / 239.36|1930.59|+6.34% / -2.12%|1.61× / 3.25×|
+|4×8K|MTP|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|2.23× / 2.63×|
+|8×4K|MTP|2981.08|512.17 / 64.02|1373.58|—|—|
+|16×4K|MTP|2862.46|603.62 / 37.73|1430.53|—|—|
+
+OmniTP 顺序接入，解码取全重叠窗口。同机 llama.cpp v1.2.0（b13368，CUDA 13.5）同时发出请求、自回归解码，倍数包含这些差异。— 表示缺少对照。桌面活跃与旧版锁屏条件不同，Flash-Next 20 项可比解码变化中位数为 −2.24%。部分 HostRing 和多路输出有差异。[查看 41 项结果、协议及一致性](docs/BENCHMARKS_V030_2080TI.md)。
+
+![Qwen4 MTP 并发解码总速与单路均速](docs/media/omnitp/v030-qwen4-zh.svg)
 
 ## v0.2.0 核心升级与实测亮点
 
@@ -173,13 +188,13 @@ NVLink、64K 池、单路输入 8K、生成 256 词元。
 
 ## 快速开始
 
-### 路径 A · 下载 Windows 绿色包（双卡 sm_75）
+### 路径 A · Windows 绿色包（双卡 sm_75）
 
-安装 Python 3.10+ 和支持 CUDA 13.5 的 NVIDIA 驱动。包内已附 CUDA 与 Visual C++ 运行库，无需克隆仓库，也无需安装 CUDA Toolkit 或 Visual Studio。在 v0.2.0 压缩包所在目录打开 PowerShell。
+安装 Python 3.10+ 和支持 CUDA 13.5 的 NVIDIA 驱动。包内已附 CUDA 与 Visual C++ 运行库，无需克隆仓库，也无需安装 CUDA Toolkit 或 Visual Studio。从源码构建后可在仓库根目录运行 `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0` 打包。已有压缩包时，在包所在目录打开 PowerShell。
 
 ```powershell
-Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
-Set-Location .\OmniTP-v0.2.0
+Expand-Archive -LiteralPath .\OmniTP-v0.3.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.3.0
+Set-Location .\OmniTP-v0.3.0
 ```
 
 跳过路径 B，在解压目录继续执行下方“下载模型并启动”。包内 `QUICKSTART.txt` 也列出了操作步骤。
@@ -269,7 +284,7 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 
 这个脚本固定使用 INT8 KV 和 `--spec 4`。无草稿用例的引擎参数和 llama-bench 命令见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
 
-在仓库根目录运行 `python tools/render_readme_charts.py`，即可仅凭仓库数据重绘全部 12 张中英文 SVG。60 项正式实测记录已公开。 [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
+在仓库根目录运行 `python tools/render_readme_charts.py`，即可仅凭仓库数据重绘v0.1.0 的 12 张中英文 SVG 和基于 [v0.3.0 矩阵](docs/benchmarks/v030-matrix.csv) 的两张新图。60 项正式实测记录已公开。 [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
 
 ## 硬件和平台验证
 
@@ -323,4 +338,4 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 
 OmniTP 使用 [MIT 协议](LICENSE)，感谢 [Niko1221/Strata](https://github.com/Niko1221/Strata) 和 [johnfink8/sfnx](https://github.com/johnfink8/sfnx)。
 
-[工程与维护说明](OMNITP.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)
+[工程与维护说明](OMNITP.md) · [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)

@@ -32,10 +32,19 @@ def stage_body(name):
 
 class Kit(unittest.TestCase):
     def test_shell_syntax(self):
-        if not BASH:
+        bash = BASH
+        # System32/bash.exe launches WSL and cannot read native Windows paths.
+        # MinGit ships GNU Bash under the name sh.exe.
+        if os.name == "nt" and (not bash or Path(bash).parent.name.lower() == "system32"):
+            git = shutil.which("git")
+            if git:
+                sh = Path(git).resolve().parents[1] / "usr" / "bin" / "sh.exe"
+                if sh.is_file() and b"GNU bash" in subprocess.run([sh, "--version"], capture_output=True).stdout:
+                    bash = str(sh)
+        if not bash:
             self.skipTest("no bash")
         for f in KIT.glob("*.sh"):
-            r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
+            r = subprocess.run([bash, "-n", str(f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, "%s: %s" % (f.name, r.stderr))
 
     def test_python_files_parse(self):

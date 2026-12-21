@@ -54,10 +54,19 @@ class VersionBump(unittest.TestCase):
 
     def test_the_documents_that_state_the_current_version_agree(self):
         self.assertIn("Version 0.2.27, engine 0.1.74.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
-        for name in ("README.md", "docs/lang/README.de.md", "docs/lang/README.es.md", "docs/lang/README.fr.md", "docs/lang/README.ja.md", "docs/lang/README.pl.md", "docs/lang/README.pt-BR.md", "docs/lang/README.zh-CN.md"):
+        for name in ("docs/lang/README.de.md", "docs/lang/README.es.md", "docs/lang/README.fr.md", "docs/lang/README.ja.md", "docs/lang/README.pl.md", "docs/lang/README.pt-BR.md", "docs/lang/README.zh-CN.md"):
             text = (ROOT.parent / name).read_text(encoding="utf-8")
             self.assertRegex(text, r"Strata-0[.]2[.][0-9]+-", name)       # (the restyled READMEs state the app version through the download buttons; their owner moves them to the release)
             self.assertNotIn("Strata-0.2.2-", text, name)
+
+    def test_omnitp_package_and_version_badges_agree(self):
+        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+        version = re.search(r"badge/version-(v\d+\.\d+\.\d+)-", readme).group(1)
+        for name in ("README.md", "README_EN.md"):
+            text = (ROOT.parent / name).read_text(encoding="utf-8")
+            self.assertIn(f"badge/version-{version}-", text)
+            self.assertIn(f"OmniTP-{version}-win64-", text)
+            self.assertIn(rf"-Version {version} -OutDir ..\OmniTP-release-packages\{version}", text)
 
     def test_version_prints_the_product_and_the_build(self):
         done = subprocess.run([sys.executable, str(ROOT / "strata.py"), "--version"], capture_output=True, text=True, cwd=str(ROOT),

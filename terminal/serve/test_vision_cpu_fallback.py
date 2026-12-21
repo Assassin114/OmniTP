@@ -64,13 +64,11 @@ class Fallback(unittest.TestCase):
         self.addCleanup(self.stop_all)
 
     def stop_all(self):
+        from tests.mock_server import stop_mock_server
         for p in self.procs:
-            if p.poll() is None:
-                p.kill()
-            p.wait(timeout=10)
-            for stream in (p.stdin, p.stdout):
-                with contextlib.suppress(OSError, ValueError):
-                    stream.close()
+            stop_mock_server(p)
+            with contextlib.suppress(OSError, ValueError):
+                p.stdin.close()
         for f in self.logs:
             with contextlib.suppress(OSError):
                 f.close()
@@ -147,7 +145,7 @@ class Fallback(unittest.TestCase):
         v = self.vision("""
             print("ERR cannot load the vision encoder x.gguf", flush=True)
             sys.exit(1)
-        """, self.READY)
+        """, self.READY, env={"CUDA_VISIBLE_DEVICES": "0"})
         error, said = self.start(v)
         self.assertIsNone(error)
         self.assertTrue(v.on_cpu)

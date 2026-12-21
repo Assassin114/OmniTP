@@ -8,7 +8,8 @@
   Linux 用 [scripts/build_omnitp.sh](scripts/build_omnitp.sh)。
 - 构建在 `../OmniTP-build/` 生成统一入口 `omnitp.exe`（Linux 为 `omnitp`）和 `engines/` 模块目录。入口根据 GGUF 几何和显卡 P2P 自动选择模型和传输。
 - 部署服务时，从 [configs/](configs/) 选 `omnitp-win.json` 或 `omnitp-linux.json`，用 [scripts/export_tokenizer.py](scripts/export_tokenizer.py) 导出分词器，再运行 [scripts/serve_omnitp.py](scripts/serve_omnitp.py)。显式传输模板仍可用。
-- 用 [scripts/package_omnitp.ps1](scripts/package_omnitp.ps1) 生成 v0.2.0 Windows 绿色包，指定 `-OutDir ..\OmniTP-release-packages\v0.2.0` 隔离旧版校验清单。解压后无需克隆仓库。包内的 `runtime/` 由启动器加入引擎的运行路径。
+- [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md)覆盖 41 项。双 RTX 2080 Ti 22GB、NVLink，Qwen4 UD-IQ4_XS 4×8K MTP 预填充 3134.19 tok/s，解码总速 / 单路 426.33 / 106.58 tok/s，平均 TTFT 2612.95 ms。较 v0.2.0 预填充 +39.98%，解码 -2.26%。相对同机 llama.cpp v1.2.0（b13368）预填充 / 解码为 2.23× / 2.63×。引用时注明顺序接入与同时发出、投机与自回归的差异。
+- 用 `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0` 生成 [Windows 绿色包](scripts/package_omnitp.ps1)，隔离旧版校验清单。解压后无需克隆仓库。包内的 `runtime/` 由启动器加入引擎的运行路径。
 - 读 [README.md](README.md) 或 [README_EN.md](README_EN.md) 查看使用步骤与平台验证状态，
   读 [OMNITP.md](OMNITP.md) 查看引擎设计与维护流程。
 - 引用 Qwen4 / HostRing DFlash2、`--batch 4 --spec 0`、`--kv-expand-reserve-mib` 和 Flash-Next 预填充时，核对 [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)。绿色包用 `scripts/dflash2_pack.py` 转换草稿，Qwen4 词表为 `data/draft_vocab_qwen_64k.bin`。

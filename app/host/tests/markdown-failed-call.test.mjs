@@ -17,6 +17,8 @@ const bundle = await build({
   } }],
 });
 const mod = { exports: {} };
+// Select the English summary even when Node inherits another system locale.
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'en', languages: ['en'] }, configurable: true });
 new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
 const { html, continuesParagraph, failedCall } = mod.exports;
 const count = (out, re) => (out.match(re) ?? []).length;

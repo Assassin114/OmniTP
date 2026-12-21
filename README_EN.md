@@ -2,16 +2,31 @@
 
 **A local inference engine that runs 512K-context models with native Windows two-GPU tensor parallelism on a pair of RTX 2080 Ti 22GB cards.**
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20Verified%20%7C%20Linux%20Source-informational)](#hardware-and-platform-validation)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20Verified%20%28sm__80%E2%80%93sm__120%20Source%29-76b900)](#hardware-and-platform-validation)
 
-[简体中文](README.md) · **English** · [Benchmarks](#benchmarks-dual-rtx-2080-ti-22gb) · [Quick start](#quick-start) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
+[简体中文](README.md) · **English** · [Benchmarks](#benchmarks-dual-rtx-2080-ti-22gb) · [Quick start](#quick-start) · [v0.3.0 results](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
 
 > Measured so far on: Windows 11 · dual RTX 2080 Ti 22GB (VRAM-modded). Other platforms: see [hardware and platform validation](#hardware-and-platform-validation).
 
 OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL.
+
+## OmniTP v0.3.0 · Qwen4-35B UD-IQ4_XS
+
+On two RTX 2080 Ti 22GB cards with NVLink, 4×8K MTP prefill rose **39.98%** from v0.2.0. Decode fell **2.26%**. At 16×4K, MTP delivered **603.62 / 37.73 tok/s** (total / per request).
+
+|Requests × input|Draft|Prefill (tok/s)|Decode total / per request (tok/s)|Mean TTFT (ms)|Prefill / decode vs v0.2.0|Prefill / decode vs llama.cpp|
+|---|---|---:|---:|---:|---:|---:|
+|1×8K|DFlash2|4263.56|239.36 / 239.36|1930.59|+6.34% / -2.12%|1.61× / 3.25×|
+|4×8K|MTP|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|2.23× / 2.63×|
+|8×4K|MTP|2981.08|512.17 / 64.02|1373.58|—|—|
+|16×4K|MTP|2862.46|603.62 / 37.73|1430.53|—|—|
+
+OmniTP admitted requests sequentially and measured decode during full overlap. The same machine ran llama.cpp v1.2.0 (b13368, CUDA 13.5) with simultaneous arrivals and autoregressive decoding. Ratios include these differences. A dash marks a missing comparison. With an active desktop versus a locked screen, Flash-Next median decode changed by −2.24% across 20 matched cases. Some HostRing and concurrent outputs differed. [All 41 runs, protocols and output checks](docs/BENCHMARKS_V030_2080TI.md).
+
+![Qwen4 MTP total and per-request decode](docs/media/omnitp/v030-qwen4-en.svg)
 
 ## What's new in v0.2.0
 
@@ -173,13 +188,13 @@ NVLink, 64K pool, one 8K prompt, and 256 generated tokens.
 
 ## Quick start
 
-### Path A · Download the portable Windows package (dual-GPU sm_75)
+### Path A · Portable Windows package (dual-GPU sm_75)
 
-Install Python 3.10+ and an NVIDIA driver compatible with CUDA 13.5. The archive includes the CUDA and Visual C++ runtimes. No Git checkout, CUDA Toolkit or Visual Studio is needed. From the folder containing the v0.2.0 archive, run in PowerShell:
+Install Python 3.10+ and an NVIDIA driver compatible with CUDA 13.5. The archive includes the CUDA and Visual C++ runtimes. No Git checkout, CUDA Toolkit or Visual Studio is needed. To package a v0.3.0 build from the repository root, run `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0`. If you already have the archive, run the following in PowerShell from its folder:
 
 ```powershell
-Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
-Set-Location .\OmniTP-v0.2.0
+Expand-Archive -LiteralPath .\OmniTP-v0.3.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.3.0
+Set-Location .\OmniTP-v0.3.0
 ```
 
 Skip Path B and continue below from this extracted folder. See `QUICKSTART.txt` for an offline copy of the instructions.
@@ -269,7 +284,7 @@ For the 4 × 256K HostRing run, set `OMNITP_TRANSPORT=hostring` and use a differ
 
 The harness always uses INT8 KV and `--spec 4`. The engine arguments for the no-drafting cases and the llama-bench command are in the [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md).
 
-Run `python tools/render_readme_charts.py` from the repository root to regenerate all 12 bilingual SVG charts using only repository data. All 60 official measurements are public. [Concurrency matrix CSV](docs/benchmarks/v010-conc-matrix.csv)
+Run `python tools/render_readme_charts.py` from the repository root to regenerate the 12 v0.1.0 SVGs and two charts from the [v0.3.0 matrix](docs/benchmarks/v030-matrix.csv) using only repository data. All 60 official measurements are public. [Concurrency matrix CSV](docs/benchmarks/v010-conc-matrix.csv)
 
 ## Hardware and platform validation
 
@@ -323,4 +338,4 @@ Please include six items in a community report:
 
 OmniTP uses the [MIT license](LICENSE) and builds on [Niko1221/Strata](https://github.com/Niko1221/Strata) and [johnfink8/sfnx](https://github.com/johnfink8/sfnx).
 
-[Engineering and maintenance](OMNITP.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)
+[Engineering and maintenance](OMNITP.md) · [v0.3.0 results](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)

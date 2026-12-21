@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (474)
+## Switches you can turn on (475)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -43,6 +43,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_CKPT_REREAD` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md), [PROMPT_CACHE_TAIL.md](PROMPT_CACHE_TAIL.md) |
 | `STRATA_CKPT_THREADS` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_CKPT_VRAM_SLOTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_COALESCE_DIAG` | number | NVIDIA and AMD | - |
 | `STRATA_COLD_OVERLAP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
 | `STRATA_COLD_TRACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -762,7 +763,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## OmniTP 模型加载、预填充、解码与显存设置（104）
+## OmniTP 模型加载、预填充、解码与显存设置（171）
 
 | 环境变量 | 默认值 | 可选值 | 作用 |
 |---|---|---|---|
@@ -802,7 +803,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DF2_FP16_KV` | `0` | 0 / 1 | 拆分引擎以半精度保存草稿环形键值缓存，不改变主模型缓存。 |
 | `FNX_DF2_SM75_TC_ATTN` | `单槽且满足条件时为 1，其余 0` | 0 / 1 | SM75 使用张量核心计算 DFlash2 草稿注意力。隐藏宽度为 2048 或 2560、单槽且未启用双卡草稿时默认开启。 |
 | `FNX_DF2_TRACE` | `0` | 0 / 1 | 跟踪草稿请求、实际合批槽数与耗时。 |
-| `FNX_DF2_DUAL_GPU` | `0` | 0 / 1 | 双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。 |
+| `FNX_DF2_DUAL_GPU` | `0` | 0 / 1 / auto | 双卡草稿。auto 按第二张卡可用显存和预留量决定。 |
 | `FNX_DF2_COST_V2` | `0` | 0 / 1 | 按固定开销和新增路数估算多路草稿成本。 |
 | `FNX_DF2_PER_LANE_MS` | `0.5` | 毫秒 | 初始估计每增加一路的草稿成本。 |
 | `FNX_DF2_LAYOUT_CUTOFF` | `0` | 0 / 1 | 按验证行布局提前截断低收益草稿。 |
@@ -811,7 +812,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_MTP_GRAPH_CHAIN` | `0` | 0 / 1 | 贪心多步草稿共用一次图启动。需词表和显存满足条件。 |
 | `FNX_MTP_GRAPH_CHAIN_MAX_VOCAB` | `131072` | 至少 1024 | 大于此词数的草稿跳过链式图。 |
 | `FNX_MTP_RESYNC` | `0` | 0 / 1 | 并发解码时重新同步失步的草稿状态。 |
-| `FNX_CONC_ADAPT` | `sm_75 双卡 Flash-Next 动态池专家溢出时为 1，其余为 0` | 0 / 1 | 并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。 |
+| `FNX_CONC_ADAPT` | `sm_75 双卡 Flash-Next 动态池专家溢出时为 1，其余为 0` | 0 / 1 | 并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。 Qwen4 开启 FNX_Q4_CONC_ADAPT 时会自动启用。 |
 | `FNX_PRECAP` | `NVIDIA 为 0，AMD 为 1` | 0 / 1 | 预捕获常用多路验证图。 |
 | `FNX_CAPTURE_AFTER` | `NVIDIA 为 0，AMD 为 2` | 非负整数 | 延迟捕获新布局，减少一次性图。 |
 | `FNX_PRECAP_GRAPHS` | `64` | 正整数 | 多路预捕获图缓存上限。 |
@@ -843,16 +844,16 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DF2_SM75_TC_GEMM` | `0` | 0 / 1 | SM75 使用 INT8 张量核心计算符合尺寸要求的 DFlash2 矩阵乘法。 |
 | `FNX_DF2_SM75_Q4_TUNE` | `0` | 0 / 1 | 在具有 68 个 SM 的 SM75 上调整 DFlash2 的 Q4 矩阵乘法分段。 |
 | `FNX_DF2_SMALL_TUNE` | `0` | 0 / 1 | DFlash2 的卷积、归一化与量化融合核使用 256 个线程。 |
-| `FNX_DF2_AUTO_VOCAB` | `0` | 0 / 1 | 主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。 |
+| `FNX_DF2_AUTO_VOCAB` | `0` | 0 / 1 / off / full / 96k / 128k / bilingual / union | 自动选择可用的草稿词表。full 关闭自动选择，显式路径优先。 |
 | `FNX_RESIDENCY_DRAFT_GATE` | `0` | 0 / 1 | 按实时专家驻留率限制并发投机路数。低于设定门限时使用低驻留上限，其余低于 85% 时最多四路。 |
 | `FNX_DRAFT_MIN_RESIDENCY` | `0.55` | 0 … 1 | 并发投机限流和跳过 MTP 加载使用的驻留率下限。 |
 | `FNX_LOW_RES_DRAFT_SLOTS` | `1` | 0 … 16 | 低于驻留率门限时的投机路数上限，不超过原有上限。 |
 | `FNX_MTP_SKIP_LOW_RESIDENCY` | `满足条件时为 1，其余为 0` | 0 / 1 | 配置至少四槽且估算驻留率低于门限时跳过 MTP 加载，该进程即使仅剩一路也不再使用 MTP。仅 SM75 双卡 Flash-Next 混合 Q4（GGUF 类型 15，首层门控专家 Q4_K、下投影 Q5_1）、四槽、--spec 4、--lookup 0 且未指定草稿词表时默认开启。显式设置 FNX_BATCH_DRAFT_MAX_SLOTS 或显式关闭 FNX_RESIDENCY_DRAFT_GATE 时不跳过。 |
 | `FNX_ROWCOST_COLD_INIT` | `0` | 0 / 1 | 按未驻留专家比例和槽大小估算并发验证成本，启用冷启动拟合和探索退避。 |
 | `FNX_DF2_EMA_PURE` | `0` | 0 / 1 | 仅用 DFlash2 草稿核心耗时更新成本估计，排除延迟补算等开销。 |
-| `FNX_ROLLING_SUFFIX` | `0` | 0 / 1 | 查表长度大于零时使用滚动后缀索引。 |
+| `FNX_ROLLING_SUFFIX` | `0` | 0 / 1 / auto | 滚动后缀匹配。auto 按最短上下文阈值启用，需开启查找。 |
 | `FNX_SUFFIX_MIN_MATCH` | `4` | 3 … 64 | 滚动后缀至少匹配的词元数。 |
-| `FNX_SUFFIX_COLD_CAP` | `1` | 0 / 1 | 仅用于滚动后缀。驻留率低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。 |
+| `FNX_SUFFIX_COLD_CAP` | `0` | 0 / 1 | 后缀匹配按驻留率限制草稿。低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。 |
 | `FNX_WINDOW_SUBMIT75` | `0` | 0 / 1 | 每 200 个图执行窗口报告提交、显卡计算、卡间耗时差、唤醒间隔和窗口间隔的均值。 |
 | `FNX_PF_MOE_HMMA75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家矩阵乘法使用 HMMA.1688 和 ldmatrix。 |
 | `FNX_PF_MOE_TILE75` | `1` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。预填充专家短任务使用紧凑分块。 |
@@ -870,4 +871,71 @@ The engine flags named here are provisional until the engine's own list is final
 | `FNX_DENSE_IMMA_LOWQ` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。直接读取 Q3_K 和 IQ4_XS 稠密权重，跳过 Q8 重量化，可能改变输出。 |
 | `FNX_DENSE_Q8_COMPACT` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。以无损码表压缩稠密 Q8，优先于 FNX_DENSE_IMMA_LOWQ。 |
 | `FNX_DENSE_RESIDENCY_AUTO` | `0` | 0 / 1 | 仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。 |
+| `FNX_Q8_KV_GUARD` | `1` | 0 / 1 | 为 Q8 预填充预留 KV 扩容空间。 |
+| `FNX_PF_DYN_PASS` | `1` | 0 / 1 | 根据显存预算动态选择预填充分块。 |
+| `FNX_Q4_CONC_ADAPT` | `1` | 0 / 1 | 按时间预算调整 Qwen4 并发接入时的预填充与解码间隔。FNX_CONC_DECODE_STEPS 在此预算开启时默认为 1，否则为 2。 |
+| `FNX_Q4_ATTN_SMEM_REUSE` | `1` | 0 / 1 | Qwen4 提示注意力复用共享内存。 |
+| `FNX_PF_HR_SPLIT_NK1` | `1` | 0 / 1 | 双卡 HostRing 对符合条件的单块提示拆分流水，重叠传输与计算。 |
+| `FNX_PF_HR_SMALL_1HOP` | `1` | 0 / 1 | 双卡 HostRing 小块走单跳传输。 |
+| `FNX_CKPT_ASYNC` | `0` | 0 / 1 | 异步传输检查点。未指定 FNX_PINNED_CACHE_MIB 时，开启后默认 512 MiB，关闭时为 0。 |
+| `FNX_COLD_STAGE_SPLIT` | `0` | 0 / 1 | 拆分冷专家暂存区。 |
+| `FNX_CONC_PASS_MS` | `500` | 正整数 | Qwen4 自适应接入的预填充时间预算（毫秒）。 |
+| `FNX_CPU_COLD_HYBRID_MAX` | `0` | 0/1/2 | 混合执行时交给 CPU 的冷专家上限。 |
+| `FNX_DENSE_COMPACT_DOUBLE_ROWS` | `继承FNX_DENSE_Q8_COMPACT_V2（默认 0）` | 0 / 1 | 紧凑矩阵每次处理双行。 |
+| `FNX_DENSE_COMPACT_FUSE` | `继承FNX_DENSE_Q8_COMPACT_V2（默认 0）` | 0 / 1 | 融合紧凑矩阵计算。 |
+| `FNX_DENSE_COMPACT_POLICY` | `继承FNX_DENSE_Q8_COMPACT_V2（默认 0）` | 0 / 1 | 依据形状选择紧凑矩阵内核。 |
+| `FNX_DENSE_COMPACT_PREFILL` | `继承FNX_DENSE_Q8_COMPACT_V2（默认 0）` | 0 / 1 | 在预填充中使用紧凑权重。 |
+| `FNX_DENSE_COMPACT_QK` | `0` | 0 / 1 | 启用精确紧凑权重转换。 |
+| `FNX_DENSE_COMPACT_SPLIT` | `继承FNX_DENSE_Q8_COMPACT_V2（默认 0）` | 0 / 1 | 拆分紧凑矩阵计算。 |
+| `FNX_DENSE_PACK_SIMD` | `1` | 0 / 1 | 仅在使用紧凑打包且支持 AVX2/F16C 时加速 Q4_K、Q5_K、Q6_K 转换。 |
+| `FNX_DENSE_PACK_THREADS` | `1` | 1–32 | 紧凑打包线程上限，开启 FNX_DENSE_Q8_COMPACT_V2 或 FNX_DENSE_COMPACT_QK 时默认 8。 |
+| `FNX_DENSE_Q8_COMPACT_V2` | `0` | 0 / 1 | 启用第二版紧凑权重路径及配套内核。 |
+| `FNX_DF2_ADMIT_WARM` | `0` | 0 / 1 | 接入时预热 DFlash2。 |
+| `FNX_DF2_ALIGN4_PENALTY_MS` | `4.0` | 非负数 | DFlash2 长上下文对齐决策的代价（毫秒）。 |
+| `FNX_DF2_ASYNC_CTX` | `0` | 0 / 1 | 异步处理 DFlash2 上下文。 |
+| `FNX_DF2_COLD_ADAPT` | `0` | 0 / 1 | 冷专家溢出时允许自适应调节草稿。 |
+| `FNX_DF2_COMPACT_CTX` | `0` | 0 / 1 | 批量草稿使用紧凑上下文。 |
+| `FNX_DF2_CONV_TREE_RED` | `0` | 0 / 1 | DFlash2 卷积使用树形归约。 |
+| `FNX_DF2_DUAL_RESERVE_MIB` | `4096` | 非负整数 | 双卡草稿自动决策为第二张卡保留的显存（MiB）。 |
+| `FNX_DF2_GREEDY_TOP1` | `0` | 0 / 1 | 贪心草稿只选最高分候选。 |
+| `FNX_DF2_LONG_CTX_ALIGN4` | `0` | 0 / 1 | 长上下文优先按四行对齐草稿验证。 |
+| `FNX_DF2_LONG_CTX_POS` | `32768` | ≥1024 | 启用长上下文对齐的位置阈值。 |
+| `FNX_DF2_MASK_GRAPH_CACHE` | `0` | 0 / 1 | 按活动掩码缓存批量草稿图。 |
+| `FNX_DF2_MULTI_GRAPH_CACHE` | `0` | 0 / 1 | 多路草稿启用验证图缓存配置。 |
+| `FNX_DF2_PRECAP_GRAPHS` | `128` | 正整数 | 多路草稿图缓存启用时的预捕获上限。 |
+| `FNX_DF2_Q4_HEAD` | `0` | 0 / 1 | 将 Q8 草稿输出头转换为 Q4。 |
+| `FNX_DF2_SM75_BATCH_TC` | `0` | 0 / 1 | SM75 批量草稿使用张量核心。 |
+| `FNX_DF2_TP2_HEAD_BIAS` | `未设置（对半）` | 0 / off / symmetric / auto / 0.5–1 | 指定第二张卡承担的输出头比例，auto 按可用显存调整。 |
+| `FNX_DRAFT_MID_RESIDENCY` | `0.82` | 0–1 | 草稿中等驻留率阈值，下限为最小驻留率。 |
+| `FNX_EC_2HIT` | `0` | 0 / 1 | 专家缓存使用二次命中策略。 |
+| `FNX_GRAPH_IO_PACK` | `0` | 0 / 1 | 合并图输入输出传输。 |
+| `FNX_MID_RES_CUTOFF_SLOTS` | `6` | 1–MAX_SLOTS | 中等驻留率下限制草稿的槽数阈值。 |
+| `FNX_MOE_FUSE_SWIGLU_FP16` | `0` | 0 / 1 | 融合专家半精度 SwiGLU。 |
+| `FNX_PF_CPU_COLD_FP16` | `0` | 0 / 1 | 预填充时 CPU 冷专家启用半精度路径。 |
+| `FNX_PF_HCS_FORCE` | `-1` | -1/0/1/2 | 强制预填充 HCS 分割模式，-1 沿用 FNX_PF_HCSPLIT。 |
+| `FNX_PF_HC_TRIM_IO` | `0` | 0 / 1 | 缩减预填充 HC 读写，开启检查时无效。 |
+| `FNX_PF_LOOKAHEAD_FILTER` | `0` | 0 / 1 | 按前瞻信息过滤预填充候选。 |
+| `FNX_PF_LOOKAHEAD_PCT` | `70` | 0–100 | 前瞻过滤百分比。 |
+| `FNX_PF_PASS_TRACE` | `0` | 0 / 1 | 输出预填充分块决策日志。 |
+| `FNX_PF_Q2_MAX_PASS` | `2` | 1/2/4 | Q2 自动驻留策略的最大分块数。 |
+| `FNX_PF_REFILL_WEIGHT` | `1.0` | 0–1000 | 暂存区回填代价权重。 |
+| `FNX_PF_ROUTE_HIST` | `0` | 0 / 1 | 使用直方图统计专家路由。 |
+| `FNX_PF_STAGE_REFILL` | `0` | 0 / 1 | 预填充时回填暂存区。 |
+| `FNX_PF_XPASS_PREFETCH` | `0` | 0 / 1 | 跨预填充块预取。 |
+| `FNX_Q4_MOE_COMPACT` | `0` | 0 / 1 | Qwen4 使用紧凑专家计算。 |
+| `FNX_Q4_MOE_HMMA1688` | `0` | 0 / 1 | Qwen4 专家门控与下投影启用 HMMA1688。 |
+| `FNX_Q4_MOE_HMMA1688_DOWN` | `继承FNX_Q4_MOE_HMMA1688（默认 0）` | 0 / 1 | 下投影单独选择 HMMA1688。 |
+| `FNX_Q4_MOE_HMMA1688_GATE` | `继承FNX_Q4_MOE_HMMA1688（默认 0）` | 0 / 1 | 门控单独选择 HMMA1688。 |
+| `FNX_Q4_Q8_VEC` | `0` | 0 / 1 | Qwen4 预填充使用 Q8 向量化内核。 |
+| `FNX_Q8_KV_GUARD_POS` | `4096` | 0–262144 | KV 保护预留的位置数。 |
+| `FNX_QSA_GRID_TRIM` | `0` | 0 / 1 | 缩小 QSA 计算网格。 |
+| `FNX_QSA_PF_PAR_SELECT` | `0` | 0 / 1 | 预填充时并行选择 QSA 候选。 |
+| `FNX_RESIDENCY_AUTO_FULL` | `0` | 0 / 1 | Flash-Next Q2 自动尝试专家全驻留。 |
+| `FNX_ROLLING_SUFFIX_MIN_CTX` | `8192` | 非负整数 | 滚动后缀匹配最短上下文，显式开启模式默认 0，自动模式默认 8192。 |
+| `FNX_SNAP_TRIM` | `0` | 0 / 1 | 指针轮转回滚时缩减验证快照。 |
+| `FNX_SUFFIX_CURSOR_HINT` | `0` | 0 / 1 | 后缀匹配复用游标提示。 |
+| `FNX_VERIFY_ROWS_CAPTURE_AFTER` | `继承FNX_CAPTURE_AFTER` | 非负整数 | 捕获验证行布局图之前的等待次数。 |
+| `FNX_VERIFY_ROWS_LRU` | `0` | 非负整数 | 验证图最近最少使用缓存容量，0 关闭专用缓存。 |
+| `FNX_WAIT_EVENT_SYNC` | `0` | 0 / 1 | 预填充等待采用事件同步。 |
+| `STRATA_COALESCE_DIAG` | `0` | 0 / 1 | 输出合并预读和接入调度诊断。 |
 

@@ -3833,6 +3833,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COALESCE_DIAG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/split/src/engine_common.cu",
+     "line": 1550,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    },
+    {
+     "file": "engine/src/split/src/prefill.cu",
+     "line": 2530,
+     "backend": "cuda-hip",
+     "fn": "env_flag"
+    },
+    {
+     "file": "engine/src/split/tools/sfnx.cpp",
+     "line": 551,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "omnitp",
+   "note": "输出合并预读和接入调度诊断。",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COLD_OVERLAP",
    "backends": [
     "cuda-hip"
@@ -71863,8 +71903,8 @@
    "family": "omnitp",
    "status": "opt-in",
    "default": "0",
-   "values": "0 / 1",
-   "note": "双卡多槽时按槽分配两套草稿模型，增加显存占用，关闭输出头分片。",
+   "values": "0 / 1 / auto",
+   "note": "双卡草稿。auto 按第二张卡可用显存和预留量决定。",
    "where": {
     "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_DUAL_GPU\""
    }
@@ -71972,7 +72012,7 @@
    "status": "default",
    "default": "sm_75 双卡 Flash-Next 动态池专家溢出时为 1，其余为 0",
    "values": "0 / 1",
-   "note": "并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。",
+   "note": "并发预填充时，专家未全部驻留则提高分块行数至预填充上限。显式开启时全驻留模型按输入长度分档。显式 FNX_CONC_PASS_ROWS 和 FNX_FORCE_PASS_ROWS 优先。分块变化可能改变输出。 Qwen4 开启 FNX_Q4_CONC_ADAPT 时会自动启用。",
    "where": {
     "engine/src/split/tools/sfnx.cpp": "\"FNX_CONC_ADAPT\""
    }
@@ -72355,8 +72395,8 @@
    "family": "omnitp",
    "status": "opt-in",
    "default": "0",
-   "values": "0 / 1",
-   "note": "主模型词表为 248320 行时，DFlash2 自动查找有效的 64000 行中英双语词表。显式 --draft-vocab 优先。",
+   "values": "0 / 1 / off / full / 96k / 128k / bilingual / union",
+   "note": "自动选择可用的草稿词表。full 关闭自动选择，显式路径优先。",
    "where": {
     "engine/src/split/tools/draft_vocab_auto.hpp": "\"FNX_DF2_AUTO_VOCAB\""
    }
@@ -72441,8 +72481,8 @@
    "family": "omnitp",
    "status": "opt-in",
    "default": "0",
-   "values": "0 / 1",
-   "note": "查表长度大于零时使用滚动后缀索引。",
+   "values": "0 / 1 / auto",
+   "note": "滚动后缀匹配。auto 按最短上下文阈值启用，需开启查找。",
    "where": {
     "engine/src/split/src/rolling_suffix.hpp": "\"FNX_ROLLING_SUFFIX\""
    }
@@ -72463,10 +72503,10 @@
    "name": "FNX_SUFFIX_COLD_CAP",
    "kind": "env",
    "family": "omnitp",
-   "status": "default",
-   "default": "1",
+   "status": "opt-in",
+   "default": "0",
    "values": "0 / 1",
-   "note": "仅用于滚动后缀。驻留率低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。",
+   "note": "后缀匹配按驻留率限制草稿。低于 85% 时最多送验六词，低于 55% 时至少匹配六词且最多送验四词。",
    "where": {
     "engine/src/split/src/rolling_suffix.hpp": "\"FNX_SUFFIX_COLD_CAP\""
    }
@@ -72673,6 +72713,832 @@
    "note": "仅限 Flash-Next 的 CUDA SM75 引擎。单次装载时先分配预填充缓冲，再按稠密压缩节省量下调默认 3 GiB 专家内存预算，每卡留 32 MiB 余量。显式预算和自动估算优先。",
    "where": {
     "engine/src/split/src/model.cpp": "\"FNX_DENSE_RESIDENCY_AUTO\""
+   }
+  },
+  {
+   "name": "FNX_Q8_KV_GUARD",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "为 Q8 预填充预留 KV 扩容空间。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_Q8_KV_GUARD\"",
+    "engine/src/split/src/prefill.cu": "\"FNX_Q8_KV_GUARD\""
+   }
+  },
+  {
+   "name": "FNX_PF_DYN_PASS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "根据显存预算动态选择预填充分块。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_DYN_PASS\"",
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_DYN_PASS\""
+   }
+  },
+  {
+   "name": "FNX_Q4_CONC_ADAPT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "按时间预算调整 Qwen4 并发接入时的预填充与解码间隔。FNX_CONC_DECODE_STEPS 在此预算开启时默认为 1，否则为 2。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_Q4_CONC_ADAPT\"",
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_Q4_CONC_ADAPT\""
+   }
+  },
+  {
+   "name": "FNX_Q4_ATTN_SMEM_REUSE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "Qwen4 提示注意力复用共享内存。",
+   "where": {
+    "engine/src/split/src/attn_prompt.cuh": "\"FNX_Q4_ATTN_SMEM_REUSE\""
+   }
+  },
+  {
+   "name": "FNX_PF_HR_SPLIT_NK1",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "双卡 HostRing 对符合条件的单块提示拆分流水，重叠传输与计算。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_HR_SPLIT_NK1\""
+   }
+  },
+  {
+   "name": "FNX_PF_HR_SMALL_1HOP",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "双卡 HostRing 小块走单跳传输。",
+   "where": {
+    "engine/src/split/src/pf_common.cuh": "\"FNX_PF_HR_SMALL_1HOP\""
+   }
+  },
+  {
+   "name": "FNX_CKPT_ASYNC",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "异步传输检查点。未指定 FNX_PINNED_CACHE_MIB 时，开启后默认 512 MiB，关闭时为 0。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_CKPT_ASYNC\""
+   }
+  },
+  {
+   "name": "FNX_COLD_STAGE_SPLIT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "拆分冷专家暂存区。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_COLD_STAGE_SPLIT\""
+   }
+  },
+  {
+   "name": "FNX_CONC_PASS_MS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "500",
+   "values": "正整数",
+   "note": "Qwen4 自适应接入的预填充时间预算（毫秒）。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_CONC_PASS_MS\""
+   }
+  },
+  {
+   "name": "FNX_CPU_COLD_HYBRID_MAX",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0/1/2",
+   "note": "混合执行时交给 CPU 的冷专家上限。",
+   "where": {
+    "engine/src/split/src/cpu_cold_moe.cpp": "\"FNX_CPU_COLD_HYBRID_MAX\"",
+    "engine/src/split/src/engine.cu": "\"FNX_CPU_COLD_HYBRID_MAX\"",
+    "engine/src/split/src/moe.cuh": "\"FNX_CPU_COLD_HYBRID_MAX\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_DOUBLE_ROWS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_DENSE_Q8_COMPACT_V2（默认 0）",
+   "values": "0 / 1",
+   "note": "紧凑矩阵每次处理双行。",
+   "where": {
+    "engine/src/split/src/dense_quant.cuh": "\"FNX_DENSE_COMPACT_DOUBLE_ROWS\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_FUSE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_DENSE_Q8_COMPACT_V2（默认 0）",
+   "values": "0 / 1",
+   "note": "融合紧凑矩阵计算。",
+   "where": {
+    "engine/src/split/src/dense_quant.cuh": "\"FNX_DENSE_COMPACT_FUSE\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_POLICY",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_DENSE_Q8_COMPACT_V2（默认 0）",
+   "values": "0 / 1",
+   "note": "依据形状选择紧凑矩阵内核。",
+   "where": {
+    "engine/src/split/src/dense_quant.cuh": "\"FNX_DENSE_COMPACT_POLICY\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_PREFILL",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_DENSE_Q8_COMPACT_V2（默认 0）",
+   "values": "0 / 1",
+   "note": "在预填充中使用紧凑权重。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_DENSE_COMPACT_PREFILL\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_QK",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "启用精确紧凑权重转换。",
+   "where": {
+    "engine/src/split/src/gguf.cpp": "\"FNX_DENSE_COMPACT_QK\"",
+    "engine/src/split/src/model.cpp": "\"FNX_DENSE_COMPACT_QK\"",
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_COMPACT_QK\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_COMPACT_SPLIT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_DENSE_Q8_COMPACT_V2（默认 0）",
+   "values": "0 / 1",
+   "note": "拆分紧凑矩阵计算。",
+   "where": {
+    "engine/src/split/src/dense_quant.cuh": "\"FNX_DENSE_COMPACT_SPLIT\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_PACK_SIMD",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "0 / 1",
+   "note": "仅在使用紧凑打包且支持 AVX2/F16C 时加速 Q4_K、Q5_K、Q6_K 转换。",
+   "where": {
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_PACK_SIMD\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_PACK_THREADS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1",
+   "values": "1–32",
+   "note": "紧凑打包线程上限，开启 FNX_DENSE_Q8_COMPACT_V2 或 FNX_DENSE_COMPACT_QK 时默认 8。",
+   "where": {
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_PACK_THREADS\""
+   }
+  },
+  {
+   "name": "FNX_DENSE_Q8_COMPACT_V2",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "启用第二版紧凑权重路径及配套内核。",
+   "where": {
+    "engine/src/split/src/dense_quant.cuh": "\"FNX_DENSE_Q8_COMPACT_V2\"",
+    "engine/src/split/src/gguf.cpp": "\"FNX_DENSE_Q8_COMPACT_V2\"",
+    "engine/src/split/src/model.cpp": "\"FNX_DENSE_Q8_COMPACT_V2\"",
+    "engine/src/split/src/prefill.cu": "\"FNX_DENSE_Q8_COMPACT_V2\"",
+    "engine/src/split/src/tensor_convert.hpp": "\"FNX_DENSE_Q8_COMPACT_V2\""
+   }
+  },
+  {
+   "name": "FNX_DF2_ADMIT_WARM",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "接入时预热 DFlash2。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DF2_ADMIT_WARM\""
+   }
+  },
+  {
+   "name": "FNX_DF2_ALIGN4_PENALTY_MS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4.0",
+   "values": "非负数",
+   "note": "DFlash2 长上下文对齐决策的代价（毫秒）。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_ALIGN4_PENALTY_MS\""
+   }
+  },
+  {
+   "name": "FNX_DF2_ASYNC_CTX",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "异步处理 DFlash2 上下文。",
+   "where": {
+    "engine/src/core/dflash2.cpp": "\"FNX_DF2_ASYNC_CTX\""
+   }
+  },
+  {
+   "name": "FNX_DF2_COLD_ADAPT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "冷专家溢出时允许自适应调节草稿。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_COLD_ADAPT\"",
+    "engine/src/split/src/session.cpp": "\"FNX_DF2_COLD_ADAPT\"",
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DF2_COLD_ADAPT\""
+   }
+  },
+  {
+   "name": "FNX_DF2_COMPACT_CTX",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "批量草稿使用紧凑上下文。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_COMPACT_CTX\""
+   }
+  },
+  {
+   "name": "FNX_DF2_CONV_TREE_RED",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "DFlash2 卷积使用树形归约。",
+   "where": {
+    "engine/src/kernels/cuda/dflash2.cu": "\"FNX_DF2_CONV_TREE_RED\""
+   }
+  },
+  {
+   "name": "FNX_DF2_DUAL_RESERVE_MIB",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4096",
+   "values": "非负整数",
+   "note": "双卡草稿自动决策为第二张卡保留的显存（MiB）。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_DUAL_RESERVE_MIB\""
+   }
+  },
+  {
+   "name": "FNX_DF2_GREEDY_TOP1",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "贪心草稿只选最高分候选。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_GREEDY_TOP1\""
+   }
+  },
+  {
+   "name": "FNX_DF2_LONG_CTX_ALIGN4",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "长上下文优先按四行对齐草稿验证。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_LONG_CTX_ALIGN4\""
+   }
+  },
+  {
+   "name": "FNX_DF2_LONG_CTX_POS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "32768",
+   "values": "≥1024",
+   "note": "启用长上下文对齐的位置阈值。",
+   "where": {
+    "engine/src/split/src/batch.cpp": "\"FNX_DF2_LONG_CTX_POS\""
+   }
+  },
+  {
+   "name": "FNX_DF2_MASK_GRAPH_CACHE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按活动掩码缓存批量草稿图。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_MASK_GRAPH_CACHE\""
+   }
+  },
+  {
+   "name": "FNX_DF2_MULTI_GRAPH_CACHE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "多路草稿启用验证图缓存配置。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DF2_MULTI_GRAPH_CACHE\""
+   }
+  },
+  {
+   "name": "FNX_DF2_PRECAP_GRAPHS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "128",
+   "values": "正整数",
+   "note": "多路草稿图缓存启用时的预捕获上限。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DF2_PRECAP_GRAPHS\""
+   }
+  },
+  {
+   "name": "FNX_DF2_Q4_HEAD",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "将 Q8 草稿输出头转换为 Q4。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_Q4_HEAD\""
+   }
+  },
+  {
+   "name": "FNX_DF2_SM75_BATCH_TC",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "SM75 批量草稿使用张量核心。",
+   "where": {
+    "engine/src/kernels/cuda/dflash2.cu": "\"FNX_DF2_SM75_BATCH_TC\""
+   }
+  },
+  {
+   "name": "FNX_DF2_TP2_HEAD_BIAS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "未设置（对半）",
+   "values": "0 / off / symmetric / auto / 0.5–1",
+   "note": "指定第二张卡承担的输出头比例，auto 按可用显存调整。",
+   "where": {
+    "engine/src/split/src/df2_bridge.cpp": "\"FNX_DF2_TP2_HEAD_BIAS\""
+   }
+  },
+  {
+   "name": "FNX_DRAFT_MID_RESIDENCY",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "0.82",
+   "values": "0–1",
+   "note": "草稿中等驻留率阈值，下限为最小驻留率。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_DRAFT_MID_RESIDENCY\""
+   }
+  },
+  {
+   "name": "FNX_EC_2HIT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "专家缓存使用二次命中策略。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_EC_2HIT\"",
+    "engine/src/split/src/moe.cuh": "\"FNX_EC_2HIT\""
+   }
+  },
+  {
+   "name": "FNX_GRAPH_IO_PACK",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "合并图输入输出传输。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_GRAPH_IO_PACK\"",
+    "engine/src/split/src/engine_common.cu": "\"FNX_GRAPH_IO_PACK\""
+   }
+  },
+  {
+   "name": "FNX_MID_RES_CUTOFF_SLOTS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "6",
+   "values": "1–MAX_SLOTS",
+   "note": "中等驻留率下限制草稿的槽数阈值。",
+   "where": {
+    "engine/src/split/tools/sfnx.cpp": "\"FNX_MID_RES_CUTOFF_SLOTS\""
+   }
+  },
+  {
+   "name": "FNX_MOE_FUSE_SWIGLU_FP16",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "融合专家半精度 SwiGLU。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_MOE_FUSE_SWIGLU_FP16\""
+   }
+  },
+  {
+   "name": "FNX_PF_CPU_COLD_FP16",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "预填充时 CPU 冷专家启用半精度路径。",
+   "where": {
+    "engine/src/split/src/pf_cpu_cold.cuh": "\"FNX_PF_CPU_COLD_FP16\""
+   }
+  },
+  {
+   "name": "FNX_PF_HCS_FORCE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "-1",
+   "values": "-1/0/1/2",
+   "note": "强制预填充 HCS 分割模式，-1 沿用 FNX_PF_HCSPLIT。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_HCS_FORCE\""
+   }
+  },
+  {
+   "name": "FNX_PF_HC_TRIM_IO",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "缩减预填充 HC 读写，开启检查时无效。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_HC_TRIM_IO\""
+   }
+  },
+  {
+   "name": "FNX_PF_LOOKAHEAD_FILTER",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "按前瞻信息过滤预填充候选。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_LOOKAHEAD_FILTER\""
+   }
+  },
+  {
+   "name": "FNX_PF_LOOKAHEAD_PCT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "70",
+   "values": "0–100",
+   "note": "前瞻过滤百分比。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_LOOKAHEAD_PCT\""
+   }
+  },
+  {
+   "name": "FNX_PF_PASS_TRACE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "输出预填充分块决策日志。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_PASS_TRACE\""
+   }
+  },
+  {
+   "name": "FNX_PF_Q2_MAX_PASS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "2",
+   "values": "1/2/4",
+   "note": "Q2 自动驻留策略的最大分块数。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_Q2_MAX_PASS\"",
+    "engine/src/split/src/model.cpp": "\"FNX_PF_Q2_MAX_PASS\""
+   }
+  },
+  {
+   "name": "FNX_PF_REFILL_WEIGHT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "1.0",
+   "values": "0–1000",
+   "note": "暂存区回填代价权重。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_REFILL_WEIGHT\""
+   }
+  },
+  {
+   "name": "FNX_PF_ROUTE_HIST",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "使用直方图统计专家路由。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_ROUTE_HIST\""
+   }
+  },
+  {
+   "name": "FNX_PF_STAGE_REFILL",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "预填充时回填暂存区。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_PF_STAGE_REFILL\"",
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_STAGE_REFILL\""
+   }
+  },
+  {
+   "name": "FNX_PF_XPASS_PREFETCH",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "跨预填充块预取。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_PF_XPASS_PREFETCH\""
+   }
+  },
+  {
+   "name": "FNX_Q4_MOE_COMPACT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Qwen4 使用紧凑专家计算。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_Q4_MOE_COMPACT\""
+   }
+  },
+  {
+   "name": "FNX_Q4_MOE_HMMA1688",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Qwen4 专家门控与下投影启用 HMMA1688。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_Q4_MOE_HMMA1688\""
+   }
+  },
+  {
+   "name": "FNX_Q4_MOE_HMMA1688_DOWN",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_Q4_MOE_HMMA1688（默认 0）",
+   "values": "0 / 1",
+   "note": "下投影单独选择 HMMA1688。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_Q4_MOE_HMMA1688_DOWN\""
+   }
+  },
+  {
+   "name": "FNX_Q4_MOE_HMMA1688_GATE",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "继承FNX_Q4_MOE_HMMA1688（默认 0）",
+   "values": "0 / 1",
+   "note": "门控单独选择 HMMA1688。",
+   "where": {
+    "engine/src/split/src/moe_mma.cu": "\"FNX_Q4_MOE_HMMA1688_GATE\""
+   }
+  },
+  {
+   "name": "FNX_Q4_Q8_VEC",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Qwen4 预填充使用 Q8 向量化内核。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_Q4_Q8_VEC\""
+   }
+  },
+  {
+   "name": "FNX_Q8_KV_GUARD_POS",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "4096",
+   "values": "0–262144",
+   "note": "KV 保护预留的位置数。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_Q8_KV_GUARD_POS\""
+   }
+  },
+  {
+   "name": "FNX_QSA_GRID_TRIM",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "缩小 QSA 计算网格。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_QSA_GRID_TRIM\""
+   }
+  },
+  {
+   "name": "FNX_QSA_PF_PAR_SELECT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "预填充时并行选择 QSA 候选。",
+   "where": {
+    "engine/src/split/src/kernels.cu": "\"FNX_QSA_PF_PAR_SELECT\""
+   }
+  },
+  {
+   "name": "FNX_RESIDENCY_AUTO_FULL",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "Flash-Next Q2 自动尝试专家全驻留。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_RESIDENCY_AUTO_FULL\"",
+    "engine/src/split/src/model.cpp": "\"FNX_RESIDENCY_AUTO_FULL\""
+   }
+  },
+  {
+   "name": "FNX_ROLLING_SUFFIX_MIN_CTX",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "8192",
+   "values": "非负整数",
+   "note": "滚动后缀匹配最短上下文，显式开启模式默认 0，自动模式默认 8192。",
+   "where": {
+    "engine/src/split/src/rolling_suffix.hpp": "\"FNX_ROLLING_SUFFIX_MIN_CTX\""
+   }
+  },
+  {
+   "name": "FNX_SNAP_TRIM",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "指针轮转回滚时缩减验证快照。",
+   "where": {
+    "engine/src/split/src/engine.cu": "\"FNX_SNAP_TRIM\"",
+    "engine/src/split/src/model.cpp": "\"FNX_SNAP_TRIM\""
+   }
+  },
+  {
+   "name": "FNX_SUFFIX_CURSOR_HINT",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "后缀匹配复用游标提示。",
+   "where": {
+    "engine/src/split/src/rolling_suffix.hpp": "\"FNX_SUFFIX_CURSOR_HINT\""
+   }
+  },
+  {
+   "name": "FNX_VERIFY_ROWS_CAPTURE_AFTER",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "default",
+   "default": "继承FNX_CAPTURE_AFTER",
+   "values": "非负整数",
+   "note": "捕获验证行布局图之前的等待次数。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_VERIFY_ROWS_CAPTURE_AFTER\""
+   }
+  },
+  {
+   "name": "FNX_VERIFY_ROWS_LRU",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "非负整数",
+   "note": "验证图最近最少使用缓存容量，0 关闭专用缓存。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"FNX_VERIFY_ROWS_LRU\""
+   }
+  },
+  {
+   "name": "FNX_WAIT_EVENT_SYNC",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "预填充等待采用事件同步。",
+   "where": {
+    "engine/src/split/src/prefill.cu": "\"FNX_WAIT_EVENT_SYNC\""
+   }
+  },
+  {
+   "name": "STRATA_COALESCE_DIAG",
+   "kind": "env",
+   "family": "omnitp",
+   "status": "opt-in",
+   "default": "0",
+   "values": "0 / 1",
+   "note": "输出合并预读和接入调度诊断。",
+   "where": {
+    "engine/src/split/src/engine_common.cu": "\"STRATA_COALESCE_DIAG\"",
+    "engine/src/split/src/prefill.cu": "\"STRATA_COALESCE_DIAG\"",
+    "engine/src/split/tools/sfnx.cpp": "\"STRATA_COALESCE_DIAG\"",
+    "terminal/serve/server_parts/base.py": "\"STRATA_COALESCE_DIAG\""
    }
   }
  ]
