@@ -288,11 +288,12 @@ private:
     void tags_room(unsigned n);
     void clear_rings();
     void pf_clear_ring(int c);   // card c's prompt ring (prefill.cu), when it has buffers of its own
-    // Prompt reductions (Pf::ring_seq) and attention exchanges (Pf::seq) wait for flags >= their respective
-    // sequence numbers, identical across cards. Before either u32 wraps, all cards go idle, flags are zeroed and
-    // the numbers start again from `start` (prefill() does it between reads once they pass PF_SEQ_RESET; a read takes
-    // well under 2^20 of them). FNX_PF_SEQ_START sets the first start (a test)
-    static constexpr unsigned PF_SEQ_RESET = 1u << 31;
+    // CU_STREAM_WAIT_VALUE_GEQ uses a signed 32-bit difference: (int32_t)(*addr - value) >= 0.
+    // At prefill() entry, if either Pf::ring_seq (reductions) or Pf::seq (attention exchanges) reaches
+    // the threshold, idle all cards and zero both counters and flags. Resetting at 2^30 leaves 2^30
+    // increments of headroom for one prefill() (well under 2^20), so no sequence can cross 2^31
+    // and let a zero flag pass early. FNX_PF_SEQ_START sets the initial counters for testing.
+    static constexpr unsigned PF_SEQ_RESET = 1u << 30;
     void pf_seq_reset(unsigned start);
     struct LaneHost {
         int pos = 0;

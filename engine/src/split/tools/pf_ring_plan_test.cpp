@@ -7,6 +7,7 @@
 //      slot is written twice in a sum or over a previous sum's contents before they were read, no deadlock, and no
 //      more flags than PF_RING_STEPS holds.
 // Exit 0 when all pass; each failure printed.
+#include <cstdint>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -194,7 +195,32 @@ static bool simulate(int n, int sums, unsigned seed) {
     return true;
 }
 
+static void check_seq_headroom() {
+    // Mirror Engine::PF_SEQ_RESET and the prefill() entry check without importing CUDA headers.
+    constexpr unsigned kPfSeqReset = 1u << 30;
+    constexpr unsigned max_increments = 1u << 20;
+    for (unsigned initial : {0u, 1u, kPfSeqReset / 2, kPfSeqReset - max_increments, kPfSeqReset - 1,
+                             1u << 30, 2147483647u, 0x80000000u, UINT32_MAX}) {
+        const unsigned start = initial >= kPfSeqReset ? 0u : initial;
+        if (initial >= (1u << 30) && start != 0) {
+            fail("prefill did not reset sequence " + std::to_string(initial));
+            return;
+        }
+        for (unsigned i = 1; i <= max_increments; ++i) {
+            const unsigned seq = start + i;
+            for (unsigned old : {0u, start, seq - 1}) {
+                if (static_cast<std::int32_t>(old - seq) >= 0) {
+                    fail("stale flag " + std::to_string(old) + " passed wait for " + std::to_string(seq));
+                    return;
+                }
+            }
+        }
+    }
+    std::printf("pf sequence: reset at 2^30, stale flags blocked through 2^20 increments per start\n");
+}
+
 int main() {
+    check_seq_headroom();
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))

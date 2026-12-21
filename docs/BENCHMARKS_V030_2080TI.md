@@ -24,15 +24,15 @@ Qwen4 的主要收益在预填充。以 NVLink 的 IQ4 四路 MTP 为例，预�
 
 ### 正式发版二进制 SHA-256
 
-相较实测版，正式发版引擎仅合入 `Pf::ring_seq` 同步修复。归约与注意力交换分开计数，确保相邻归约交替使用两组缓冲区。CUDA 内核算术、默认开关和实测配置均未变更。41 项性能数据来自上表对应的实测版，未用下表产物重跑。
+相较实测版，正式发版引擎仅合入两项同步加固。归约使用 `Pf::ring_seq` 独立计数，确保相邻归约交替使用两组缓冲区。复位阈值下调至 `PF_SEQ_RESET = 1u << 30`，为单次预填充留出序号增长空间，避免有符号比较使零标志提前放行。CUDA 内核算术、默认开关和实测配置均未变更。41 项性能数据来自上表对应的实测版，未用下表产物重跑。
 
 |文件|SHA-256|
 |---|---|
 |`omnitp.exe`|`052879F2964D0ADD7230E1E48522D997E467AFE86FF57D145459A81015D03C4B`|
-|`omnitp-fnx-sm75-tp2-nvlink.exe`|`9059E1717F6E4989A28CD3871D750244CF4555073EE738E228D80E4A4605E7D2`|
-|`omnitp-fnx-sm75-tp2-hostring.exe`|`1E10F9A6F886A0031FA48DF861F80123A9FD5D1C70B4FBE182F0A3A2A3E225D1`|
-|`omnitp-q4_35b-sm75-tp2-nvlink.exe`|`3381452EE37EF88987B91A3BA73C90973019CBCD45330D67165E39E2F5AEE130`|
-|`omnitp-q4_35b-sm75-tp2-hostring.exe`|`C451549BE52503AF61C36A636325902772F1291EF6BFB92BEC389FCE5E0AB255`|
+|`omnitp-fnx-sm75-tp2-nvlink.exe`|`AA6D63663E5434136BF339B613B89345EC628C54DFC2663B992EFF5816F92004`|
+|`omnitp-fnx-sm75-tp2-hostring.exe`|`21CF1A4E9815D7C7A57BF279324FF2796B50312B5225A5B162E986A0D03A3744`|
+|`omnitp-q4_35b-sm75-tp2-nvlink.exe`|`9932886062760585D3A848CCF333B6C04F556D7E0F1275738E164CBD5D4CF7FF`|
+|`omnitp-q4_35b-sm75-tp2-hostring.exe`|`91942E0A94A666D9D219817B8396E6564607E6999002CECB67A0F1717FE8F329`|
 
 本次仅复跑 CPU 测例。NVLink 和 HostRing 各自通过 Flash-Next 20/20、Qwen4 18/18，两份 HostRing 模块的静态导入表中均未检出 `Peer`、`P2P` 或 `IPC`。
 

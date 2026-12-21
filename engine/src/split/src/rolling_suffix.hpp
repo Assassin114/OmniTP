@@ -34,7 +34,7 @@ public:
     // FNX_ROLLING_SUFFIX:
     //   0 / off  -> default: disabled (always use linear lookup_drafts_capped)
     //   auto     -> use linear lookup_drafts_capped for ctx <= 8192 and RollingSuffix for ctx > 8192
-    //   1 / on   -> enabled for all ctx > FNX_ROLLING_SUFFIX_MIN_CTX (default 0 when explicitly forced =1)
+    //   1        -> enabled for all ctx > FNX_ROLLING_SUFFIX_MIN_CTX (default 0 when explicitly forced =1)
     static int mode() {
         const char* v = std::getenv("FNX_ROLLING_SUFFIX");
         if (!v || !*v) return 0;  // legacy default: disabled
@@ -61,7 +61,7 @@ public:
     static bool cursor_hint_enabled() { return env_int("FNX_SUFFIX_CURSOR_HINT", 0) != 0; }
 
     // F-13 / V3-10: Residency-aware wide-window suffix policy (shared by RollingSuffix and lookup_drafts_capped).
-    // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 3)
+    // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 4)
     // - 0.55 <= residency < 0.85: cap drafts at min(lk, 6)
     // - residency < 0.55: require match >= max(base_min_match, 6) and cap drafts at min(lk, 4)
     static Policy policy_for(int lk, double residency = 1.0, size_t base_min_match = default_min_match(),
