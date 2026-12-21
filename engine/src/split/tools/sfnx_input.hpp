@@ -65,10 +65,9 @@ inline int adaptive_conc_pass_rows(int prompt_len, bool spilled, int pf_rows, in
     return tier;
 }
 
-// Only the measured four-slot, lookup-free MTP configuration may opt out of loading by default.
+// Only the measured v0.2.0 four-slot, spec-4, lookup-free MTP configuration may opt out by default.
 constexpr bool auto_skip_mtp(bool mixed_q4, int batch, int spec, int lookup, bool explicit_vocab) {
-    (void) lookup;
-    return mixed_q4 && batch >= 4 && spec > 0 && !explicit_vocab;
+    return mixed_q4 && batch == 4 && spec == 4 && lookup == 0 && !explicit_vocab;
 }
 
 // F-11 / V3-10: Tiered residency-aware concurrent draft slot limit (FNX_RESIDENCY_DRAFT_GATE).

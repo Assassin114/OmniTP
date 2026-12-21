@@ -66,12 +66,16 @@ static void check_reference(size_t min_match) {
 }
 
 int main() {
+    set_env("FNX_ROLLING_SUFFIX", "");
+    set_env("FNX_SUFFIX_MIN_MATCH", "");
+    set_env("FNX_SUFFIX_COLD_CAP", "");
+    set_env("FNX_SUFFIX_CURSOR_HINT", "");
     check_reference(3);
     check_reference(4);
     toggle("");
-    check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0), "default auto toggle enables suffix index");
-    check(!RollingSuffix::should_use(1024) && !RollingSuffix::should_use(8192) && RollingSuffix::should_use(8193),
-          "default auto toggle activates only for ctx > 8192");
+    check(!RollingSuffix::enabled(15) && !RollingSuffix::enabled(0), "default rolling suffix is disabled");
+    check(!RollingSuffix::should_use(1024) && !RollingSuffix::should_use(8192) && !RollingSuffix::should_use(8193),
+          "default rolling suffix never activates");
     toggle("1");
     check(RollingSuffix::enabled(15) && !RollingSuffix::enabled(0) && RollingSuffix::should_use(16), "enabled toggle");
     toggle("0");
@@ -124,23 +128,26 @@ int main() {
     r.record(0, a, a.size(), &next, 1);
     check(r.query(a, 15, -1) == Tokens({24}) && r.query(b, 15, -1).empty(), "interleaved lanes");
 
-    // V3-10 (F-13): Default min_match=3 restored, cursor hint rescues evicted verbatim runs,
-    // and direct cold_cap injection into lookup_drafts_capped.
+    // V3-10 (F-13): Explicitly enable the legacy suffix options for coverage,
+    // then verify their defaults are closed.
     set_env("FNX_SUFFIX_MIN_MATCH", "");
     set_env("FNX_SUFFIX_COLD_CAP", "");
     set_env("FNX_SUFFIX_CURSOR_HINT", "");
-    check(RollingSuffix::default_min_match() == 3, "default min_match is 3");
-    check(RollingSuffix::cold_cap_enabled(), "default cold_cap is enabled");
-    check(RollingSuffix::cursor_hint_enabled(), "default cursor_hint is enabled");
+    check(RollingSuffix::default_min_match() == 4, "default min_match is 4");
+    check(!RollingSuffix::cold_cap_enabled(), "default cold_cap is disabled");
+    check(!RollingSuffix::cursor_hint_enabled(), "default cursor_hint is disabled");
+    set_env("FNX_SUFFIX_MIN_MATCH", "3");
+    set_env("FNX_SUFFIX_COLD_CAP", "1");
+    set_env("FNX_SUFFIX_CURSOR_HINT", "1");
     RollingSuffix rf;
     add(rf, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35});
-    // 3-gram match is accepted under default min_match=3 at high residency; explicit FNX_SUFFIX_MIN_MATCH=4 still rejects it.
-    check(rf.query({10, 11, 12}, 15, -1, 1.0) == Tokens({13, 14, 15}), "default min_match=3 accepts 3-gram");
+    // Explicit FNX_SUFFIX_MIN_MATCH=3 accepts 3-gram matches; 4 still rejects them.
+    check(rf.query({10, 11, 12}, 15, -1, 1.0) == Tokens({13, 14, 15}), "explicit min_match=3 accepts 3-gram");
     check(rf.query({10, 11, 12, 13}, 15, -1, 1.0) == Tokens({14, 15, 16, 17}), "min_match=3 accepts 4-gram");
     set_env("FNX_SUFFIX_MIN_MATCH", "4");
     rf.refresh_env();
     check(rf.query({10, 11, 12}, 15, -1, 1.0).empty(), "explicit min_match=4 rejects 3-gram");
-    set_env("FNX_SUFFIX_MIN_MATCH", "");
+    set_env("FNX_SUFFIX_MIN_MATCH", "3");
     rf.refresh_env();
     // Cursor hint test: after matching {200,201,202}, flood hash bucket for {201,202,203} with 24 collisions;
     // advancing context by 1 token still finds {204,205,206} via cursor hint.
@@ -201,4 +208,8 @@ int main() {
     double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / samples;
     check(checksum == 134 * samples, "timed result");
     std::printf("rolling_suffix_test PASS | %d warm lookups | %.1f ns/lookup\n", samples, ns);
+    set_env("FNX_ROLLING_SUFFIX", "");
+    set_env("FNX_SUFFIX_MIN_MATCH", "");
+    set_env("FNX_SUFFIX_COLD_CAP", "");
+    set_env("FNX_SUFFIX_CURSOR_HINT", "");
 }

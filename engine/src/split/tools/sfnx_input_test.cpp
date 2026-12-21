@@ -34,14 +34,14 @@ struct Fed {
 }  // namespace
 
 int main() {
-    expect(sfnx::auto_skip_mtp(true, 4, 4, 0, false) && sfnx::auto_skip_mtp(true, 8, 4, 0, false) &&
-           sfnx::auto_skip_mtp(true, 4, 6, 0, false) && sfnx::auto_skip_mtp(true, 4, 4, 12, false) &&
-           sfnx::auto_skip_mtp(true, 16, 1, 15, false),
-           "V3-10: mixed Q4 batch>=4 spec>0 allows low-residency skip (with or without lookup)");
-    expect(!sfnx::auto_skip_mtp(true, 1, 4, 0, false) && !sfnx::auto_skip_mtp(true, 3, 4, 0, false) &&
-           !sfnx::auto_skip_mtp(false, 4, 4, 0, false) && !sfnx::auto_skip_mtp(true, 4, 0, 0, false) &&
-           !sfnx::auto_skip_mtp(true, 4, 4, 0, true),
-           "keep MTP for batch<4, other models, spec==0 and explicit vocab");
+    expect(sfnx::auto_skip_mtp(true, 4, 4, 0, false),
+           "v0.2.0: only mixed Q4 batch=4 spec=4 lookup=0 auto-skips MTP");
+    expect(!sfnx::auto_skip_mtp(true, 8, 4, 0, false) &&
+           !sfnx::auto_skip_mtp(true, 4, 6, 0, false) &&
+           !sfnx::auto_skip_mtp(true, 4, 4, 12, false) &&
+           !sfnx::auto_skip_mtp(true, 4, 4, 0, true) &&
+           !sfnx::auto_skip_mtp(false, 4, 4, 0, false),
+           "keep MTP for non-v0.2.0 geometry, lookup, explicit vocab and other models");
     {
         Fed f("GEN 5 1,2\nBGEN 1 5 3\nQUIT\n");
         expect(f.q.size() == 3 && f.q[0].second == 1 && f.q[1].second == 2 && f.q[2].second == 0,

@@ -373,7 +373,7 @@ private:
     // p0 .. p0 + k - 1 (tok_at: the token at a position); batched: the caller's name when the rows are a batched
     // window's (null for one lane's), which a model refuses rows in by that name. rows_upload: a window's T rows to b
     void embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char* batched);
-    void rows_upload(CardBuf& b, int T);
+    void rows_upload(CardBuf& b, int T, bool batch_ctl_packed = false);
     // rows at positions p0 .. p0 + T - 1 (tok_at: the token at a position, for the row's and the PLE n-grams'): the
     // token embedding (one stream, rows of N) and the PLE rows (rows of N)
     void embed_rows(int p0, int T, const std::function<int(int)>& tok_at, float* emb, float* ple) const;

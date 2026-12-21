@@ -26,7 +26,7 @@ static_assert(AP_COMPACT <= 27000 && sizeof(float) * 16 * AP_LDF <= sizeof(__hal
 inline bool ap_reuse75() {
 #if FNX_Q4_35B
     static_assert(ATT_QPK == 8 && AP_FULL == 43456 && AP_COMPACT == 26816);
-    static const bool enabled = env_flag("FNX_Q4_ATTN_SMEM_REUSE");
+    static const bool enabled = env_int("FNX_Q4_ATTN_SMEM_REUSE", 1) != 0;
 #else
     static const bool enabled = env_int("FNX_PF_ATTN_SMEM75", 1) != 0;
 #endif

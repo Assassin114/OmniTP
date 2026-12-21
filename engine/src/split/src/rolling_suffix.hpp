@@ -37,10 +37,10 @@ public:
     //   1 / on   -> enabled for all ctx > FNX_ROLLING_SUFFIX_MIN_CTX (default 0 when explicitly forced =1)
     static int mode() {
         const char* v = std::getenv("FNX_ROLLING_SUFFIX");
-        if (!v || !*v) return 2;  // auto (ctx > 8192)
+        if (!v || !*v) return 0;  // legacy default: disabled
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
         if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) return 2;
-        return env_int("FNX_ROLLING_SUFFIX", 1) != 0 ? 1 : 0;
+        return env_int("FNX_ROLLING_SUFFIX", 0) != 0 ? 1 : 0;
     }
     static bool enabled(int lk) { return lk > 0 && mode() != 0; }
     static size_t min_ctx_len() {
@@ -53,12 +53,12 @@ public:
         if (m == 0) return false;
         return ctx_len > min_ctx_len();
     }
-    // V3-10 (F-13): Default min_match restored to 3 (matching lookup_drafts) so short 3-gram matches are not lost.
+    // Legacy default min_match remains 4. Explicit FNX_SUFFIX_MIN_MATCH=3 enables short matches.
     static size_t default_min_match() {
-        return static_cast<size_t>(std::clamp<long long>(env_int("FNX_SUFFIX_MIN_MATCH", 3), 3, static_cast<long long>(lookbehind)));
+        return static_cast<size_t>(std::clamp<long long>(env_int("FNX_SUFFIX_MIN_MATCH", 4), 3, static_cast<long long>(lookbehind)));
     }
-    static bool cold_cap_enabled() { return env_int("FNX_SUFFIX_COLD_CAP", 1) != 0; }
-    static bool cursor_hint_enabled() { return env_int("FNX_SUFFIX_CURSOR_HINT", 1) != 0; }
+    static bool cold_cap_enabled() { return env_int("FNX_SUFFIX_COLD_CAP", 0) != 0; }
+    static bool cursor_hint_enabled() { return env_int("FNX_SUFFIX_CURSOR_HINT", 0) != 0; }
 
     // F-13 / V3-10: Residency-aware wide-window suffix policy (shared by RollingSuffix and lookup_drafts_capped).
     // - residency >= 0.85 (or cold_cap=false): up to min(lk, 15) drafts with base_min_match (default 3)
@@ -206,9 +206,9 @@ private:
     Table<six_ways> six_;
     uint64_t total_written_ = 0;
     int valid_ = 0, lane_ = -1;
-    size_t min_match_ = 3;
-    bool cold_cap_ = true;
-    bool cursor_hint_ = true;
+    size_t min_match_ = 4;
+    bool cold_cap_ = false;
+    bool cursor_hint_ = false;
     mutable std::array<CursorHint, 4> hints_{};
     mutable size_t hint_next_ = 0;
 

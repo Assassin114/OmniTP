@@ -277,7 +277,7 @@ bool moe_pair75(const DW&, size_t, const BigJob*, const int*, int, const __half*
 namespace {
 #if !FNX_HIP && FNX_ARCH == 75 && FNX_Q4_35B
 inline bool q4_vec75() {
-    static const bool enabled = env_flag("FNX_Q4_Q8_VEC");
+    static const bool enabled = env_int("FNX_Q4_Q8_VEC", 0) != 0;
     return enabled;
 }
 
@@ -1034,7 +1034,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     };
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
 #if !FNX_HIP && !FNX_Q4_35B && !FNX_27B && FNX_ARCH == 75
-    static const bool trim_io = env_flag("FNX_PF_HC_TRIM_IO") && !std::getenv("FNX_PF_HC_CHECK");
+    static const bool trim_io = env_int("FNX_PF_HC_TRIM_IO", 0) != 0 && !std::getenv("FNX_PF_HC_CHECK");
     const bool trim = trim_io && !pipe;
     const bool half_acc = pf_f16acc(p, PfHC);
     int first = 0, nr = C;
@@ -2128,11 +2128,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const int chunk_cap = initial_cap;
     const int sets = base_K;
     if (pass_rows_ > 0) base_K = std::max(1, std::min(base_K, pass_rows_ / initial_cap));
-    const bool adaptive = FNX_Q4_35B && pass_rows_ > 0 && env_int("FNX_Q4_CONC_ADAPT", 0) &&
+    const bool adaptive = FNX_Q4_35B && pass_rows_ > 0 && env_int("FNX_Q4_CONC_ADAPT", 1) != 0 &&
                           !std::getenv("FNX_CONC_PASS_ROWS") && !env_int("FNX_FORCE_PASS_ROWS", 0);
     bool split_one = false;
 #if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP
-    split_one = env_int("FNX_PF_HR_SPLIT_NK1", 0) && pf_[0]->overlap && !pf_[0]->ring_sm &&
+    split_one = env_int("FNX_PF_HR_SPLIT_NK1", 1) != 0 && pf_[0]->overlap && !pf_[0]->ring_sm &&
                 (tokens.size() <= (size_t) initial_cap || (pass_rows_ > 0 && base_K == 1)) &&
                 tokens.size() >= 2048 && sets >= 2 && (adaptive ? pf_c_ : initial_cap) >= 2048;
     if (split_one) base_K = 2;
@@ -2536,7 +2536,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      cur_, pos_, rows, nk, hash, int(history_.size() == (size_t) pos_));
     }
     const bool wide_pair = nk == 2 && rows >= 2048 && pass_rows_ > 0 && FNX_Q4_35B &&
-                           env_int("FNX_Q4_CONC_ADAPT", 0);
+                           env_int("FNX_Q4_CONC_ADAPT", 1) != 0;
     const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", wide_pair ? 2 : 3);
     const int eff_hcs_min = v3.hcs_force == 2 ? std::min(hcs_min, 2) : hcs_min;
     // Dynamic borrowing must not change the default split reduction order.
@@ -3582,7 +3582,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
 #if !FNX_HIP && FNX_ARCH == 75 && !FNX_27B
-                    static const bool hist = env_flag("FNX_PF_ROUTE_HIST");
+                    static const bool hist = env_int("FNX_PF_ROUTE_HIST", 0) != 0;
                     const int tiles = (P + PF_FILL_THREADS - 1) / PF_FILL_THREADS;
                     if (hist && tiles && size_t(tiles) * NEXP * sizeof(int) <= PF_WH * sizeof(__half)) {
                         // The shared expert reuses wh only after scatter on this stream.

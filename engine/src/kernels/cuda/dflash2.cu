@@ -2114,7 +2114,7 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
                         float eps, void* xq, float* xd, void* stream) {
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     static const bool tune = fnx::df2::enabled("FNX_DF2_SMALL_TUNE", false);
-    static const bool tree_red = fnx::df2::enabled("FNX_DF2_CONV_TREE_RED", true);
+    static const bool tree_red = fnx::df2::enabled("FNX_DF2_CONV_TREE_RED", false);
     if (tune)
         conv_rms_quant_kernel<8, false><<<rows, 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
     else if (tree_red)
@@ -2237,7 +2237,7 @@ void df2_gemm_impl(const Df2Mat* mats, int n, const void* xq, const float* xd, i
         int major = 0;
         return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && major >= 8;
     };
-    static const bool sm75_batch_tc = fnx::df2::enabled("FNX_DF2_SM75_BATCH_TC", true);
+    static const bool sm75_batch_tc = fnx::df2::enabled("FNX_DF2_SM75_BATCH_TC", false);
     const bool sm75_batch_ok = batch && sm75_batch_tc && fnx::df2::sm75_tc_gemm_allowed(mats[0].q4, ncols, true);
     if (ncols > 8 || sm75_batch_ok) {
         int dev = 0;

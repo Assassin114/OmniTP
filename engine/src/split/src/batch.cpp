@@ -88,9 +88,9 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     df2_layout_cutoff_ = env_int("FNX_DF2_LAYOUT_CUTOFF", 0) != 0;
     mtp_graph_chain_ = env_int("FNX_MTP_GRAPH_CHAIN", 0) != 0;
     rowcost_cold_init_ = env_int("FNX_ROWCOST_COLD_INIT", 0) != 0;
-    df2_ema_pure_ = env_int("FNX_DF2_EMA_PURE", 1) != 0;
+    df2_ema_pure_ = env_int("FNX_DF2_EMA_PURE", 0) != 0;
     const bool df2_cold_adapt = e_.df2_on() && e_.has_spilled_experts() &&
-                                env_int("FNX_DF2_COLD_ADAPT", 1) != 0 &&
+                                env_int("FNX_DF2_COLD_ADAPT", 0) != 0 &&
                                 (!std::getenv("FNX_ROWCOST_COLD_INIT") || rowcost_cold_init_);
     if (rowcost_cold_init_ || df2_cold_adapt)
         cost_.init_cold(e_.expert_residency_ratio(), e_.expert_slot_mib(), NL, TOPK);
@@ -358,7 +358,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<int> ids;
     ids.reserve(going.size());
     for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
-    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 1) != 0;
+    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 0) != 0;
     const int long_ctx_pos = (int) std::max<long long>(1024, env_int("FNX_DF2_LONG_CTX_POS", 32768));
     int max_lane_pos = 0;
     if (df2 && long_ctx_align4)
@@ -713,7 +713,7 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
     const double df2_sample_ms = (df2_ema_pure_ && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
     cost_.observe_df2((int) rq.size(), df2_sample_ms);
     ++last_calls;
-    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 1) != 0;
+    const bool long_ctx_align4 = env_int("FNX_DF2_LONG_CTX_ALIGN4", 0) != 0;
     const int long_ctx_pos = (int) std::max<long long>(1024, env_int("FNX_DF2_LONG_CTX_POS", 32768));
     const double align4_pen_ms = std::max(0.0, env_num("FNX_DF2_ALIGN4_PENALTY_MS", 4.0));
     int max_lane_pos = 0;

@@ -303,8 +303,10 @@ struct SplitBatch {
     int capacity = 1, count = 0;
     int mask = 0;
     int ctx_bucket = 0;          // 0..3 -> n_cap = (ctx_bucket + 1) * 8
-    bool compact_ctx = true;     // FNX_DF2_COMPACT_CTX (default 1)
-    bool mask_cache = true;      // FNX_DF2_MASK_GRAPH_CACHE (default 1)
+    // Defaults stay off for compatibility. The upper layer may set these from
+    // FNX_DF2_COMPACT_CTX and FNX_DF2_MASK_GRAPH_CACHE explicitly.
+    bool compact_ctx = false;
+    bool mask_cache = false;
 };
 
 #ifdef STRATA_DF2_NO_BIND

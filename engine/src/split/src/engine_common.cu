@@ -310,7 +310,7 @@ void Engine::set_images(const std::vector<Image>& images) {
 
 namespace {
 bool pack_io() {
-    static const bool on = env_flag("FNX_GRAPH_IO_PACK");
+    static const bool on = env_int("FNX_GRAPH_IO_PACK", 0) != 0;
     return on;
 }
 
@@ -1458,7 +1458,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         if (!b.batch_ctl) b.batch_ctl = dalloc<int>(3 * MAXT + (pack_io() ? 2 : 0));
         if (pack_io())
             ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (3 * MAXT + 2) * sizeof(int), cudaMemcpyHostToDevice, b.st), "packed controls");
-        rows_upload(b, T);
+        rows_upload(b, T, true);
         if (!pack_io()) {
             ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
             ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) 2 * T * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane controls");
@@ -1720,7 +1720,7 @@ std::vector<int> Engine::verify_rows_impl(const std::vector<int>& lanes, const s
         b.row_pos = b.batch_ctl + 2 * MAXT;
         if (pack_io())
             ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (3 * MAXT + 2) * sizeof(int), cudaMemcpyHostToDevice, b.st), "packed controls");
-        rows_upload(b, T);
+        rows_upload(b, T, true);
         if (!pack_io()) {
             ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
             ck(cudaMemcpyAsync(b.batch_ctl, lane_ctl, (size_t) (2 * MAXT + T) * sizeof(int), cudaMemcpyHostToDevice, b.st),

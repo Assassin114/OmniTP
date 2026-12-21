@@ -384,6 +384,8 @@ void Session::lookup(const std::vector<int>& ctx, int d1, std::vector<int>& draf
     const double live_res = (LK_ > 0 && (cache_->suffix || RollingSuffix::cold_cap_enabled())) ? e_.expert_residency_ratio() : 1.0;
     if (cache_->suffix && RollingSuffix::should_use(ctx.size()))
         cache_->suffix->query(ctx, LK_, d1, drafts, live_res);
+    else if (!cache_->suffix && !RollingSuffix::cold_cap_enabled())
+        drafts = lookup_drafts(ctx, LK_, d1);
     else
         drafts = lookup_drafts_capped(ctx, LK_, d1, live_res, RollingSuffix::cold_cap_enabled(), Engine::IMAGE_TOK);
 }
@@ -413,7 +415,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    const bool df2_cold_adapt_env = env_int("FNX_DF2_COLD_ADAPT", 1) != 0;
+    const bool df2_cold_adapt_env = env_int("FNX_DF2_COLD_ADAPT", 0) != 0;
     const bool rowcost_cold_init = env_int("FNX_ROWCOST_COLD_INIT", 0) != 0;
     const double init_residency = e_.expert_residency_ratio();
     const double slot_mib = e_.expert_slot_mib();
@@ -632,7 +634,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
 #endif
                 e_.df2_draft(rq);
             }
-            static const bool df2_ema_pure = env_int("FNX_DF2_EMA_PURE", 1) != 0;
+            static const bool df2_ema_pure = env_int("FNX_DF2_EMA_PURE", 0) != 0;
             const double df2_sample_ms = (df2_ema_pure && e_.last_df2_core_ms > 0.0) ? e_.last_df2_core_ms : e_.last_df2_ms;
             cost.observe(cost.df2_ms, df2_sample_ms, .01, 100.);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;

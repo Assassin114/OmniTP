@@ -219,10 +219,9 @@ Args parse_args(int argc, char** argv) {
         // O-12.4: Keep FNX_DRAFT_ADAPT unlocked even when --spec K is given so Session::generate's
         // marginal expected throughput cutoff (FNX_DRAFT_MARGINAL=1) stays active; explicit --draft-conf
         // or FNX_DRAFT_ADAPT=0 still overrides it cleanly.
-        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && !fnx::env_int("FNX_DF2_COLD_ADAPT", 1) &&
+        if (spec_cli && !std::getenv("FNX_DRAFT_ADAPT") && !fnx::env_int("FNX_DF2_COLD_ADAPT", 0) &&
             (!a.draft_conf.empty() || std::getenv("FNX_DF2_CONF") || !fnx::env_int("FNX_DRAFT_MARGINAL", 0)))
             set_env_var("FNX_DRAFT_ADAPT", "0");
-        if (!std::getenv("FNX_DF2_EMA_PURE")) set_env_var("FNX_DF2_EMA_PURE", "1");
         if (a.batch >= 2 && fnx::env_int("FNX_DF2_MULTI_GRAPH_CACHE", 0) != 0) {
             if (!std::getenv("FNX_PRECAP")) set_env_var("FNX_PRECAP", "1");
             if (!std::getenv("FNX_PRECAP_GRAPHS"))
@@ -539,14 +538,14 @@ struct Server {
     std::vector<CoReq> co_pending_;
     std::unique_ptr<fnx::BatchDecoder> dec;
     const int draft_max_slots_ = env_int_range("FNX_BATCH_DRAFT_MAX_SLOTS", 4, 0, MAX_SLOTS);
-    const bool residency_draft_gate_ = fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 1) != 0;
+    const bool residency_draft_gate_ = fnx::env_int("FNX_RESIDENCY_DRAFT_GATE", 0) != 0;
     const double draft_min_residency_ = std::clamp(fnx::env_num("FNX_DRAFT_MIN_RESIDENCY", 0.55), 0.0, 1.0);
     const double draft_mid_residency_ = std::clamp(fnx::env_num("FNX_DRAFT_MID_RESIDENCY", 0.82), draft_min_residency_, 1.0);
     const int low_res_draft_slots_ = env_int_range("FNX_LOW_RES_DRAFT_SLOTS", 1, 0, MAX_SLOTS);
     const int mid_res_cutoff_slots_ = env_int_range("FNX_MID_RES_CUTOFF_SLOTS", 6, 1, MAX_SLOTS);
     const int conc_pass_rows_ = env_int_range("FNX_CONC_PASS_ROWS", 512, 0, INT_MAX);
     const bool conc_pass_explicit_ = std::getenv("FNX_CONC_PASS_ROWS") != nullptr;
-    const bool q4_budget_ = FNX_Q4_35B && fnx::env_int("FNX_Q4_CONC_ADAPT", 0) != 0;
+    const bool q4_budget_ = FNX_Q4_35B && fnx::env_int("FNX_Q4_CONC_ADAPT", 1) != 0;
     const int pass_ms_ = q4_budget_ ? env_int_range("FNX_CONC_PASS_MS", 500, 1, INT_MAX) : 0;
     sfnx::PassBudget budget_;
     const bool co_diag_ = fnx::env_int("STRATA_COALESCE_DIAG", 0) != 0;
@@ -1289,7 +1288,7 @@ struct Server {
             tap.pos0 = last_prompt_pos;
             e.df2_defer(tap);
             // V3-08: Asynchronously prewarm df2_catch_up for the admitted lane and any BCO-preread lanes.
-            static const bool df2_admit_warm = fnx::env_int("FNX_DF2_ADMIT_WARM", 1) != 0;
+            static const bool df2_admit_warm = fnx::env_int("FNX_DF2_ADMIT_WARM", 0) != 0;
             if (df2_admit_warm) {
                 std::vector<fnx::Engine::Df2Req> warm;
                 fnx::Engine::Df2Req w{};

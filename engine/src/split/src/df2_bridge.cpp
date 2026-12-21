@@ -366,8 +366,8 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     const auto active = [](const char* key) { const char* v = std::getenv(key); return v && *v == '1'; };
     if (enabled("FNX_DF2_BATCH_DRAFT", false) && !active("STRATA_DF2_PROFILE") && !enabled("STRATA_DF2_RING_LOG")) {
         I.batch.capacity = std::min(lanes, kBatch);
-        I.batch.compact_ctx = enabled("FNX_DF2_COMPACT_CTX", true);
-        I.batch.mask_cache = enabled("FNX_DF2_MASK_GRAPH_CACHE", true);
+        I.batch.compact_ctx = enabled("FNX_DF2_COMPACT_CTX", false);
+        I.batch.mask_cache = enabled("FNX_DF2_MASK_GRAPH_CACHE", false);
         if (I.batch.capacity > 1) {
             if (cudaHostAlloc((void**)&I.batch.h_ctx, sizeof(strata::core::SplitBatch::CtxMeta), cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**)&I.batch.m_ctx, I.batch.h_ctx, 0) != cudaSuccess ||
@@ -395,7 +395,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     }
     size_t local_rows = vocab.size();
     // V3-08 (O-02): Open SM75 TC Attention for multi-lane and dual-GPU Qwen4 / Flash-Next as well (FNX_DF2_SM75_TC_ATTN=0 to disable).
-    const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", parent.n_embd() == 2048 || parent.n_embd() == 2560);
+    const bool tc = enabled("FNX_DF2_SM75_TC_ATTN", lanes == 1 && (parent.n_embd() == 2048 || parent.n_embd() == 2560) && !(dual && *dual && *dual != '0'));
     for (auto& dr : I.d) dr->set_sm75_attention(tc);
     const size_t src_row_bytes = row_bytes;
     size_t dev_row_bytes = row_bytes;

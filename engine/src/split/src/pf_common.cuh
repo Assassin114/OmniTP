@@ -393,7 +393,7 @@ static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __r
 // ones the full OUT would give.
 #if FNX_HOSTRING && FNX_NCARD == 2 && !FNX_HIP && !FNX_27B
 inline bool hr_small_enabled() {
-    static const bool on = env_int("FNX_PF_HR_SMALL_1HOP", 0) != 0;
+    static const bool on = env_int("FNX_PF_HR_SMALL_1HOP", 1) != 0;
     return on;
 }
 

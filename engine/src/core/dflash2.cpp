@@ -1310,7 +1310,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             return false;
         }
 #ifdef STRATA_DF2_NO_BIND
-        static const bool async_ctx = fnx::df2::enabled("FNX_DF2_ASYNC_CTX", true);
+        static const bool async_ctx = fnx::df2::enabled("FNX_DF2_ASYNC_CTX", false);
 #else
         static const bool async_ctx = fnx::df2::enabled("FNX_DF2_ASYNC_CTX", false);
 #endif

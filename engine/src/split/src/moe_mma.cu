@@ -34,7 +34,7 @@ void mma_dispatch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs
     const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs_cap);
 #if FNX_ARCH == 75 && !FNX_HIP
 #if FNX_Q4_35B
-    static const bool compact = env_flag("FNX_Q4_MOE_COMPACT");
+    static const bool compact = env_int("FNX_Q4_MOE_COMPACT", 0) != 0;
 #else
     static const bool compact = env_int("FNX_PF_MOE_TILE75", 1) != 0;
     if constexpr (TYPE == T_Q2_0 || TYPE == T_IQ3_XXS || TYPE == T_Q4_K) {
@@ -112,7 +112,7 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
 #if FNX_ARCH == 75 && !FNX_HIP
 bool moe_pair75(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int cap, const __half* x,
                 int ffs, uint16_t* out, cudaStream_t s) {
-    static const bool enabled = env_flag("FNX_MOE_FUSE_SWIGLU_FP16");
+    static const bool enabled = env_int("FNX_MOE_FUSE_SWIGLU_FP16", 0) != 0;
     if (!enabled || ffs % MM_BM || A.n_out != 2 * ffs || A.n_in % 32) return false;
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     auto* h = reinterpret_cast<__half*>(out);
