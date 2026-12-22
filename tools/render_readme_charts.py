@@ -124,16 +124,16 @@ def residency(series, matrix, zh):
 
 
 class Chart:
-    def __init__(self, lang, title, subtitle, setup):
+    def __init__(self, lang, title, subtitle, setup, height=HEIGHT):
         self.parts = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" '
-            f'viewBox="0 0 {WIDTH} {HEIGHT}" xml:lang="{lang}" role="img" aria-labelledby="title desc">',
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" '
+            f'viewBox="0 0 {WIDTH} {height}" xml:lang="{lang}" role="img" aria-labelledby="title desc">',
             f'<title id="title">{escape(title)}</title>',
             f'<desc id="desc">{escape(subtitle)}. {escape(setup)}</desc>',
             '<style>text{font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;'
             'font-variant-numeric:tabular-nums}</style>',
         ]
-        self.rect(0, 0, WIDTH, HEIGHT, "#101820", 16)
+        self.rect(0, 0, WIDTH, height, "#101820", 16)
         self.text(LEFT, 49, title, 31, weight=700)
         self.text(LEFT, 76, subtitle, 15, MUTED)
         self.text(LEFT, 99, setup, 13, MUTED)
@@ -246,13 +246,13 @@ def render(series, matrix, lang):
     return "\n".join((*chart.parts, "</svg>", ""))
 
 
-def render_v030(lang):
+def render_v020_qwen4(lang):
     """Pair only measurements with identical quantization, input and draft mode."""
     zh = lang == "zh"
-    with (DOCS / "benchmarks/v030-matrix.csv").open(encoding="utf-8") as source:
+    with (DOCS / "benchmarks/v020-matrix.csv").open(encoding="utf-8") as source:
         rows = {row["name"]: row for row in csv.DictReader(source)}
     title = "Qwen4-35B · MTP · " + ("并发解码" if zh else "Concurrent decoding")
-    subtitle = "OmniTP v0.3.0   /   Windows 11   /   2 × RTX 2080 Ti 22GB   /   CUDA 13.5"
+    subtitle = "OmniTP v0.2.0   /   Windows 11   /   2 × RTX 2080 Ti 22GB   /   CUDA 13.5"
     setup = ("顺序接入 · 每路生成 256 词元 · 仅计全重叠窗口" if zh else
              "Sequential admission · 256 tokens per request · full overlap only")
     chart = Chart(lang, title, subtitle, setup)
@@ -278,6 +278,48 @@ def render_v030(lang):
     return "\n".join((*chart.parts, "</svg>", ""))
 
 
+def render_v020_compare(lang):
+    """Use the same decode-selected run for both columns."""
+    zh = lang == "zh"
+    with (DOCS / "benchmarks/v020-framework-compare.csv").open(encoding="utf-8") as source:
+        rows = {row["case"]: row for row in csv.DictReader(source)}
+    groups = ("IQ4_1x8K", "IQ4_4x8K", "IQ4_8x4K", "Q8_8x4K",
+              "Q2_16x4K", "IQ3_4x4K", "XL_1x16K")
+    engines = (
+        ("omnitp", "OmniTP v0.2.0", COLORS[0]),
+        ("strata_peak", "Strata v0.2.37 " + ("调优峰值" if zh else "tuned peak"), COLORS[1]),
+        ("llama", "llama.cpp v1.2.0", "#ffbd72"),
+    )
+    title = "同机三框架巅峰对比" if zh else "Same-PC peak comparison"
+    subtitle = "2 × RTX 2080 Ti 22GB   /   Windows 11   /   CUDA 13.5   /   tok/s"
+    setup = ("按解码总速选取整次测量 · 前两家顺序接入，可用投机解码 · llama.cpp 同时接入，自回归解码" if zh else
+             "Best total decode run · Sequential admission with optional drafts vs. simultaneous autoregressive llama.cpp")
+    chart = Chart(lang, title, subtitle, setup, height=1014)
+    for x, (_, name, color) in zip((LEFT, 320, 666), engines):
+        chart.rect(x, 126, 17, 12, color, 3)
+        chart.text(x + 26, 138, name, 17, color, 600)
+    chart.text(LEFT, 179, "量化 · 并发 × 输入" if zh else "Quant · batch × input", 14, MUTED)
+    chart.text(216, 179, "预填充" if zh else "Prefill", 16, weight=600)
+    chart.text(548, 179, "解码总速 / 单路均速" if zh else "Decode total / per request", 16, weight=600)
+    for index, group in enumerate(groups):
+        row = rows[group]
+        top = 194 + index * 110
+        chart.line(LEFT, top, RIGHT, top, "#31414e")
+        chart.text(LEFT, top + 62, group.replace("_", " · ").replace("x", "×"), 18, weight=600)
+        for lane, (key, _, color) in enumerate(engines):
+            y = top + 26 + 29 * lane
+            prefill = float(row[key + "_prefill"])
+            total = float(row[key + "_decode"])
+            each = float(row[key + "_each"])
+            for x, width, fraction in ((216, 214, prefill / 4500), (548, 210, total / 550)):
+                chart.rect(x, y - 7, width, 14, "#22313e", 3)
+                chart.rect(x, y - 7, width * fraction, 14, color, 3)
+            chart.text(515, y + 5, f"{prefill:.2f}", 16, anchor="end")
+            chart.text(RIGHT, y + 5, f"{total:.2f} / {each:.2f}", 16, anchor="end")
+    chart.text(LEFT, 990, "IQ4 = UD-IQ4_XS   ·   Q8 = Q8_0   ·   Q2 = Q2_0   ·   IQ3 = IQ3_XXS   ·   XL = UD-Q4_K_XL", 14, MUTED)
+    return "\n".join((*chart.parts, "</svg>", ""))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary_csv", nargs="?", type=Path, default=DEFAULT_MATRIX,
@@ -285,8 +327,10 @@ def main():
     args = parser.parse_args()
     matrix = read_matrix(args.summary_csv)
     for lang in ("zh", "en"):
-        path = OUT / f"v030-qwen4-{lang}.svg"
-        path.write_text(render_v030(lang), encoding="utf-8", newline="\n")
+        path = OUT / f"v020-framework-compare-{lang}.svg"
+        path.write_text(render_v020_compare(lang), encoding="utf-8", newline="\n")
+        path = OUT / f"v020-qwen4-{lang}.svg"
+        path.write_text(render_v020_qwen4(lang), encoding="utf-8", newline="\n")
     for series in SERIES:
         for lang in ("zh", "en"):
             path = OUT / f"{series.stem}-conc-{lang}.svg"

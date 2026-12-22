@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1014" viewBox="0 0 960 1014" xml:lang="en" role="img" aria-labelledby="title desc">
+<title id="title">Same-PC peak comparison</title>
+<desc id="desc">2 × RTX 2080 Ti 22GB   /   Windows 11   /   CUDA 13.5   /   tok/s. Best total decode run · Sequential admission with optional drafts vs. simultaneous autoregressive llama.cpp</desc>
+<style>text{font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x="0" y="0" width="960" height="1014" fill="#101820" rx="16"/>
+<text x="40" y="49" font-size="31" fill="#edf4fb" font-weight="700" text-anchor="start">Same-PC peak comparison</text>
+<text x="40" y="76" font-size="15" fill="#b5c5d5" font-weight="400" text-anchor="start">2 × RTX 2080 Ti 22GB   /   Windows 11   /   CUDA 13.5   /   tok/s</text>
+<text x="40" y="99" font-size="13" fill="#b5c5d5" font-weight="400" text-anchor="start">Best total decode run · Sequential admission with optional drafts vs. simultaneous autoregressive llama.cpp</text>
+<rect x="40" y="126" width="17" height="12" fill="#54e2a5" rx="3"/>
+<text x="66" y="138" font-size="17" fill="#54e2a5" font-weight="600" text-anchor="start">OmniTP v0.2.0</text>
+<rect x="320" y="126" width="17" height="12" fill="#75baff" rx="3"/>
+<text x="346" y="138" font-size="17" fill="#75baff" font-weight="600" text-anchor="start">Strata v0.2.37 tuned peak</text>
+<rect x="666" y="126" width="17" height="12" fill="#ffbd72" rx="3"/>
+<text x="692" y="138" font-size="17" fill="#ffbd72" font-weight="600" text-anchor="start">llama.cpp v1.2.0</text>
+<text x="40" y="179" font-size="14" fill="#b5c5d5" font-weight="400" text-anchor="start">Quant · batch × input</text>
+<text x="216" y="179" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">Prefill</text>
+<text x="548" y="179" font-size="16" fill="#edf4fb" font-weight="600" text-anchor="start">Decode total / per request</text>
+<line x1="40" y1="194" x2="916" y2="194" stroke="#31414e"/>
+<text x="40" y="256" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">IQ4 · 1×8K</text>
+<rect x="216" y="213" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="213" width="203.636" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="213" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="213" width="92.2396" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="225" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">4282.06</text>
+<text x="916" y="225" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">241.58 / 241.58</text>
+<rect x="216" y="242" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="242" width="115.204" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="242" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="242" width="55.5851" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="254" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2422.52</text>
+<text x="916" y="254" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">145.58 / 145.58</text>
+<rect x="216" y="271" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="271" width="125.946" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="271" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="271" width="28.0892" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="283" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2648.40</text>
+<text x="916" y="283" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">73.57 / 73.57</text>
+<line x1="40" y1="304" x2="916" y2="304" stroke="#31414e"/>
+<text x="40" y="366" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">IQ4 · 4×8K</text>
+<rect x="216" y="323" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="323" width="151.659" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="323" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="323" width="164.403" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="335" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">3189.10</text>
+<text x="916" y="335" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">430.58 / 107.64</text>
+<rect x="216" y="352" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="352" width="104.479" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="352" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="352" width="125.675" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="364" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2196.98</text>
+<text x="916" y="364" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">329.15 / 82.29</text>
+<rect x="216" y="381" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="381" width="66.7179" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="381" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="381" width="61.8203" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="393" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">1402.95</text>
+<text x="916" y="393" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">161.91 / 40.48</text>
+<line x1="40" y1="414" x2="916" y2="414" stroke="#31414e"/>
+<text x="40" y="476" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">IQ4 · 8×4K</text>
+<rect x="216" y="433" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="433" width="143.728" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="433" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="433" width="197.495" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="445" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">3022.32</text>
+<text x="916" y="445" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">517.25 / 64.66</text>
+<rect x="216" y="462" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="462" width="104.528" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="462" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="462" width="151.204" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="474" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2198.01</text>
+<text x="916" y="474" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">396.01 / 49.50</text>
+<rect x="216" y="491" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="491" width="123.534" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="491" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="491" width="84.7709" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="503" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2597.67</text>
+<text x="916" y="503" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">222.02 / 27.75</text>
+<line x1="40" y1="524" x2="916" y2="524" stroke="#31414e"/>
+<text x="40" y="586" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">Q8 · 8×4K</text>
+<rect x="216" y="543" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="543" width="132.407" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="543" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="543" width="161.731" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="555" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2784.26</text>
+<text x="916" y="555" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">423.58 / 52.95</text>
+<rect x="216" y="572" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="572" width="66.9663" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="572" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="572" width="105.176" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="584" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">1408.17</text>
+<text x="916" y="584" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">275.46 / 34.43</text>
+<rect x="216" y="601" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="601" width="121.318" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="601" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="601" width="72.7314" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="613" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2551.09</text>
+<text x="916" y="613" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">190.49 / 23.81</text>
+<line x1="40" y1="634" x2="916" y2="634" stroke="#31414e"/>
+<text x="40" y="696" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">Q2 · 16×4K</text>
+<rect x="216" y="653" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="653" width="86.5868" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="653" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="653" width="131.357" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="665" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">1820.75</text>
+<text x="916" y="665" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">344.03 / 21.50</text>
+<rect x="216" y="682" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="682" width="41.8384" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="682" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="682" width="86.0389" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="694" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">879.78</text>
+<text x="916" y="694" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">225.34 / 14.08</text>
+<rect x="216" y="711" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="711" width="49.5472" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="711" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="711" width="54.6194" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="723" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">1041.88</text>
+<text x="916" y="723" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">143.05 / 8.94</text>
+<line x1="40" y1="744" x2="916" y2="744" stroke="#31414e"/>
+<text x="40" y="806" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">IQ3 · 4×4K</text>
+<rect x="216" y="763" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="763" width="94.8248" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="763" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="763" width="75.1915" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="775" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">1993.98</text>
+<text x="916" y="775" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">196.93 / 49.23</text>
+<rect x="216" y="792" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="792" width="34.4925" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="792" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="792" width="68.8113" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="804" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">725.31</text>
+<text x="916" y="804" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">180.22 / 45.05</text>
+<rect x="216" y="821" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="821" width="15.6148" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="821" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="821" width="8.67817" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="833" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">328.35</text>
+<text x="916" y="833" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">22.73 / 5.68</text>
+<line x1="40" y1="854" x2="916" y2="854" stroke="#31414e"/>
+<text x="40" y="916" font-size="18" fill="#edf4fb" font-weight="600" text-anchor="start">XL · 1×16K</text>
+<rect x="216" y="873" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="873" width="102.59" height="14" fill="#54e2a5" rx="3"/>
+<rect x="548" y="873" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="873" width="20.7747" height="14" fill="#54e2a5" rx="3"/>
+<text x="515" y="885" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">2157.27</text>
+<text x="916" y="885" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">54.41 / 54.41</text>
+<rect x="216" y="902" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="902" width="46.6487" height="14" fill="#75baff" rx="3"/>
+<rect x="548" y="902" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="902" width="16.4411" height="14" fill="#75baff" rx="3"/>
+<text x="515" y="914" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">980.93</text>
+<text x="916" y="914" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">43.06 / 43.06</text>
+<rect x="216" y="931" width="214" height="14" fill="#22313e" rx="3"/>
+<rect x="216" y="931" width="4.1647" height="14" fill="#ffbd72" rx="3"/>
+<rect x="548" y="931" width="210" height="14" fill="#22313e" rx="3"/>
+<rect x="548" y="931" width="1.64674" height="14" fill="#ffbd72" rx="3"/>
+<text x="515" y="943" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">87.58</text>
+<text x="916" y="943" font-size="16" fill="#edf4fb" font-weight="400" text-anchor="end">4.31 / 4.31</text>
+<text x="40" y="990" font-size="14" fill="#b5c5d5" font-weight="400" text-anchor="start">IQ4 = UD-IQ4_XS   ·   Q8 = Q8_0   ·   Q2 = Q2_0   ·   IQ3 = IQ3_XXS   ·   XL = UD-Q4_K_XL</text>
+</svg>

@@ -1,4 +1,4 @@
-"""Portable CPU checks for the v0.3.0 draft vocabulary and output head."""
+"""Portable CPU checks for the v0.2.0 draft vocabulary and output head."""
 
 from pathlib import Path
 

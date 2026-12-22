@@ -1,20 +1,16 @@
 # OmniTP 工程与维护说明
 
-**OmniTP v0.3.0** 让两张 RTX 2080 Ti 22GB 用原生 Windows 双卡张量并行跑 512K 长上下文，面向个人长文和本地多智能体。它直读 GGUF，不依赖 NCCL，有 NVLink 时卡间直传，没有时走 HostRing。构建、启动和完整实测见[简体中文手册](README.md)与[英文手册](README_EN.md)。
+**OmniTP v0.2.0** 让两张 RTX 2080 Ti 22GB 用原生 Windows 双卡张量并行跑 512K 长上下文，面向个人长文和本地多智能体。它直读 GGUF，不依赖 NCCL，有 NVLink 时卡间直传，没有时走 HostRing。构建、启动和完整实测见[简体中文手册](README.md)与[英文手册](README_EN.md)。
 
 ## 名称与沿革
 
 OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux 为 `omnitp`），HTTP 服务通过同一个入口加载引擎。底层环境变量沿用 `FNX_*` 前缀。 [Strata](https://github.com/Niko1221/Strata) · [sfnx](https://github.com/johnfink8/sfnx) · [HTTP 服务入口](scripts/serve_omnitp.py)
 
-## v0.3.0 实测
+## v0.2.0 同机对比与默认矩阵
 
-[v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md)覆盖 41 项。双 RTX 2080 Ti 22GB、NVLink，Qwen4 UD-IQ4_XS 4×8K MTP 预填充 3134.19 tok/s，解码总速 / 单路 426.33 / 106.58 tok/s，平均 TTFT 2612.95 ms。较 v0.2.0 预填充 +39.98%，解码 -2.26%。相对同机 llama.cpp v1.2.0（b13368）预填充 / 解码为 2.23× / 2.63×。引用时注明顺序接入与同时发出、投机与自回归的差异。
+[v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)第 1 节对比 15 组同机工作量。双 RTX 2080 Ti 22GB 上，OmniTP（`abaa57cea`，NVLink）在 Strata v0.2.37 调优后满槽的 14 组中解码总速均领先（1.08×–1.90×）。llama.cpp v1.2.0 b13368 共 15 组（OmniTP 为其 2.16×–12.62×）。引用时说明顺序接入与同时发出、投机与自回归的差异。第 2 节列六项默认优化，第 3 节为独立的 41 项默认矩阵（`81c7b1477`），变化百分比相对早期预研轮次 `8f10fa014`。
 
-## v0.2.0 新增实测
-
-[实测报告](docs/BENCHMARKS_V020_2080TI.md)的 A 至 E 节记录第二轮矩阵 `8f10fa014`。B 为默认顺序接入，C 为原生预读补测，百万输入全重叠须注明 `prefix64`。D 为任务样本，E 为显式调优及输出差异。F 节先列 O-01 至 O-15，再列 Flash-Next 的解码与草稿（F-01 至 F-14）、预填充与稠密压缩（F-15 至 F-24）、暂存与分流（F-25 至 F-28）。开关见[设置表](docs/SETTINGS.md)。
-
-发布时按 G 节区分矩阵构建和加固后的交付构建。复核入口和四个引擎指纹、HostRing 导入和代表性用例的逐词结果，再从独立解压目录清空 CUDA 工具链环境，运行本地 HTTP 推理。
+第 4 节区分正式发版与矩阵实测指纹。第 5 节保留早期预研轮次的预读协议、显式调优和优化索引。参数见[设置表](docs/SETTINGS.md)。
 
 配置 `args` 支持 `--batch 4 --spec 0`，扩池可加 `--kv-expand-reserve-mib 1024`。使用 Qwen4 DFlash2 时，先用包内 `scripts/dflash2_pack.py` 转换草稿权重，再指定 `--draft dflash2 --draft-model ./out.pack --draft-vocab ./data/draft_vocab_qwen_64k.bin --spec 6`。两种传输都可用。
 
@@ -42,7 +38,7 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 
 入口优先查找 `engines/omnitp-<model>-sm<arch>-tp<cards>-<transport>`，然后查找源码构建的 `<model>-sm<arch>-<transport>/split/omnitp-tp<cards>`。Windows 模块加 `.exe` 后缀，由带自动清理的 Job 托管。Linux 由模块直接替换启动器进程。Windows 优先搜索旁边的 `runtime/`，Linux 将它放到 `LD_LIBRARY_PATH` 首位。
 
-仅构建启动器和纯 CPU 单测时，配置 CMake 参数 `-DOMNITP_LAUNCHER_ONLY=ON`。制作 Windows 绿色包时，运行 `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0`，将 v0.3.0 和外部校验清单放入独立目录，避免覆盖旧版清单。解压后按 `QUICKSTART.txt` 导出分词器并启动服务，无需克隆仓库。压缩包附带模块、运行库、配置、许可证和快速开始。 [打包脚本](scripts/package_omnitp.ps1) · [v0.1.0 发布页](https://github.com/Assassin114/OmniTP/releases/tag/v0.1.0)
+仅构建启动器和纯 CPU 单测时，配置 CMake 参数 `-DOMNITP_LAUNCHER_ONLY=ON`。制作 Windows 绿色包时，运行 `.\scripts\package_omnitp.ps1 -Version v0.2.0 -OutDir ..\OmniTP-release-packages\v0.2.0`，将 v0.2.0 和外部校验清单放入独立目录，避免覆盖旧版清单。解压后按 `QUICKSTART.txt` 导出分词器并启动服务，无需克隆仓库。压缩包附带模块、运行库、配置、许可证和快速开始。 [打包脚本](scripts/package_omnitp.ps1) · [v0.1.0 发布页](https://github.com/Assassin114/OmniTP/releases/tag/v0.1.0)
 
 ## 仓库维护
 
@@ -50,7 +46,7 @@ OmniTP 基于 Strata 与 sfnx 演化。用户统一调用 `omnitp.exe`（Linux �
 
 拉取上游时使用 `git fetch upstream --no-tags`。本仓自 `v0.1.0` 起的标签专用于 OmniTP 发布。
 
-从仓库根目录运行 `python tools/render_readme_charts.py`。脚本默认读取仓内的 `docs/benchmarks/v010-conc-matrix.csv`，将 v0.1.0 的 60 项实测重绘为 12 张中英文 SVG，另从 [v0.3.0 矩阵](docs/benchmarks/v030-matrix.csv) 重绘两张 Qwen4 并发图。 [绘图脚本](tools/render_readme_charts.py) · [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
+从仓库根目录运行 `python tools/render_readme_charts.py`。脚本默认读取仓内的 `docs/benchmarks/v010-conc-matrix.csv`，将 v0.1.0 的 60 项实测重绘为 12 张中英文 SVG，另从[三框架对比](docs/benchmarks/v020-framework-compare.csv)和[默认矩阵](docs/benchmarks/v020-matrix.csv)重绘 4 张中英文图。 [绘图脚本](tools/render_readme_charts.py) · [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
 
 ## 路线图与协议
 

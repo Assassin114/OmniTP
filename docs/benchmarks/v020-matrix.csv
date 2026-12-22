@@ -1,4 +1,4 @@
-index,family,name,batch,prefill,decode,each,ttft_ms,resident_experts,total,resident_pct,v020_pf,v020_dec,v020_each,pf_pct,dec_pct,consistency,drafts,kv_expansions
+index,family,name,batch,prefill,decode,each,ttft_ms,resident_experts,total,resident_pct,baseline_8f10fa014_pf,baseline_8f10fa014_dec,baseline_8f10fa014_each,pf_pct,dec_pct,consistency,drafts,kv_expansions
 1,Flash-Next,Q2_nvlink_1x4K_base,1,2494.97,83.59,83.59,1654.74,22245,24576,90.515,2554.73,87.59,87.59,-2.34,-4.57,256/256,0/0,0
 2,Flash-Next,Q2_nvlink_1x4K_mtp,1,2414.81,118.83,118.83,1709.65,22245,24576,90.515,2533.71,125.29,125.29,-4.69,-5.16,256/256,154/328,0
 3,Flash-Next,Q2_nvlink_1x8K_df,1,2537.01,136.63,136.63,3243.71,22245,24576,90.515,2572.95,138.15,138.15,-1.4,-1.1,256/256,159/267,0

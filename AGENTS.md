@@ -8,12 +8,12 @@
   Linux 用 [scripts/build_omnitp.sh](scripts/build_omnitp.sh)。
 - 构建在 `../OmniTP-build/` 生成统一入口 `omnitp.exe`（Linux 为 `omnitp`）和 `engines/` 模块目录。入口根据 GGUF 几何和显卡 P2P 自动选择模型和传输。
 - 部署服务时，从 [configs/](configs/) 选 `omnitp-win.json` 或 `omnitp-linux.json`，用 [scripts/export_tokenizer.py](scripts/export_tokenizer.py) 导出分词器，再运行 [scripts/serve_omnitp.py](scripts/serve_omnitp.py)。显式传输模板仍可用。
-- [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md)覆盖 41 项。双 RTX 2080 Ti 22GB、NVLink，Qwen4 UD-IQ4_XS 4×8K MTP 预填充 3134.19 tok/s，解码总速 / 单路 426.33 / 106.58 tok/s，平均 TTFT 2612.95 ms。较 v0.2.0 预填充 +39.98%，解码 -2.26%。相对同机 llama.cpp v1.2.0（b13368）预填充 / 解码为 2.23× / 2.63×。引用时注明顺序接入与同时发出、投机与自回归的差异。
-- 用 `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0` 生成 [Windows 绿色包](scripts/package_omnitp.ps1)，隔离旧版校验清单。解压后无需克隆仓库。包内的 `runtime/` 由启动器加入引擎的运行路径。
+- [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)第 1 节对比 15 组同机工作量。双 RTX 2080 Ti 22GB 上，OmniTP（`abaa57cea`，NVLink）在 Strata v0.2.37 调优后满槽的 14 组中解码总速均领先（1.08×–1.90×）。llama.cpp v1.2.0 b13368 共 15 组（OmniTP 为其 2.16×–12.62×）。引用时说明顺序接入与同时发出、投机与自回归的差异。第 2 节列六项默认优化，第 3 节为独立的 41 项默认矩阵（`81c7b1477`），变化百分比相对早期预研轮次 `8f10fa014`。
+- 用 `.\scripts\package_omnitp.ps1 -Version v0.2.0 -OutDir ..\OmniTP-release-packages\v0.2.0` 生成 [Windows 绿色包](scripts/package_omnitp.ps1)，隔离旧版校验清单。解压后无需克隆仓库。包内的 `runtime/` 由启动器加入引擎的运行路径。
 - 读 [README.md](README.md) 或 [README_EN.md](README_EN.md) 查看使用步骤与平台验证状态，
   读 [OMNITP.md](OMNITP.md) 查看引擎设计与维护流程。
 - 引用 Qwen4 / HostRing DFlash2、`--batch 4 --spec 0`、`--kv-expand-reserve-mib` 和 Flash-Next 预填充时，核对 [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md)。绿色包用 `scripts/dflash2_pack.py` 转换草稿，Qwen4 词表为 `data/draft_vocab_qwen_64k.bin`。
-- v0.2.0 报告 B 为默认顺序接入，C 为原生预读补测，引用时注明协议，禁止用尾速替代全重叠吞吐。E 单列显式调优，F 区分首轮 O-01 至 O-15 和 Flash-Next 第二轮 F-01 至 F-28。G 记录加固后的交付指纹、等价抽测和离线冒烟。
+- 第 4 节区分发版与矩阵指纹。第 5 节保留预研轮次 O-01 至 O-15、F-01 至 F-28 及显式调优。引用原生预读时注明 `prefix64`，禁止用尾速代替全重叠吞吐。
 - 引用 v0.1.0 实测时，核对 [实测报告](docs/BENCHMARKS_V010_2080TI.md)
   与 [60 项并发实测 CSV](docs/benchmarks/v010-conc-matrix.csv)。首页图表用 `python tools/render_readme_charts.py` 重绘。
 - 同步 Strata 时，在单独分支运行 `git fetch upstream --no-tags`。自 `v0.1.0` 起的本仓标签专用于 OmniTP 发布。

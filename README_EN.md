@@ -2,55 +2,68 @@
 
 **A local inference engine that runs 512K-context models with native Windows two-GPU tensor parallelism on a pair of RTX 2080 Ti 22GB cards.**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20Verified%20%7C%20Linux%20Source-informational)](#hardware-and-platform-validation)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20Verified%20%28sm__80%E2%80%93sm__120%20Source%29-76b900)](#hardware-and-platform-validation)
 
-[简体中文](README.md) · **English** · [Benchmarks](#benchmarks-dual-rtx-2080-ti-22gb) · [Quick start](#quick-start) · [v0.3.0 results](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
+[简体中文](README.md) · **English** · [Benchmarks](#peak-comparison) · [Quick start](#quick-start) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md)
 
 > Measured so far on: Windows 11 · dual RTX 2080 Ti 22GB (VRAM-modded). Other platforms: see [hardware and platform validation](#hardware-and-platform-validation).
 
 OmniTP makes two RTX 2080 Ti 22GB cards compute every model layer together. It reads GGUF directly and uses NVLink for direct transfers or HostRing for transfers through pinned host memory. Both transports run without NCCL.
 
-## OmniTP v0.3.0 · Qwen4-35B UD-IQ4_XS
+<a id="peak-comparison"></a>
 
-On two RTX 2080 Ti 22GB cards with NVLink, 4×8K MTP prefill rose **39.98%** from v0.2.0. Decode fell **2.26%**. At 16×4K, MTP delivered **603.62 / 37.73 tok/s** (total / per request).
+## OmniTP v0.2.0 · Same-PC Peak Comparison (2 × RTX 2080 Ti 22GB)
 
-|Requests × input|Draft|Prefill (tok/s)|Decode total / per request (tok/s)|Mean TTFT (ms)|Prefill / decode vs v0.2.0|Prefill / decode vs llama.cpp|
-|---|---|---:|---:|---:|---:|---:|
-|1×8K|DFlash2|4263.56|239.36 / 239.36|1930.59|+6.34% / -2.12%|1.61× / 3.25×|
-|4×8K|MTP|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|2.23× / 2.63×|
-|8×4K|MTP|2981.08|512.17 / 64.02|1373.58|—|—|
-|16×4K|MTP|2862.46|603.62 / 37.73|1430.53|—|—|
+OmniTP beat tuned Strata on total decode in **all 14 workloads** where both filled every slot (**1.08×–1.90×**). It led on prefill in 13 (**1.38×–2.75×**). On **IQ4 1×256K**, Strata's fastest decode configuration had faster prefill at **4076.20** versus 3346.95 tok/s (OmniTP **0.82×**). On **IQ4 16×4K**, tuned Strata could open only 14 slots.
 
-OmniTP admitted requests sequentially and measured decode during full overlap. The same machine ran llama.cpp v1.2.0 (b13368, CUDA 13.5) with simultaneous arrivals and autoregressive decoding. Ratios include these differences. A dash marks a missing comparison. With an active desktop versus a locked screen, Flash-Next median decode changed by −2.24% across 20 matched cases. Some HostRing and concurrent outputs differed. [All 41 runs, protocols and output checks](docs/BENCHMARKS_V030_2080TI.md).
+OmniTP delivered **1.31×–4.74×** the total decode throughput of stock Strata (12 full batches) and **2.16×–12.62×** that of llama.cpp (15). Each cell lists **prefill / total decode / decode per request** (tok/s) **/ mean TTFT** (ms). The last three columns divide OmniTP by each baseline for **prefill / total decode**. DF2 means DFlash2, AR means no draft and 2G means two groups. Arrows show requested and available slots. Dashes indicate missing results.
 
-![Qwen4 MTP total and per-request decode](docs/media/omnitp/v030-qwen4-en.svg)
+![Seven peak workloads](docs/media/omnitp/v020-framework-compare-en.svg)
 
-## What's new in v0.2.0
+OmniTP v0.2.0 (`abaa57cea`, NVLink TP2) and Strata v0.2.37 (PP2, Qwen4 0.1.89 and Flash-Next 0.1.84) admitted requests sequentially and could use speculative decoding. llama.cpp v1.2.0 (b13368) received simultaneous requests and decoded autoregressively. Each peak is the entire run with the highest total decode rate, including its actual draft mode. These single runs on an active Windows desktop include scheduling effects and run-to-run variation. [Methods, fallbacks and matched drafts](docs/BENCHMARKS_V020_2080TI.md) · [CSV](docs/benchmarks/v020-framework-compare.csv)
 
-Flash-Next adjusts concurrent prefill chunks automatically when the dynamic VRAM pool cannot hold every expert. On two RTX 2080 Ti 22GB cards with sequential admission over NVLink, prefill rose **307.98%** for IQ3_XXS at 16×4K and **389.73%** for UD-Q4_K_XL at 8×4K over round one. With four slots and MTP requested, low expert residency made the engine skip the draft for UD-Q4_K_XL. Net decode rose **37.40%**. These build-to-build comparisons use identical commands and inputs. Outputs can change.
+|Workload|OmniTP peak|Strata peak|Strata default|llama.cpp|vs. Strata peak|vs. Strata default|vs. llama.cpp|
+|---|---|---|---|---|---|---|---|
+|IQ4 1×8K|4282.06 / 241.58 / 241.58 / 1921.58<br>DF2 C1|2422.52 / 145.58 / 145.58 / 3409.84<br>DF2 d15|2472.09 / 137.27 / 137.27 / 3342.32<br>DF2 A1|2648.40 / 73.57 / 73.57 / 3093.18<br>AR -ngl 99|1.7676× / 1.6594×|1.7322× / 1.7599×|1.6168× / 3.2838×|
+|IQ4 1×256K|3346.95 / 200.00 / 200.00 / 78372.13<br>DF2 C2|4076.20 / 142.71 / 142.71 / 64342.32<br>DF2 B2|4362.99 / 125.31 / 125.31 / 60120.39<br>DF2 A2|2423.49 / 58.36 / 58.36 / 108168.10<br>AR -ngl 99|0.8211× / 1.4014×|0.7671× / 1.5960×|1.3810× / 3.4267×|
+|IQ4 4×8K|3189.10 / 430.58 / 107.64 / 2567.90<br>MTP C3|2196.98 / 329.15 / 82.29 / 3616.03<br>2G MTP pipeKV3|635.62 / 114.97 / 28.74 / 12755.46<br>2G AR A3|1402.95 / 161.91 / 40.48 / 17003.34<br>AR -ngl 99|1.4516× / 1.3082×|5.0173× / 3.7452×|2.2731× / 2.6594×|
+|IQ4 8×4K|3022.32 / 517.25 / 64.66 / 1354.81<br>MTP C4|2198.01 / 396.01 / 49.50 / 1776.11<br>2G AR peakPP4|8→5|2597.67 / 222.02 / 27.75 / 8450.90<br>AR -ngl 99|1.3750× / 1.3062×|—|1.1635× / 2.3298×|
+|IQ4 16×4K|2904.06 / 612.96 / 38.31 / 1410.01<br>MTP C5|16→14|16→5|2609.73 / 283.84 / 17.74 / 14607.28<br>AR -ngl 99|—|—|1.1128× / 2.1595×|
+|Q8 1×4K|3801.74 / 191.92 / 191.92 / 1086.21<br>MTP C6|1440.58 / 100.99 / 100.99 / 2875.08<br>MTP q04|1627.46 / 91.65 / 91.65 / 2553.58<br>MTP A6|2534.07 / 69.82 / 69.82 / 1616.37<br>AR -ngl 99|2.6390× / 1.9004×|2.3360× / 2.0941×|1.5003× / 2.7488×|
+|Q8 8×4K|2784.26 / 423.58 / 52.95 / 1470.66<br>MTP C7|1408.17 / 275.46 / 34.43 / 2825.68<br>2G MTP pipeKV7|8→5|2551.09 / 190.49 / 23.81 / 8402.06<br>AR -ngl 99|1.9772× / 1.5377×|—|1.0914× / 2.2237×|
+|Q2 1×4K|2466.43 / 121.59 / 121.59 / 1674.44<br>MTP altC1|997.13 / 86.76 / 86.76 / 4136.21<br>MTP altS1|985.90 / 69.53 / 69.53 / 4186.04<br>AR A1|1044.72 / 52.33 / 52.33 / 3920.68<br>AR -ngl 99|2.4735× / 1.4015×|2.5017× / 1.7487×|2.3609× / 2.3235×|
+|Q2 1×8K|2467.02 / 132.13 / 132.13 / 3334.73<br>DF2 C2|1166.54 / 93.86 / 93.86 / 7051.74<br>DF2 d00|1160.06 / 92.31 / 92.31 / 7097.23<br>DF2 A2|1139.81 / 51.95 / 51.95 / 7187.19<br>AR -ngl 99|2.1148× / 1.4077×|2.1266× / 1.4314×|2.1644× / 2.5436×|
+|Q2 4×4K|2193.23 / 239.82 / 59.95 / 1867.15<br>MTP C3|863.86 / 207.89 / 51.97 / 4598.57<br>2G MTP b06|919.89 / 179.43 / 44.86 / 4308.20<br>2G AR A3|1085.59 / 106.91 / 26.73 / 11952.57<br>AR -ngl 99|2.5389× / 1.1536×|2.3842× / 1.3366×|2.0203× / 2.2431×|
+|Q2 16×4K|1820.75 / 344.03 / 21.50 / 2249.21<br>MTP C4|879.78 / 225.34 / 14.08 / 4547.57<br>2G AR pipeKV4|240.79 / 72.64 / 4.54 / 16872.83<br>2G AR A4|1041.88 / 143.05 / 8.94 / 36351.36<br>AR -ngl 99|2.0696× / 1.5267×|7.5616× / 4.7361×|1.7476× / 2.4049×|
+|IQ3 1×4K|2178.72 / 102.97 / 102.97 / 1897.51<br>MTP C5|856.56 / 73.31 / 73.31 / 4814.21<br>MTP A5|856.56 / 73.31 / 73.31 / 4814.21<br>MTP A5|306.37 / 12.64 / 12.64 / 13369.46<br>AR -ngl 38|2.5436× / 1.4046×|2.5436× / 1.4046×|7.1114× / 8.1468×|
+|IQ3 4×4K|1993.98 / 196.93 / 49.23 / 2053.78<br>MTP C6|725.31 / 180.22 / 45.05 / 5518.55<br>2G MTP i06|733.42 / 150.19 / 37.55 / 5447.34<br>2G AR A6|328.35 / 22.73 / 5.68 / 40068.04<br>AR -ngl 38|2.7491× / 1.0927×|2.7187× / 1.3112×|6.0727× / 8.6644×|
+|XL 1×16K|2157.27 / 54.41 / 54.41 / 7665.20<br>AR C7|980.93 / 43.06 / 43.06 / 16738.68<br>AR xl15|972.90 / 24.17 / 24.17 / 16878.34<br>AR A7|87.58 / 4.31 / 4.31 / 187084.55<br>AR -ngl 21|2.1992× / 1.2636×|2.2174× / 2.2511×|24.6333× / 12.6157×|
+|XL 4×4K|1065.49 / 107.01 / 26.75 / 3843.79<br>AR C8|448.04 / 99.47 / 24.87 / 9004.64<br>2G AR peakPP8|408.69 / 80.07 / 20.02 / 9870.94<br>2G AR A8|91.66 / 10.96 / 2.74 / 143902.75<br>AR -ngl 21|2.3781× / 1.0758×|2.6071× / 1.3365×|11.6240× / 9.7679×|
 
-**Default sequential admission** (Windows, sm_75, round two `8f10fa014`). Each row selects a draft mode and uses engine defaults otherwise. Rates are tokens per second. Concurrent prefill includes interleaved decoding. Net decode counts aggregate throughput only while all requests decode together.
+## OmniTP v0.2.0 · 41 Default Runs and Six Key Changes
 
-|Model|Requests × input|Draft|Prefill NVLink|Prefill HostRing|Net decode NVLink|Net decode HostRing|
-|---|---|---|---:|---:|---:|---:|
-|Flash-Next Q2_0|1×4K|None|2,554.73|1,887.38|87.59|82.65|
-|Flash-Next Q2_0|1×16K|None|2,780.77|2,572.30|86.55|82.20|
-|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87 (21.93 per request)|306.67 (19.17 per request)|
-|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96 (50.24 per request)|186.48 (46.62 per request)|
-|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74 (17.80 per request)|253.83 (15.86 per request)|
-|Flash-Next UD-Q4_K_XL|1×4K|MTP|1,120.23|930.17|67.98|63.95|
-|Flash-Next UD-Q4_K_XL|4×4K|MTP → skipped|1,069.94|892.52|110.37 (27.59 per request)|106.67 (26.67 per request)|
-|Flash-Next UD-Q4_K_XL|8×4K|None|1,029.02|863.11|120.90 (15.11 per request)|117.60 (14.70 per request)|
-|Qwen4 UD-IQ4_XS|1×8K|DFlash2|4,009.40|3,894.09|244.55|222.76|
-|Qwen4 UD-IQ4_XS|1×480K|DFlash2|2,494.29|2,404.58|199.53|184.40|
-|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20 (109.05 per request)|392.96 (98.24 per request)|
+The separate 41-run matrix used build `81c7b1477` with defaults (23 Flash-Next and 18 Qwen4 runs). The table shows Qwen4 UD-IQ4_XS MTP. Changes are relative to **early research build `8f10fa014`** on a locked desktop. The new runs used an active desktop. Flash-Next median decode fell 2.24% across 20 matched cases. Some HostRing and concurrent outputs differed. [Full matrix and token matches](docs/BENCHMARKS_V020_2080TI.md)
 
-With DFlash2, Qwen4 UD-IQ4_XS decoded **244.6** and **199.5** tokens per second over NVLink at 8K and 480K respectively. In a **separate native pre-read test**, 4×256K MTP with `prefix64` reached **341.3** tokens per second across all four active requests over NVLink (85.33 per request). This result applies only to that pre-read protocol.
+|Transport · batch × input|Prefill (tok/s)|Decode total / per request (tok/s)|Mean TTFT (ms)|Prefill / decode change|
+|---|---|---|---|---|
+|NVLink 4×8K|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|
+|NVLink 16×4K|2862.46|603.62 / 37.73|1430.53|— / —|
+|HostRing 4×8K|2539.56|387.55 / 96.89|3225.06|+36.70% / -1.38%|
+|HostRing 16×4K|2236.11|539.87 / 33.74|1831.29|— / —|
 
-The Windows package includes runtime libraries and service scripts. The [full report](docs/BENCHMARKS_V020_2080TI.md) covers 15 first-round and 28 second-round optimizations, output differences, regressions and final package verification. The historical charts below show v0.1.0.
+![Qwen4 total and per-request decode](docs/media/omnitp/v020-qwen4-en.svg)
+
+Six optimizations are on by default. Set any switch to `0` to disable it.
+
+- `FNX_Q8_KV_GUARD` · Reserve space for Q8 KV growth
+- `FNX_PF_DYN_PASS` · Size prefill chunks dynamically
+- `FNX_Q4_CONC_ADAPT` · Adapt Qwen4 admission timing
+- `FNX_Q4_ATTN_SMEM_REUSE` · Reuse shared memory for Qwen4 attention
+- `FNX_PF_HR_SPLIT_NK1` · Pipeline single-block HostRing prefill
+- `FNX_PF_HR_SMALL_1HOP` · Use one hop for small HostRing chunks
 
 ## v0.1.0 baseline
 
@@ -83,7 +96,7 @@ Each capability on its own already exists somewhere in the community. OmniTP put
 | Platforms | Native Windows (measured) · Linux (ported) | Linux (published runs on 3×V100 PCIe) | Windows / Linux from source | Windows / Linux / macOS | Windows / Linux / macOS installers | Linux (Docker) |
 | Turing (sm_75) tuning | Dedicated INT8 Tensor Core kernels and more | sm_75 is not a build target | Generic CUDA path | Generic CUDA path | Generic CUDA path | SM75-specific patches |
 
-Third-party entries come from each project's public documentation, checked on 2026-12-10: llama.cpp at `b13101`, the other projects at their public main-branch documentation that day. [sfnx](https://github.com/johnfink8/sfnx) · [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) · [Strata](https://github.com/Niko1221/Strata/blob/main/docs/MULTI_GPU.md) · [vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive). The table has no speed column. llama.cpp was measured on the same PC, see the [same-PC check](#llama-cpp-compare); the other projects have not been run on this machine, and we do not estimate.
+Third-party entries come from each project's public documentation, checked on 2026-12-10: llama.cpp at `b13101`, the other projects at their public main-branch documentation that day. [sfnx](https://github.com/johnfink8/sfnx) · [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) · [Strata](https://github.com/Niko1221/Strata/blob/main/docs/MULTI_GPU.md) · [vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive). The table has no speed column. The [same-PC tests](#peak-comparison) covered Strata v0.2.37 and llama.cpp v1.2.0 in layer mode. The other projects were not benchmarked here.
 
 OmniTP evolved from [Niko1221/Strata](https://github.com/Niko1221/Strata) and [johnfink8/sfnx](https://github.com/johnfink8/sfnx). The unified launcher is named `omnitp.exe` (`omnitp` on Linux) and dispatches specialized modules under `engines/`. Engine environment variables retain the `FNX_` prefix.
 
@@ -190,11 +203,11 @@ NVLink, 64K pool, one 8K prompt, and 256 generated tokens.
 
 ### Path A · Portable Windows package (dual-GPU sm_75)
 
-Install Python 3.10+ and an NVIDIA driver compatible with CUDA 13.5. The archive includes the CUDA and Visual C++ runtimes. No Git checkout, CUDA Toolkit or Visual Studio is needed. To package a v0.3.0 build from the repository root, run `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0`. If you already have the archive, run the following in PowerShell from its folder:
+Install Python 3.10+ and an NVIDIA driver compatible with CUDA 13.5. The archive includes the CUDA and Visual C++ runtimes. No Git checkout, CUDA Toolkit or Visual Studio is needed. To package a v0.2.0 build from the repository root, run `.\scripts\package_omnitp.ps1 -Version v0.2.0 -OutDir ..\OmniTP-release-packages\v0.2.0`. If you already have the archive, run the following in PowerShell from its folder:
 
 ```powershell
-Expand-Archive -LiteralPath .\OmniTP-v0.3.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.3.0
-Set-Location .\OmniTP-v0.3.0
+Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
+Set-Location .\OmniTP-v0.2.0
 ```
 
 Skip Path B and continue below from this extracted folder. See `QUICKSTART.txt` for an offline copy of the instructions.
@@ -284,7 +297,7 @@ For the 4 × 256K HostRing run, set `OMNITP_TRANSPORT=hostring` and use a differ
 
 The harness always uses INT8 KV and `--spec 4`. The engine arguments for the no-drafting cases and the llama-bench command are in the [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md).
 
-Run `python tools/render_readme_charts.py` from the repository root to regenerate the 12 v0.1.0 SVGs and two charts from the [v0.3.0 matrix](docs/benchmarks/v030-matrix.csv) using only repository data. All 60 official measurements are public. [Concurrency matrix CSV](docs/benchmarks/v010-conc-matrix.csv)
+Run `python tools/render_readme_charts.py` to regenerate 12 historical SVGs from the [60-run matrix](docs/benchmarks/v010-conc-matrix.csv) and four bilingual charts from the [framework comparison](docs/benchmarks/v020-framework-compare.csv) and [default matrix](docs/benchmarks/v020-matrix.csv).
 
 ## Hardware and platform validation
 
@@ -338,4 +351,4 @@ Please include six items in a community report:
 
 OmniTP uses the [MIT license](LICENSE) and builds on [Niko1221/Strata](https://github.com/Niko1221/Strata) and [johnfink8/sfnx](https://github.com/johnfink8/sfnx).
 
-[Engineering and maintenance](OMNITP.md) · [v0.3.0 results](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)
+[Engineering and maintenance](OMNITP.md) · [v0.2.0 results](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 runs](docs/BENCHMARKS_V010_2080TI.md) · [Older benchmark archive](docs/BENCHMARKS_2080TI_22GB.md) · [Third-party notices](notices)

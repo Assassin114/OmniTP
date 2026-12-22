@@ -2,55 +2,70 @@
 
 **在两张 RTX 2080 Ti 22GB 上，用原生 Windows 双卡张量并行跑 512K 长上下文的本地推理引擎。**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue)](OMNITP.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue)](OMNITP.md)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OS](https://img.shields.io/badge/OS-Windows%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%20%7C%20Linux%20%E6%BA%90%E7%A0%81%E9%80%82%E9%85%8D-informational)](#硬件和平台验证)
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20sm__75%20%E5%B7%B2%E5%AE%9E%E6%B5%8B%EF%BC%88sm__80%E2%80%93sm__120%20%E6%BA%90%E7%A0%81%EF%BC%89-76b900)](#硬件和平台验证)
 
-**简体中文** · [English](README_EN.md) · [实测数据](#实测性能双-rtx-2080-ti-22gb) · [快速开始](#快速开始) · [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
+**简体中文** · [English](README_EN.md) · [实测数据](#peak-comparison) · [快速开始](#快速开始) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)
 
 > 当前实测覆盖：Windows 11 · 双 RTX 2080 Ti 22GB（扩容版）。其他平台的状态见[硬件和平台验证](#硬件和平台验证)。
 
 OmniTP 让两张 RTX 2080 Ti 22GB 一起计算模型的每一层。它直读 GGUF，有 NVLink 桥时卡间直传，无桥时走主机锁页内存（HostRing），两种传输都无需 NCCL。
 
-## OmniTP v0.3.0 · Qwen4-35B UD-IQ4_XS
+<a id="peak-comparison"></a>
 
-双 RTX 2080 Ti 22GB 走 NVLink，4×8K MTP 预填充较 v0.2.0 提高 **39.98%**，解码下降 **2.26%**。16×4K MTP 解码总吞吐 / 单路均速达到 **603.62 / 37.73 tok/s**。
+## OmniTP v0.2.0 · 同机三框架巅峰对比（双 RTX 2080 Ti 22GB）
 
-|路数 × 输入|草稿|预填充 (tok/s)|解码总速 / 单路 (tok/s)|平均 TTFT (ms)|较 v0.2.0 预填充 / 解码|对 llama.cpp 预填充 / 解码|
-|---|---|---:|---:|---:|---:|---:|
-|1×8K|DFlash2|4263.56|239.36 / 239.36|1930.59|+6.34% / -2.12%|1.61× / 3.25×|
-|4×8K|MTP|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|2.23× / 2.63×|
-|8×4K|MTP|2981.08|512.17 / 64.02|1373.58|—|—|
-|16×4K|MTP|2862.46|603.62 / 37.73|1430.53|—|—|
+在 Strata 调优后能满槽的 **14 组**中，OmniTP 解码总速全部领先，为 Strata 峰值的 **1.08×–1.90×**。预填充有 13 组领先（**1.38×–2.75×**）。例外是 **IQ4 1×256K**，OmniTP 为 3346.95 tok/s，Strata 解码峰值配置为 **4076.20 tok/s**，OmniTP 仅为其 **0.82×**。
 
-OmniTP 顺序接入，解码取全重叠窗口。同机 llama.cpp v1.2.0（b13368，CUDA 13.5）同时发出请求、自回归解码，倍数包含这些差异。— 表示缺少对照。桌面活跃与旧版锁屏条件不同，Flash-Next 20 项可比解码变化中位数为 −2.24%。部分 HostRing 和多路输出有差异。[查看 41 项结果、协议及一致性](docs/BENCHMARKS_V030_2080TI.md)。
+按各自满槽样本统计，OmniTP 解码总速为 Strata 默认的 **1.31×–4.74×**（12 组）、llama.cpp 的 **2.16×–12.62×**（15 组）。**IQ4 16×4K** 下 Strata 调优后仍从 16 路缩至 14 路，未纳入两列 Strata 倍数。
 
-![Qwen4 MTP 并发解码总速与单路均速](docs/media/omnitp/v030-qwen4-zh.svg)
+每格为 **预填充 / 解码总速 / 单路均速**（tok/s）**/ 平均 TTFT**（ms）。末三列为 OmniTP 除以对应引擎的 **预填充 / 解码总速**。DF2 为 DFlash2，AR 为无草稿自回归，2G 表示双组。箭头表示申请与实际槽数，缺测用 —。
 
-## v0.2.0 核心升级与实测亮点
+![七组代表场景](docs/media/omnitp/v020-framework-compare-zh.svg)
 
-Flash-Next 在动态显存池放不下全部专家时自动调整并发预填充分块。双 RTX 2080 Ti 22GB 上，NVLink 顺序接入的 IQ3_XXS 16×4K 预填充比首轮提高 **307.98%**，UD-Q4_K_XL 8×4K 提高 **389.73%**。后者四槽请求 MTP 时，低驻留策略自动跳过草稿加载，净解码提高 **37.40%**。这些是相同命令和输入下的整版变化，输出可能变化。
+OmniTP v0.2.0（`abaa57cea`，NVLink TP2）与 Strata v0.2.37（PP2，Qwen4 0.1.89 / Flash-Next 0.1.84）顺序接入，可用投机解码。llama.cpp v1.2.0（b13368）同时发出请求、自回归解码。各取解码总速最高的一整次记录，标明实际草稿模式。活跃桌面单次测量，倍数包含接入差异和运行波动。[协议、回退与同草稿附表](docs/BENCHMARKS_V020_2080TI.md) · [CSV](docs/benchmarks/v020-framework-compare.csv)
 
-**默认顺序接入**（Windows，sm_75，第二轮 `8f10fa014`）。表中按行指定草稿方式，其余使用引擎默认策略。单位为词元/秒。多路预填充包含交错解码，净解码只计所有请求同时解码期间的合计速度。
+|工作量|OmniTP 最快|Strata 最快|Strata 默认|llama.cpp|对 Strata 最快|对 Strata 默认|对 llama.cpp|
+|---|---|---|---|---|---|---|---|
+|IQ4 1×8K|4282.06 / 241.58 / 241.58 / 1921.58<br>DF2 C1|2422.52 / 145.58 / 145.58 / 3409.84<br>DF2 d15|2472.09 / 137.27 / 137.27 / 3342.32<br>DF2 A1|2648.40 / 73.57 / 73.57 / 3093.18<br>AR -ngl 99|1.7676× / 1.6594×|1.7322× / 1.7599×|1.6168× / 3.2838×|
+|IQ4 1×256K|3346.95 / 200.00 / 200.00 / 78372.13<br>DF2 C2|4076.20 / 142.71 / 142.71 / 64342.32<br>DF2 B2|4362.99 / 125.31 / 125.31 / 60120.39<br>DF2 A2|2423.49 / 58.36 / 58.36 / 108168.10<br>AR -ngl 99|0.8211× / 1.4014×|0.7671× / 1.5960×|1.3810× / 3.4267×|
+|IQ4 4×8K|3189.10 / 430.58 / 107.64 / 2567.90<br>MTP C3|2196.98 / 329.15 / 82.29 / 3616.03<br>2G MTP pipeKV3|635.62 / 114.97 / 28.74 / 12755.46<br>2G AR A3|1402.95 / 161.91 / 40.48 / 17003.34<br>AR -ngl 99|1.4516× / 1.3082×|5.0173× / 3.7452×|2.2731× / 2.6594×|
+|IQ4 8×4K|3022.32 / 517.25 / 64.66 / 1354.81<br>MTP C4|2198.01 / 396.01 / 49.50 / 1776.11<br>2G AR peakPP4|8→5|2597.67 / 222.02 / 27.75 / 8450.90<br>AR -ngl 99|1.3750× / 1.3062×|—|1.1635× / 2.3298×|
+|IQ4 16×4K|2904.06 / 612.96 / 38.31 / 1410.01<br>MTP C5|16→14|16→5|2609.73 / 283.84 / 17.74 / 14607.28<br>AR -ngl 99|—|—|1.1128× / 2.1595×|
+|Q8 1×4K|3801.74 / 191.92 / 191.92 / 1086.21<br>MTP C6|1440.58 / 100.99 / 100.99 / 2875.08<br>MTP q04|1627.46 / 91.65 / 91.65 / 2553.58<br>MTP A6|2534.07 / 69.82 / 69.82 / 1616.37<br>AR -ngl 99|2.6390× / 1.9004×|2.3360× / 2.0941×|1.5003× / 2.7488×|
+|Q8 8×4K|2784.26 / 423.58 / 52.95 / 1470.66<br>MTP C7|1408.17 / 275.46 / 34.43 / 2825.68<br>2G MTP pipeKV7|8→5|2551.09 / 190.49 / 23.81 / 8402.06<br>AR -ngl 99|1.9772× / 1.5377×|—|1.0914× / 2.2237×|
+|Q2 1×4K|2466.43 / 121.59 / 121.59 / 1674.44<br>MTP altC1|997.13 / 86.76 / 86.76 / 4136.21<br>MTP altS1|985.90 / 69.53 / 69.53 / 4186.04<br>AR A1|1044.72 / 52.33 / 52.33 / 3920.68<br>AR -ngl 99|2.4735× / 1.4015×|2.5017× / 1.7487×|2.3609× / 2.3235×|
+|Q2 1×8K|2467.02 / 132.13 / 132.13 / 3334.73<br>DF2 C2|1166.54 / 93.86 / 93.86 / 7051.74<br>DF2 d00|1160.06 / 92.31 / 92.31 / 7097.23<br>DF2 A2|1139.81 / 51.95 / 51.95 / 7187.19<br>AR -ngl 99|2.1148× / 1.4077×|2.1266× / 1.4314×|2.1644× / 2.5436×|
+|Q2 4×4K|2193.23 / 239.82 / 59.95 / 1867.15<br>MTP C3|863.86 / 207.89 / 51.97 / 4598.57<br>2G MTP b06|919.89 / 179.43 / 44.86 / 4308.20<br>2G AR A3|1085.59 / 106.91 / 26.73 / 11952.57<br>AR -ngl 99|2.5389× / 1.1536×|2.3842× / 1.3366×|2.0203× / 2.2431×|
+|Q2 16×4K|1820.75 / 344.03 / 21.50 / 2249.21<br>MTP C4|879.78 / 225.34 / 14.08 / 4547.57<br>2G AR pipeKV4|240.79 / 72.64 / 4.54 / 16872.83<br>2G AR A4|1041.88 / 143.05 / 8.94 / 36351.36<br>AR -ngl 99|2.0696× / 1.5267×|7.5616× / 4.7361×|1.7476× / 2.4049×|
+|IQ3 1×4K|2178.72 / 102.97 / 102.97 / 1897.51<br>MTP C5|856.56 / 73.31 / 73.31 / 4814.21<br>MTP A5|856.56 / 73.31 / 73.31 / 4814.21<br>MTP A5|306.37 / 12.64 / 12.64 / 13369.46<br>AR -ngl 38|2.5436× / 1.4046×|2.5436× / 1.4046×|7.1114× / 8.1468×|
+|IQ3 4×4K|1993.98 / 196.93 / 49.23 / 2053.78<br>MTP C6|725.31 / 180.22 / 45.05 / 5518.55<br>2G MTP i06|733.42 / 150.19 / 37.55 / 5447.34<br>2G AR A6|328.35 / 22.73 / 5.68 / 40068.04<br>AR -ngl 38|2.7491× / 1.0927×|2.7187× / 1.3112×|6.0727× / 8.6644×|
+|XL 1×16K|2157.27 / 54.41 / 54.41 / 7665.20<br>AR C7|980.93 / 43.06 / 43.06 / 16738.68<br>AR xl15|972.90 / 24.17 / 24.17 / 16878.34<br>AR A7|87.58 / 4.31 / 4.31 / 187084.55<br>AR -ngl 21|2.1992× / 1.2636×|2.2174× / 2.2511×|24.6333× / 12.6157×|
+|XL 4×4K|1065.49 / 107.01 / 26.75 / 3843.79<br>AR C8|448.04 / 99.47 / 24.87 / 9004.64<br>2G AR peakPP8|408.69 / 80.07 / 20.02 / 9870.94<br>2G AR A8|91.66 / 10.96 / 2.74 / 143902.75<br>AR -ngl 21|2.3781× / 1.0758×|2.6071× / 1.3365×|11.6240× / 9.7679×|
 
-|模型|路数 × 输入|草稿|预填充 NVLink|预填充 HostRing|净解码 NVLink|净解码 HostRing|
-|---|---|---|---:|---:|---:|---:|
-|Flash-Next Q2_0|1×4K|无草稿|2,554.73|1,887.38|87.59|82.65|
-|Flash-Next Q2_0|1×16K|无草稿|2,780.77|2,572.30|86.55|82.20|
-|Flash-Next Q2_0|16×4K|MTP|1,869.63|2,076.29|350.87（21.93/路）|306.67（19.17/路）|
-|Flash-Next IQ3_XXS|4×4K|MTP|2,024.47|1,801.23|200.96（50.24/路）|186.48（46.62/路）|
-|Flash-Next IQ3_XXS|16×4K|MTP|1,888.32|1,633.09|284.74（17.80/路）|253.83（15.86/路）|
-|Flash-Next UD-Q4_K_XL|1×4K|MTP|1,120.23|930.17|67.98|63.95|
-|Flash-Next UD-Q4_K_XL|4×4K|MTP → 跳过|1,069.94|892.52|110.37（27.59/路）|106.67（26.67/路）|
-|Flash-Next UD-Q4_K_XL|8×4K|无草稿|1,029.02|863.11|120.90（15.11/路）|117.60（14.70/路）|
-|Qwen4 UD-IQ4_XS|1×8K|DFlash2|4,009.40|3,894.09|244.55|222.76|
-|Qwen4 UD-IQ4_XS|1×480K|DFlash2|2,494.29|2,404.58|199.53|184.40|
-|Qwen4 UD-IQ4_XS|4×8K|MTP|2,239.02|1,857.70|436.20（109.05/路）|392.96（98.24/路）|
+## OmniTP v0.2.0 · 41 项全量实测与关键升级
 
-Qwen4 UD-IQ4_XS 用 DFlash2 时，NVLink 单路 8K 和 480K 分别达到 **244.6** 和 **199.5** 词元/秒。**原生预读补测**中，4×256K MTP 用 `prefix64` 实现四路重叠，NVLink 合计 **341.3** 词元/秒（每路 85.33）。该值仅适用于预读协议。
+独立的默认矩阵使用 `81c7b1477`，含 Flash-Next 23 项、Qwen4 18 项。以下为 Qwen4 UD-IQ4_XS MTP，变化**相对早期预研轮次 `8f10fa014`**。本轮桌面活跃，预研时锁屏。Flash-Next 20 项可比解码变化中位数为 -2.24%。部分 HostRing 和多路输出有差异。[完整矩阵与逐词匹配](docs/BENCHMARKS_V020_2080TI.md)
 
-Windows 绿色包自带运行库和服务脚本。[完整报告](docs/BENCHMARKS_V020_2080TI.md)列出首轮 15 项和第二轮 28 项优化、输出差异、回退项目及最终包验证。下方历史图表均为 v0.1.0。
+|传输 · 路数 × 输入|预填充 (tok/s)|解码总速 / 单路均速 (tok/s)|平均 TTFT (ms)|预填充 / 解码变化|
+|---|---|---|---|---|
+|NVLink 4×8K|3134.19|426.33 / 106.58|2612.95|+39.98% / -2.26%|
+|NVLink 16×4K|2862.46|603.62 / 37.73|1430.53|— / —|
+|HostRing 4×8K|2539.56|387.55 / 96.89|3225.06|+36.70% / -1.38%|
+|HostRing 16×4K|2236.11|539.87 / 33.74|1831.29|— / —|
+
+![Qwen4 解码总速与单路均速](docs/media/omnitp/v020-qwen4-zh.svg)
+
+六项优化默认开启，分别设为 `0` 即可回退。
+
+- `FNX_Q8_KV_GUARD` · 为 Q8 的 KV 扩容预留空间
+- `FNX_PF_DYN_PASS` · 动态选择预填充分块
+- `FNX_Q4_CONC_ADAPT` · 自适应调整 Qwen4 并发接入间隔
+- `FNX_Q4_ATTN_SMEM_REUSE` · 复用 Qwen4 注意力共享内存
+- `FNX_PF_HR_SPLIT_NK1` · 流水处理 HostRing 单块预填充
+- `FNX_PF_HR_SMALL_1HOP` · HostRing 小块单跳传输
 
 ## v0.1.0 历史基线
 
@@ -83,7 +98,7 @@ Windows 绿色包自带运行库和服务脚本。[完整报告](docs/BENCHMARKS
 | 运行平台 | 原生 Windows（实测）· Linux（已适配） | Linux（公开实测为 3×V100 PCIe） | Windows / Linux 源码编译 | Windows / Linux / macOS | Windows / Linux / macOS 安装包 | Linux（Docker） |
 | Turing（sm_75）专项优化 | INT8 Tensor Core 等专项计算核 | 构建目标不含 sm_75 | 通用 CUDA 路径 | 通用 CUDA 路径 | 通用 CUDA 路径 | SM75 专项补丁 |
 
-第三方信息来自各项目公开文档，核对日期 2026-12-10：llama.cpp 以 `b13101` 为准，其余项目以当日公开主分支文档为准。[sfnx](https://github.com/johnfink8/sfnx) · [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) · [Strata](https://github.com/Niko1221/Strata/blob/main/docs/MULTI_GPU.md) · [vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive)。表中不放速度。llama.cpp 的同机实测见[同机对照](#llama-cpp-compare)；其余项目还没有在同一台机器上跑过，不做估算。
+第三方信息来自各项目公开文档，核对日期 2026-12-10：llama.cpp 以 `b13101` 为准，其余项目以当日公开主分支文档为准。[sfnx](https://github.com/johnfink8/sfnx) · [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) · [Strata](https://github.com/Niko1221/Strata/blob/main/docs/MULTI_GPU.md) · [vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive)。表中不放速度。Strata v0.2.37 和 llama.cpp v1.2.0 已做[同机实测](#peak-comparison)，其中 llama.cpp 使用分层模式。其他项目未做同机测速。
 
 OmniTP 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) 与 [johnfink8/sfnx](https://github.com/johnfink8/sfnx) 演化，统一入口命名为 `omnitp.exe`（Linux 为 `omnitp`），自动调度 `engines/` 中的特化核心模块，底层环境变量沿用 `FNX_*` 前缀。
 
@@ -190,11 +205,11 @@ NVLink、64K 池、单路输入 8K、生成 256 词元。
 
 ### 路径 A · Windows 绿色包（双卡 sm_75）
 
-安装 Python 3.10+ 和支持 CUDA 13.5 的 NVIDIA 驱动。包内已附 CUDA 与 Visual C++ 运行库，无需克隆仓库，也无需安装 CUDA Toolkit 或 Visual Studio。从源码构建后可在仓库根目录运行 `.\scripts\package_omnitp.ps1 -Version v0.3.0 -OutDir ..\OmniTP-release-packages\v0.3.0` 打包。已有压缩包时，在包所在目录打开 PowerShell。
+安装 Python 3.10+ 和支持 CUDA 13.5 的 NVIDIA 驱动。包内已附 CUDA 与 Visual C++ 运行库，无需克隆仓库，也无需安装 CUDA Toolkit 或 Visual Studio。从源码构建后可在仓库根目录运行 `.\scripts\package_omnitp.ps1 -Version v0.2.0 -OutDir ..\OmniTP-release-packages\v0.2.0` 打包。已有压缩包时，在包所在目录打开 PowerShell。
 
 ```powershell
-Expand-Archive -LiteralPath .\OmniTP-v0.3.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.3.0
-Set-Location .\OmniTP-v0.3.0
+Expand-Archive -LiteralPath .\OmniTP-v0.2.0-win64-sm75-cuda13.5.zip -DestinationPath .\OmniTP-v0.2.0
+Set-Location .\OmniTP-v0.2.0
 ```
 
 跳过路径 B，在解压目录继续执行下方“下载模型并启动”。包内 `QUICKSTART.txt` 也列出了操作步骤。
@@ -284,7 +299,7 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 
 这个脚本固定使用 INT8 KV 和 `--spec 4`。无草稿用例的引擎参数和 llama-bench 命令见 [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md)。
 
-在仓库根目录运行 `python tools/render_readme_charts.py`，即可仅凭仓库数据重绘v0.1.0 的 12 张中英文 SVG 和基于 [v0.3.0 矩阵](docs/benchmarks/v030-matrix.csv) 的两张新图。60 项正式实测记录已公开。 [并发矩阵 CSV](docs/benchmarks/v010-conc-matrix.csv)
+运行 `python tools/render_readme_charts.py`，从[历史矩阵](docs/benchmarks/v010-conc-matrix.csv)重绘 12 张历史图，另从[三框架对比](docs/benchmarks/v020-framework-compare.csv)和[默认矩阵](docs/benchmarks/v020-matrix.csv)重绘 4 张中英文图。
 
 ## 硬件和平台验证
 
@@ -338,4 +353,4 @@ python3 benchmarks/bench_concurrency.py single --exe ../OmniTP-build/omnitp --mo
 
 OmniTP 使用 [MIT 协议](LICENSE)，感谢 [Niko1221/Strata](https://github.com/Niko1221/Strata) 和 [johnfink8/sfnx](https://github.com/johnfink8/sfnx)。
 
-[工程与维护说明](OMNITP.md) · [v0.3.0 实测](docs/BENCHMARKS_V030_2080TI.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)
+[工程与维护说明](OMNITP.md) · [v0.2.0 实测](docs/BENCHMARKS_V020_2080TI.md) · [v0.1.0 实测](docs/BENCHMARKS_V010_2080TI.md) · [历史实测档案](docs/BENCHMARKS_2080TI_22GB.md) · [第三方声明](notices)
